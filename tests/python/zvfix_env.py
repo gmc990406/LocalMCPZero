@@ -42,7 +42,9 @@ def live_data_dir() -> Path:
     return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ZERO"
 
 
-def free_port(start: int = 18766) -> int:
+def free_port(start: int = 0) -> int:
+    """从 ZVFIX_PORT_START（默认 18766）起找空闲端口；与他人的隔离实例并行时可设为 18767 等"""
+    start = start or int(os.environ.get("ZVFIX_PORT_START") or 18766)
     for p in range(start, start + 200):
         if p == LIVE_PORT:
             continue
@@ -152,11 +154,13 @@ class Isolated:
         raise RuntimeError("隔离服务启动超时")
 
     def stop(self):
-        """只停止本实例自己启动的进程（按 PID）：先用 CDP Browser.close 优雅关闭本实例的无头浏览器，再停止隔离 Python 服务"""
+        """只停止本实例自己启动的进程（按 PID）：先用 CDP Browser.close 优雅关闭本实例的无头浏览器，再停止隔离 Python 服务，
+        最后确认它启动过的子孙进程（如假 Helper）都已退出；清理记录写到 tests/artifacts/cleanup_<name>.json"""
         close_browsers(self.jobs)
         p = self.proc
         if not p or p.poll() is not None:
             return
+        tree = descendants(p.pid)              # 停止前记录本实例的全部子孙进程（PID + 创建时间，防止 PID 复用误伤）
         # 隔离服务以 CREATE_NO_WINDOW 启动、没有控制台，无法接收 CTRL_BREAK；
         # 浏览器已经优雅关闭，这里只按 PID 结束本测试自己启动的隔离 Python 进程（与 ZERO 用 Job Object 停止子进程一致）。
         p.terminate()
@@ -164,6 +168,9 @@ class Isolated:
             p.wait(10)
         except subprocess.TimeoutExpired:
             pass
+        self.cleanup = reap(tree)
+        with contextlib.suppress(Exception):
+            save_artifact(f"cleanup_{self.name}.json", dict(self.cleanup, server_pid=p.pid))
 
     @property
     def url(self) -> str:
@@ -213,6 +220,111 @@ class Isolated:
                     c.execute("SELECT ts, tool, action, ok, detail FROM ui_actions WHERE tool=? AND ts>=? ORDER BY id", (tool, since))]
         finally:
             c.close()
+
+
+# ---------- 子孙进程（只在 Windows 上需要；只处理本实例自己启动的进程） ----------
+def _proc_table() -> dict:
+    """{pid: (ppid, exe 名)}，用 Toolhelp32 快照"""
+    if os.name != "nt":
+        return {}
+    import ctypes
+    from ctypes import wintypes
+
+    class PE(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    h = k.CreateToolhelp32Snapshot(0x2, 0)
+    out = {}
+    try:
+        e = PE()
+        e.dwSize = ctypes.sizeof(PE)
+        ok = k.Process32FirstW(ctypes.c_void_p(h), ctypes.byref(e))
+        while ok:
+            out[int(e.th32ProcessID)] = (int(e.th32ParentProcessID), e.szExeFile)
+            ok = k.Process32NextW(ctypes.c_void_p(h), ctypes.byref(e))
+    finally:
+        k.CloseHandle(ctypes.c_void_p(h))
+    return out
+
+
+def proc_created(pid: int) -> int:
+    """进程创建时间（FILETIME 整数）；进程不存在或已退出返回 0"""
+    if os.name != "nt":
+        return 0
+    import ctypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = ctypes.c_void_p
+    h = k.OpenProcess(0x1000, False, pid)              # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return 0
+    try:
+        code = ctypes.c_ulong()
+        if k.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)) and code.value != 259:   # 259 = STILL_ACTIVE
+            return 0
+        t = [ctypes.c_ulonglong() for _ in range(4)]
+        if not k.GetProcessTimes(ctypes.c_void_p(h), *[ctypes.byref(x) for x in t]):
+            return 0
+        return int(t[0].value)
+    finally:
+        k.CloseHandle(ctypes.c_void_p(h))
+
+
+def pid_alive(pid: int, created: int = 0) -> bool:
+    c = proc_created(pid)
+    return bool(c) and (not created or c == created)
+
+
+def descendants(root_pid: int) -> list:
+    """root_pid 的全部子孙进程 [{pid, exe, created}]；要求子进程晚于父进程创建（排除 PID 复用造成的假父子关系）"""
+    table = _proc_table()
+    born = {root_pid: proc_created(root_pid)}
+    out, todo = [], [root_pid]
+    while todo:
+        parent = todo.pop()
+        for pid, (ppid, exe) in table.items():
+            if ppid != parent or pid in born:
+                continue
+            c = proc_created(pid)
+            if not c or c < born[parent]:
+                continue
+            born[pid] = c
+            out.append({"pid": pid, "exe": exe, "created": c})
+            todo.append(pid)
+    return out
+
+
+def reap(tree: list, grace: float = 8.0) -> dict:
+    """等待记录下的子孙进程自行退出（假 Helper 在 stdin 关闭/父进程退出后会自己退出）；
+    宽限期后仍存活的，按精确 PID + 创建时间结束（只针对本实例自己启动的进程）"""
+    end = time.time() + grace
+    alive = list(tree)
+    while alive and time.time() < end:
+        alive = [x for x in alive if pid_alive(x["pid"], x["created"])]
+        if alive:
+            time.sleep(0.25)
+    stopped = []
+    if alive and os.name == "nt":
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = ctypes.c_void_p
+        for x in alive:
+            if not pid_alive(x["pid"], x["created"]):
+                continue
+            h = k.OpenProcess(0x0001 | 0x1000, False, x["pid"])
+            if h:
+                try:
+                    if proc_created(x["pid"]) == x["created"] and k.TerminateProcess(ctypes.c_void_p(h), 1):
+                        stopped.append(x)
+                finally:
+                    k.CloseHandle(ctypes.c_void_p(h))
+        time.sleep(0.5)
+    left = [x for x in tree if pid_alive(x["pid"], x["created"])]
+    return {"descendants": tree, "exited_by_themselves": [x for x in tree if x not in stopped and x not in left],
+            "stopped_by_pid": stopped, "still_alive": left}
 
 
 def close_browsers(root: Path) -> list:

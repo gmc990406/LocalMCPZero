@@ -37,8 +37,13 @@ def err_of(res) -> dict:
     return json.JSONDecoder().raw_decode(t[t.index("{"):])[0]   # FastMCP 可能加 "Error executing tool x: " 前缀
 
 
-def last_history(inst, tool, since):
+def last_history(inst, tool, since, wait=5.0):
+    # 未执行的调用（工具不存在/参数错误）在响应发出后才异步写入历史，负载高时可能晚几百毫秒，这里短暂轮询
+    deadline = time.time() + wait
     rows = inst.history(tool, since)
+    while not rows and time.time() < deadline:
+        time.sleep(0.2)
+        rows = inst.history(tool, since)
     assert rows, f"history 中没有 {tool} 记录"
     return rows[-1]
 

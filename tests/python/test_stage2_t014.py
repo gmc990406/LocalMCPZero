@@ -13,7 +13,7 @@ HARNESS = Path(__file__).resolve().parents[1] / "supervisor_harness" / "Supervis
 
 
 def test_t014_supervisor_self_heal():
-    out = Path(tempfile.gettempdir()) / "zvfix_build_harness"          # 只构建到 %TEMP%
+    out = Path(os.environ.get("ZVFIX_HARNESS_OUT") or (Path(tempfile.gettempdir()) / "zvfix_build_harness"))   # 只构建到 %TEMP%；并行时用不同目录
     b = subprocess.run(["dotnet", "build", str(HARNESS), "-c", "Debug", "--artifacts-path", str(out), "-nologo", "-v", "q"],
                        capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=0x08000000)
     assert b.returncode == 0, b.stdout[-3000:] + b.stderr[-2000:]

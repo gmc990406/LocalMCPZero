@@ -156,6 +156,45 @@ def _disconnect_failure(name: str, t0: float, done: bool) -> dict:
                                      + "，状态记为 suspected_disconnected"}, name, t0)
 CLIENT_NAMES: dict = {}     # User-Agent -> 客户端名称（来自 initialize 的 clientInfo）
 SID_NAMES: dict = {}        # 会话标识 -> 客户端名称
+
+
+class _SessionTracker:
+    """统计 ZERO 签发的 MCP 会话（zs-）实际承载了多少次工具调用。
+    有的客户端（如经隧道接入的 Cursor/1.0.0）每次工具调用都重新 initialize、调用后立即 DELETE，
+    这种 zs- 标识每次都不同，不能代表同一个聊天；只有被复用于第 2 次及以后的工具调用，才算"已确认"的会话。"""
+    CAP = 4096
+
+    def __init__(self):
+        self.calls: collections.OrderedDict = collections.OrderedDict()
+        self.lock = threading.Lock()
+        self.issued = self.ended = self.ended_single = 0
+
+    def issue(self):
+        with self.lock:
+            self.issued += 1
+
+    def note_call(self, sid: str) -> int:
+        with self.lock:
+            n = self.calls.pop(sid, 0) + 1
+            self.calls[sid] = n
+            while len(self.calls) > self.CAP:
+                self.calls.popitem(last=False)
+            return n
+
+    def end(self, sid: str):
+        with self.lock:
+            n = self.calls.pop(sid, None)
+            self.ended += 1
+            if not n or n <= 1:
+                self.ended_single += 1
+
+    def stats(self) -> dict:
+        with self.lock:
+            return {"issued": self.issued, "open": len(self.calls), "ended": self.ended, "ended_single_call": self.ended_single,
+                    "open_reused": sum(1 for n in self.calls.values() if n >= 2)}
+
+
+SESS = _SessionTracker()
 KIND_TEXT = {"chat": "按聊天", "session": "MCP 会话", "activity": "按时间推断", "explicit": "AI 新建", "manual": "手动拆分", "legacy": "旧版分组（推断）"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations(
@@ -457,15 +496,43 @@ _HINTS: dict = {}           # (客户端, 提示类别) -> 上次提示时间 / 
 
 
 def _actor() -> dict:
+    """执行者身份。只使用客户端真实提供、并且能跨调用保持的标识：
+       1. 上游聊天 ID（x-openai-session / _meta openai/session）            source=chat
+       2. 客户端声明的会话（x-zero-conversation-id / _meta zero/conversation_id） source=conversation
+       3. ZERO 签发的 MCP 会话（zs-），只有被复用到第 2 次工具调用后才算已识别    source=mcp_session
+       4. 都没有：按单请求隔离                                                   source=none
+    不使用 User-Agent：同类客户端的多个聊天 UA 相同（旧规则下 full|Cursor/1.0.0 会把所有 Cursor 聊天混在一起）。"""
     name, _, ua, sid = _client()
     req = REQ_INFO.get()
-    # 不使用 User-Agent 作为执行者：同类客户端的多个网页聊天可能拥有相同 UA。
-    # 能识别的真实聊天/传输会话独立归属；匿名调用按单请求隔离，不会误共享任务或浏览器。
-    scope = _upstream() or req.get("zero_conv", "") or sid
-    if not scope:
-        scope = "unbound:" + req.get("req_id", uuid.uuid4().hex)
-    return {"type": "ai", "display": name, "key": f"{MODE}|{scope}",
-            "session": scope, "identified": not scope.startswith("unbound:"), "client": ua}
+    up, zc = _upstream(), req.get("zero_conv", "")
+    calls = int(req.get("sid_calls") or 0)
+    if up:
+        scope, source, identified = up, "chat", True
+    elif zc:
+        scope, source, identified = zc, "conversation", True
+    elif sid:
+        scope, source, identified = sid, "mcp_session", calls >= 2
+    else:
+        scope, source, identified = "unbound:" + req.get("req_id", uuid.uuid4().hex), "none", False
+    return {"type": "ai", "display": name, "key": f"{MODE}|{scope}", "session": scope, "identified": identified,
+            "source": source, "session_calls": calls, "client": ua}
+
+
+def _session_label(scope: str) -> str:
+    """对外展示的会话 ID：zs- 原样；客户端提供的聊天/会话标识只显示摘要，避免回显外部原文"""
+    if scope.startswith(SID_PREFIX) or scope.startswith("unbound:"):
+        return scope[:48]
+    kind, _, raw = scope.partition(":")
+    return f"{kind}:#" + hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+SESSION_NOTICE = {
+    "none": "客户端没有提供任何会话/聊天标识，本请求独立隔离：任务不会自动续期，activity_calls 不会累计。",
+    "mcp_session": "当前 MCP 会话（zs-）只承载了 1 次工具调用，尚不能确认客户端会复用它；"
+                   "有的客户端每次调用都重新 initialize，这种标识每次都不同，不能代表同一个聊天。",
+}
+SESSION_FIX = ("若需要跨调用保持任务归属：由客户端在请求头提供 x-zero-conversation-id，或在 _meta 中提供 zero/conversation_id，"
+               "或保持同一个 MCP 会话；否则请定期用 task_update（带 task_handle）续期任务")
 
 
 def _policy() -> dict:
@@ -572,20 +639,30 @@ _PARALLEL_CAP = {"read":16,"search":4,"write":6,"command":3,"memory":8,"ui":8,"b
 
 
 class ParallelScheduler:
+    """按资源池 + 会话双重限额。waiting 只统计"排队中"（尚未拿到许可）的调用；active 是正在执行的调用。"""
     def __init__(self):
         self.pools = {k: ThreadPoolExecutor(max_workers=v, thread_name_prefix="zero-"+k) for k,v in _PARALLEL_CAP.items()}
-        self.gates, self.sessions, self.waiting, self.active, self.total = {}, {}, {}, {}, {}
+        self.gates, self.sessions, self.waiting, self.inflight, self.active, self.total = {}, {}, {}, {}, {}, {}
+        self.calls: dict = {}           # 调用 ID -> 正在执行的调用（工具名、会话、开始时间）
+        self.qstats = {k: {"count": 0, "total_ms": 0, "max_ms": 0, "last_ms": 0} for k in _PARALLEL_CAP}
+        self.busy = {k: 0 for k in _PARALLEL_CAP}           # RESOURCE_BUSY 次数
+        self.full = {k: 0 for k in _PARALLEL_CAP}           # QUEUE_FULL 次数
+        self.last_busy: dict = {}
 
-    async def run(self, name, fn, kw, actor_key, async_fn):
+    async def run(self, name, fn, kw, actor_key, async_fn, session=""):
         kind = _PARALLEL_KIND.get(name,"other")
         self.gates.setdefault(kind,asyncio.Semaphore(_PARALLEL_CAP[kind]))
         key = (kind,actor_key)
         self.sessions.setdefault(key,asyncio.Semaphore(3 if kind in ("read","memory") else 2))
         if self.waiting.get(key,0)>=8 or sum(self.waiting.values())>=120:
+            self.full[kind] += 1
             raise _gerr("QUEUE_FULL",kind+" 等待队列已满")
         self.waiting[key] = self.waiting.get(key,0)+1
+        self.inflight[key] = self.inflight.get(key,0)+1
+        queued = True
         local = global_slot = False
         t0 = time.monotonic()
+        cid = uuid.uuid4().hex[:12]
         try:
             try:
                 await asyncio.wait_for(self.sessions[key].acquire(),20)
@@ -593,29 +670,63 @@ class ParallelScheduler:
                 await asyncio.wait_for(self.gates[kind].acquire(),20)
                 global_slot = True
             except asyncio.TimeoutError:
+                self.busy[kind] += 1
+                self.last_busy[kind] = time.strftime("%H:%M:%S")
                 raise _gerr("RESOURCE_BUSY",kind+" 资源繁忙，等待超过 20 秒")
-            self.active[kind] = self.active.get(kind,0)+1
+            finally:
+                queued = False          # 排队阶段结束（拿到许可、超时或被取消）
+                self._dec(self.waiting, key)
             wait_ms = round((time.monotonic()-t0)*1000)
+            q = self.qstats[kind]
+            q["count"] += 1; q["total_ms"] += wait_ms; q["last_ms"] = wait_ms; q["max_ms"] = max(q["max_ms"], wait_ms)
+            self.active[kind] = self.active.get(kind,0)+1
+            self.calls[cid] = {"tool": name, "pool": kind, "session": session, "started": time.monotonic(), "queue_wait_ms": wait_ms}
             try:
                 if async_fn: return await fn(**kw)
                 copied = contextvars.copy_context()
                 return await asyncio.get_running_loop().run_in_executor(
                     self.pools[kind],copied.run,functools.partial(fn,**kw))
             finally:
+                self.calls.pop(cid, None)
                 self.total[kind] = self.total.get(kind,0)+1
                 self.active[kind]-=1
         finally:
+            if queued:
+                self._dec(self.waiting, key)
             if global_slot:self.gates[kind].release()
             if local:self.sessions[key].release()
-            self.waiting[key]-=1
-            if not self.waiting[key]:
-                self.waiting.pop(key,None)
+            if not self._dec(self.inflight, key):
                 self.sessions.pop(key,None)
 
+    @staticmethod
+    def _dec(d: dict, key) -> int:
+        n = d.get(key, 0) - 1
+        if n > 0:
+            d[key] = n
+        else:
+            d.pop(key, None)
+            n = 0
+        return n
+
     def snapshot(self):
-        return {"ok":True,"pools":{k:{"capacity":n,"active":self.active.get(k,0),
-            "waiting":sum(v for (pool,_),v in self.waiting.items() if pool==k),
-            "completed":self.total.get(k,0)} for k,n in _PARALLEL_CAP.items()}}
+        now = time.monotonic()
+        pools = {}
+        for k, n in _PARALLEL_CAP.items():
+            q = self.qstats[k]
+            pools[k] = {"capacity": n, "active": self.active.get(k, 0),
+                        "waiting": sum(v for (pool, _), v in self.waiting.items() if pool == k),
+                        "completed": self.total.get(k, 0),
+                        "queue_wait_ms": {"count": q["count"], "avg": round(q["total_ms"] / q["count"]) if q["count"] else 0,
+                                          "max": q["max_ms"], "last": q["last_ms"]},
+                        "resource_busy": self.busy[k], "queue_full": self.full[k]}
+            if k in self.last_busy:
+                pools[k]["last_resource_busy"] = self.last_busy[k]
+        calls = sorted(({"tool": c["tool"], "pool": c["pool"], "session": c["session"],
+                         "elapsed_ms": round((now - c["started"]) * 1000), "queue_wait_ms": c["queue_wait_ms"]}
+                        for c in list(self.calls.values())), key=lambda c: -c["elapsed_ms"])
+        return {"ok": True, "pools": pools, "active_calls": calls,
+                "totals": {"active": sum(self.active.values()), "waiting": sum(self.waiting.values()),
+                           "resource_busy": sum(self.busy.values()), "queue_full": sum(self.full.values())}}
 
 
 SCHED = ParallelScheduler()
@@ -623,12 +734,20 @@ SCHED = ParallelScheduler()
 
 @mcp.tool(annotations=RO)
 def zero_runtime_status() -> str:
-    """只读：查看各 Worker 池并发/排队数，以及本次连接能否稳定识别聊天会话。"""
+    """只读：查看各 Worker 池的执行中/排队数、每个执行中调用（工具、会话、已运行时长）、排队耗时与 RESOURCE_BUSY 统计，
+    以及本次调用的会话能否被稳定识别（session_identified）。本工具不占用 Worker 池，不计入统计。"""
     result = SCHED.snapshot()
-    result["session_identified"] = _actor()["identified"]
-    if not result["session_identified"]:
-        result["session_notice"] = "客户端未提供可识别的聊天/会话 ID。本请求独立隔离；若需要跨请求保持任务归属，应由客户端提供 x-zero-conversation-id 或 _meta 中的 zero/conversation_id"
+    a = _actor()
+    result["session_identified"] = a["identified"]
+    result["session"] = {"session_id": _session_label(a["session"]), "source": a["source"], "identified": a["identified"],
+                         "session_calls": a["session_calls"]}
+    result["mcp_sessions"] = SESS.stats()
+    if not a["identified"]:
+        result["session_notice"] = SESSION_NOTICE.get(a["source"], SESSION_NOTICE["none"]) + SESSION_FIX
     return json.dumps(result,ensure_ascii=False)
+
+
+SCHED_BYPASS = {"zero_runtime_status"}      # 只读状态查询：不排队、不占名额，统计不含自身
 
 
 def _governed(name: str, fn):
@@ -662,7 +781,10 @@ def _governed(name: str, fn):
         cancel_tok = CALL_CANCEL.set(cancel_ev)
         gone = lambda: isinstance(req, dict) and bool(req.get("disconnected"))
         try:
-            r = await SCHED.run(name, fn, kw, ctx["actor"]["key"], is_async)
+            if name in SCHED_BYPASS:
+                r = await fn(**kw) if is_async else await asyncio.to_thread(fn, **kw)
+            else:
+                r = await SCHED.run(name, fn, kw, ctx["actor"]["key"], is_async, _session_label(ctx["actor"]["session"]))
         except asyncio.CancelledError:
             cancel_ev.set()                     # 通知仍在线程中运行的工具停止等待
             await rec("已取消（客户端断开或请求被取消）：" + json.dumps(
@@ -938,17 +1060,119 @@ def search_files(pattern: str, path: str = ".", glob: str = "*", max_results: in
 
 
 # ---------------- 命令工具（仅全电脑模式，可在「权限」中关闭） ----------------
+class _TreeJob:
+    """Windows Job Object：把 run_command 启动的进程及其全部子孙放进同一个作业，命令结束时一并清理。
+    （孙进程若继承了输出管道，会让读取一直等不到 EOF，命令池名额因此卡住不归零。）"""
+    def __init__(self):
+        self.h = None
+        if not IS_WIN:
+            return
+        import ctypes
+        from ctypes import wintypes
+        self.k = k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.restype = wintypes.HANDLE
+        k.OpenProcess.restype = wintypes.HANDLE
+        self.h = k.CreateJobObjectW(None, None)
+
+    def add(self, pid: int) -> bool:
+        if not self.h:
+            return False
+        import ctypes
+        hp = self.k.OpenProcess(0x0001 | 0x0100, False, pid)        # PROCESS_TERMINATE | PROCESS_SET_QUOTA
+        if not hp:
+            return False
+        try:
+            return bool(self.k.AssignProcessToJobObject(ctypes.c_void_p(self.h), ctypes.c_void_p(hp)))
+        finally:
+            self.k.CloseHandle(ctypes.c_void_p(hp))
+
+    def alive(self) -> int:
+        """作业中仍在运行的进程数"""
+        if not self.h:
+            return 0
+        import ctypes
+        buf = (ctypes.c_ulonglong * 6)()           # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION（48 字节）
+        ok = self.k.QueryInformationJobObject(ctypes.c_void_p(self.h), 1, ctypes.byref(buf), ctypes.sizeof(buf), None)
+        if not ok:
+            return 0
+        return int(ctypes.cast(ctypes.byref(buf), ctypes.POINTER(ctypes.c_ulong))[10])   # ActiveProcesses（偏移 40）
+
+    def kill(self):
+        if self.h:
+            import ctypes
+            self.k.TerminateJobObject(ctypes.c_void_p(self.h), 1)
+
+    def close(self):
+        if self.h:
+            import ctypes
+            self.k.CloseHandle(ctypes.c_void_p(self.h))
+            self.h = None
+
+
+def _run_tree(args: list, cwd: str, timeout: float, cancelled=lambda: False) -> tuple:
+    """运行命令并收集输出；结束（正常退出 / 超时 / 取消）后清理整个进程树。返回 (退出码或 None, 输出字节, 状态, 清理的残留进程数)"""
+    job = _TreeJob()
+    p = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         start_new_session=not IS_WIN)
+    job.add(p.pid)
+    bufs = {"out": [], "err": []}
+
+    def pump(f, key):
+        with contextlib.suppress(Exception):
+            for chunk in iter(lambda: f.read1(65536) if hasattr(f, "read1") else f.read(65536), b""):
+                bufs[key].append(chunk)
+
+    th = [threading.Thread(target=pump, args=(p.stdout, "out"), daemon=True),
+          threading.Thread(target=pump, args=(p.stderr, "err"), daemon=True)]
+    for t in th:
+        t.start()
+    end, state = time.monotonic() + timeout, "exited"
+    while p.poll() is None:
+        if cancelled():
+            state = "cancelled"
+            break
+        if time.monotonic() >= end:
+            state = "timeout"
+            break
+        time.sleep(0.05)
+    for t in th:                    # 正常退出：给仍在写管道的子进程一点时间把输出写完
+        t.join(0.3 if state == "exited" else 0)
+    left = job.alive() if state == "exited" else 0
+    if IS_WIN:
+        job.kill()                  # 结束作业中剩下的全部进程（含孙进程），管道随之关闭
+    else:
+        import signal
+        with contextlib.suppress(Exception):
+            os.killpg(p.pid, signal.SIGKILL)
+    with contextlib.suppress(Exception):
+        p.wait(5)
+    for t in th:
+        t.join(2)
+    job.close()
+    for f in (p.stdout, p.stderr):
+        with contextlib.suppress(Exception):
+            f.close()
+    return p.returncode if state == "exited" else None, b"".join(bufs["out"]) + b"\n" + b"".join(bufs["err"]), state, left
+
+
 async def run_command(command: str, cwd: str = ".", timeout_seconds: int = 60) -> str:
-    """前台运行命令并返回输出（Windows 用 PowerShell）。适合 2 分钟内结束的命令；耗时任务请用 start_job。"""
+    """前台运行命令并返回输出（Windows 用 PowerShell）。适合 2 分钟内结束的命令；耗时任务请用 start_job。
+    命令结束后会清理它启动的全部子进程（需要常驻的服务请用 start_job 启动）。"""
     timeout_seconds = max(1, min(timeout_seconds, 120))
     log(f"run_command {command[:120]}")
+    args, wd = shell_args(command), safe_path(cwd)
+    ev = CALL_CANCEL.get()
+    cancelled = (lambda: ev.is_set()) if ev is not None else (lambda: False)
+
     def _run():
-        try:
-            r = subprocess.run(shell_args(command), cwd=safe_path(cwd), capture_output=True, timeout=timeout_seconds)
-            out = (r.stdout + b"\n" + r.stderr).decode("utf-8", errors="replace").strip()
-            return f"[退出码 {r.returncode}]\n{clip(out)}"
-        except subprocess.TimeoutExpired:
-            return f"超时（{timeout_seconds} 秒）。耗时任务请改用 start_job。"
+        code, raw, state, left = _run_tree(args, wd, timeout_seconds, cancelled)
+        out = raw.decode("utf-8", errors="replace").strip()
+        note = f"\n（命令已结束，已清理它遗留的 {left} 个子进程；需要常驻的进程请用 start_job）" if left else ""
+        if state == "timeout":
+            return f"超时（{timeout_seconds} 秒），已结束命令及其子进程。耗时任务请改用 start_job。" + (f"\n{clip(out)}" if out else "")
+        if state == "cancelled":
+            return "已取消（客户端断开），已结束命令及其子进程。" + (f"\n{clip(out)}" if out else "")
+        return f"[退出码 {code}]\n{clip(out)}{note}"
     return await asyncio.get_running_loop().run_in_executor(SCHED.pools["command"], _run)
 
 
@@ -1652,8 +1876,14 @@ def task_create(title: str, plan: str = "", kind: str = "manual_plan", phase: st
         nxt = ["执行计划；阶段变化时调用 task_update", "完成后调用 task_complete 写明结果"]
         if need:
             nxt.insert(0, f"该任务需要用户在 ZERO「治理中心 → 任务中心」中批准后，高风险工具才能使用")
-        return _j({"ok": True, "task_id": r["id"], "task_handle": r["lease_token"], "state": r["state"], "approval": r["approval"],
-                   "message": "任务已登记" + ("，等待用户批准" if need else ""), "next_actions": nxt})
+        a = _actor()
+        out = {"ok": True, "task_id": r["id"], "task_handle": r["lease_token"], "state": r["state"], "approval": r["approval"],
+               "message": "任务已登记" + ("，等待用户批准" if need else ""), "next_actions": nxt,
+               "session_identified": a["identified"], "session_source": a["source"]}
+        if not a["identified"]:
+            out["session_notice"] = SESSION_NOTICE.get(a["source"], SESSION_NOTICE["none"]) + SESSION_FIX
+            nxt.insert(0, "会话尚未被识别：工具调用可能不会自动计入本任务；请每隔一段时间调用 task_update（带 task_handle）续期")
+        return _j(out)
     return _gov_call(go)
 
 
@@ -1880,6 +2110,8 @@ def with_auth(app):
             return await app(scope, receive, send)
         if method == "DELETE" and info["sid"]:     # 客户端结束会话
             _reqlog(method, scope, headers, info)
+            SESS.end(info["sid"])
+            SID_NAMES.pop(info["sid"], None)
             return await _send_json(send, 200, {"ok": True})
         if method != "POST":
             _reqlog(method, scope, headers, info)
@@ -1893,11 +2125,16 @@ def with_auth(app):
             label = meta.get("zero/conversation_id")
             if isinstance(label, str) and label:
                 info["zero_conv"] = "zero:" + label[:200]
+        if info.get("call") and info["sid"] and not info.get("init"):
+            info["sid_calls"] = SESS.note_call(info["sid"])
         if not (ua.startswith("ZERO-HealthProbe") and info.get("rpc") == ["ping"]):   # ZERO 自己的健康探针不占诊断记录
             _reqlog(method, scope, headers, info)
         if info.get("init") and HISTORY_DB:    # 新会话：签发 ZERO 自己的会话标识，支持的客户端会在后续请求中回传
             info["sid"] = SID_PREFIX + uuid.uuid4().hex[:16]
             SID_NAMES[info["sid"]] = info["init"]
+            SESS.issue()
+            while len(SID_NAMES) > 4096:
+                SID_NAMES.pop(next(iter(SID_NAMES)))
             log(f"客户端连接：{info['init']} · 会话 {info['sid'][3:9]}")
             send = _with_session_header(send, info["sid"])
         elif info["sid"] and info["sid"] not in SID_NAMES and ua in CLIENT_NAMES:
