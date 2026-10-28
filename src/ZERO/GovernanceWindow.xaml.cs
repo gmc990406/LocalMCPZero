@@ -405,7 +405,8 @@ public partial class GovernanceWindow : UserControl, ISizeTierAware
         TaskEmpty.Text = _taskFilter switch { "active" => "没有进行中的任务", "attention" => "没有需要关注的任务", _ => "没有任务" };
         TaskEmpty.Visibility = ts.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         ShowTask();
-        Hint("任务由 AI 登记（task_create）或由记忆库检查生成；同一任务同一时刻只会被一个 AI 领取，租约过期自动回到队列。");
+        Hint("任务由 AI 登记（task_create）或由记忆库检查生成，同一任务同一时刻只会被一个 AI 领取。AI 自己登记的任务租约到期后标记为「已超时/疑似遗弃」，" +
+             "原执行者在宽限期内仍可用原 task_handle 补交完成；记忆维护任务到期后重新排队，超过重试上限进入失败。");
     }
 
     void TaskList_SelectionChanged(object s, SelectionChangedEventArgs e)
