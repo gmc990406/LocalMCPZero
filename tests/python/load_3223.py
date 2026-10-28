@@ -103,6 +103,17 @@ def gis_digest(gis: Path) -> dict:
     return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()[:16] for p in sorted(gis.glob("*.csv"))}
 
 
+async def _read_shared(p, tries=40):
+    """测试客户端旁路直读共享文件：与服务端原子替换(os.replace)竞争时 Windows 会短暂拒绝访问，退避重试。"""
+    for i in range(tries):
+        try:
+            return p.read_text(encoding="utf-8")
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            await asyncio.sleep(min(0.01 * (2 ** i), 0.2))
+
+
 class Load:
     def __init__(self, minutes: float, out: Path, seed: int = 1):
         self.minutes, self.out, self.rnd = minutes, out, random.Random(seed)
@@ -217,7 +228,7 @@ class Load:
                     m = SHA_RX.search(r.get("_text", ""))
                     if not m:
                         break
-                    txt = shared.read_text(encoding="utf-8")
+                    txt = await _read_shared(shared)   # 服务端 os.replace 期间直接打开可能 PermissionError，重试
                     last = txt.rstrip("\n").split("\n")[-1]
                     e = await s.call("edit_file", {"path": str(shared), "old_text": last + "\n", "new_text": f"{last}\n- code-{idx} #{n}\n",
                                                    "expected_sha256": m.group(1)}, expect=EXPECT["code_shared"])
