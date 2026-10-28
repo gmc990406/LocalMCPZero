@@ -865,6 +865,7 @@ def _governed(name: str, fn):
                 log(f"{name} 失败：{info.get('code')} trace={info['trace_id']} {str(info.get('message', ''))[:160]}")
                 await rec("失败：" + json.dumps(info, ensure_ascii=False), False)
                 raise ToolError(json.dumps(info, ensure_ascii=False)) from None
+            log(f"{name} 异常：{type(e).__name__}: {str(e)[:200]}")
             await rec(f"错误：{e}", False)
             raise
         finally:
@@ -994,6 +995,7 @@ DEFAULT_NEXT_ACTIONS = {
     "USE_SUBMIT": ["改用 message 指明的提交方式"],
     "FILE_REVISION_REQUIRED": ["先读取文件获得当前 revision，再带 revision 写入"],
     "FILE_REVISION_CONFLICT": ["文件已被修改：重新读取后合并改动再写入，不要覆盖他人修改"],
+    "FILE_BUSY": ["文件正被其他程序占用：稍后重新 read_file 取得 SHA256，再带 expected_sha256 写入"],
     "PROTECTED": ["该对象受保护，不能修改或删除；请用户处理"],
     "DELETED": ["对象已删除：需要时从回收站恢复或重新创建"],
     "NOT_IN_TRASH": ["对象不在回收站中，无需恢复"],
@@ -1132,7 +1134,15 @@ def _atomic_text(p: Path, text: str):
             h.write(text)
             h.flush()
             os.fsync(h.fileno())
-        os.replace(tmp, p)
+        for i in range(12):
+            try:
+                os.replace(tmp, p)
+                break
+            except PermissionError as e:
+                # Windows：目标正被其他线程/进程打开（如并发 read_file）时 os.replace 报 WinError 5/32，短暂重试
+                if i == 11:
+                    raise _gerr("FILE_BUSY", f"文件正被占用，暂时无法替换：{disp(p)}（{e.strerror or e}）；稍后重新读取再写入") from None
+                time.sleep(min(0.01 * (2 ** i), 0.25))
     finally:
         if tmp and tmp.exists():
             with contextlib.suppress(OSError): tmp.unlink()
