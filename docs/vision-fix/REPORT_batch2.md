@@ -59,7 +59,7 @@
 | T041（3000 会话 + 2000 事件下异步加载与虚拟化） | PASS | stage5_t041.json：list_items 500（「全部」页上限 500），已实现行 10，时间线已实现 8；最长 UI 阻塞 37.2 ms，20 次切换中调度最大间隔 47 ms |
 | T042（托盘通知聚合去重、点击跳转会话） | PASS | stage5_t042_notifier.json（14 个自测项全部通过）、stage5_t042_click.json/png |
 | T045（失联 / 服务停止时绝不显示为已完成） | PASS | stage5_t045_lost.*：显示疑似失联、最后活动、当前状态未知；stage5_t045_down.*：所有未结束会话显示「未知 / 等待重接」并带「上次已知」，顶部统计显示「MCP 未知 / 等待重接」 |
-| T029–T038、T043、T044 | NOT_RUN | 属于阶段 6–7 |
+| T029–T038、T043、T044 | 见 §10 | 在阶段 6–7 中已运行 |
 
 ## 4. 迁移证据（stage3_migration_live_copy.json，对生产库的副本执行）
 
@@ -127,3 +127,151 @@
   - Debug 和 Release 两种构建（输出到 %TEMP%）。
   - 迁移复验（再取一份真实库副本）。
   - 产出 RESULT.md，整理全部用例的 PASS/FAIL 和证据。
+
+---
+
+# 第二批第二段报告：阶段 6–7（含 UI 复审）
+
+本段沿用前面的隔离方式：
+- 工作树 `%TEMP%\zvfix`，分支 `feature/vision-fix`。
+- 只做本地提交，未推送，**deployed=NO**。
+- 端口从 18767 起，环境目录 `%TEMP%\zvfix_a_env\*`。
+- 构建输出：Debug 到 `%TEMP%\zvfix_build_b`，Release 到 `%TEMP%\zvfix_build_r`。
+
+运行中的 ZERO 35740、MCP 31616 和 cloudflared 32396 都没有重启、部署或结束；没有写 HOUSE；没有修改任务包文档或 LocalMCP\doc。
+
+## 9. 提交（阶段 6 起）
+
+| 阶段 | 提交 | 内容 |
+|---|---|---|
+| 6a | e8d554f | 文案更正（Permissions.cs 等） |
+| 6b | 8b5a305 | `_base_instructions` 视觉会话约定；错误返回统一带 `next_actions` / `retry_after`；并发池上限可配置（`pool.caps` / `pool.queue_total` / `pool.wait_seconds`） |
+| 6c | a1a830c | `foreground_changed` 策略开关（默认只报告，不判失败） |
+| 6d | 3f8bb1b | 测试 T043/T044、O1/O3/O4 与前台变化策略 |
+| O2 | 10ca5eb | run_command 进程树作业创建或加入失败时不再静默 |
+| UI 复审 | 79af714 … 3afa8fe | UI 改版与三轮复审：ff71965、310e1a6、2d3ccf9、01cc0b7、e849005、b2785f5，最后是 3afa8fe（触发方单行省略加 ToolTip、紧凑档回滞 <400/>440、720+横幅用例、720 阈值 80） |
+| 7 | 40b3890 | 浏览器池上限策略；run_command 文档注明「不受 CAS 保护」 |
+| 7 | 336c5f3 | 多会话模拟客户端 `sim_client.py` 与 10 会话（3 GIS / 2 记忆 / 2 窗口 / 3 写代码）压测脚本 `load_3223.py` |
+| 7 | 49b03db | `test_stage7_parallel.py`（T029–T034、T036–T038，共 11 项）；sim_client 断开时的 CancelledError 处理 |
+| 7 | ef53d95 | **产品修复**：高并发下历史记录丢失（详见 §11）；压测脚本崩溃注入时刻修正 |
+| 报告 | 本提交 | REPORT_batch2.md 扩充 |
+
+## 10. 用例结果（证据在 `tests/artifacts/`、`%TEMP%\zvfix_ui\`；均未提交）
+
+| 用例 | 结果 | 证据 / 说明 |
+|---|---|---|
+| T006–T008 | PASS | §3 |
+| T017–T028 | PASS | §3 |
+| T029（10 个聊天同时调用同一工具） | PASS | tests/artifacts/stage7_*.json |
+| T030（慢搜索不阻塞短读） | PASS | 4 个搜索各约 13 s 时，服务端读取 p95 6 ms |
+| T031（GIS 读者 + worktree 开发者并行） | PASS | tests/artifacts/stage7_*.json |
+| T032（记忆并行，revision 防脏写） | PASS | tests/artifacts/stage7_*.json |
+| T033（UI 观察并行，写操作互斥） | PASS | tests/artifacts/stage7_*.json |
+| T034（浏览器池上限与空闲回收） | PASS | 空闲内存 <4 GB 时上限 4，空闲 5 s 回收 |
+| T035（长时间运行） | **PASS（缩短版，5 分钟，不是规定的 30 分钟）** | 见 §11 |
+| T036（过载可预期、公平；20 会话低负载默认值） | PASS | 30 会话、command=3、queue_total=6：QUEUE_FULL/RESOURCE_BUSY 均带 retry_after，重试后全部完成，transport_errors=0 |
+| T037（中等负载下短读 p95<500 ms） | PASS | 2 个间歇搜索 + 6 个读者，30 s |
+| T037b（搜索池饱和时排队有界） | PASS | 4 个连续搜索，waiting=0，p95<2000 ms；见 §13 风险 1 |
+| T038（3 个 AI 同一项目） | PASS | tests/artifacts/stage7_*.json |
+| T039–T042、T045 | PASS | §3 |
+| T043、T044 | PASS | test_stage6_guidance.py |
+| A2 | PASS | 20ecb3c |
+| X2 | PASS | §3 |
+| O1（历史按会话头分组） | PASS | test_o1_history_grouping_with_conversation_header |
+| O2（作业失败有记录，不静默） | PASS | test_o2_job_failure_is_recorded_not_silent |
+| O3（取消文案） | PASS | test_o3_cancel_wording_static |
+| O4（关闭时作业结束孙进程） | PASS | test_o4_job_kill_on_close_catches_grandchild |
+| 迁移复验（新取真实库副本） | NOT_RUN | 因额度缩减跳过；沿用阶段 3 的证据（§4）。阶段 3 之后没有新增数据库迁移 |
+| Debug / Release 构建 | PASS（Debug 与 Release 均 0 错误） | build_debug_s7.txt / build_release_s7.txt |
+| 完整回归 `pytest tests/python` | PASS：90 passed / 0 failed，用时 11 分 55 秒；输出中的 CancelledError 堆栈是客户端断开时的告警，见 §13 第 2 条 | regression_s7_full.txt |
+
+第一批 T001–T005、T009–T016 的结果见 REPORT_batch1.md（T014 为组件级）。
+
+## 11. T035 缩短版连续运行（`load_3223.py --minutes 5`）
+
+**第 1 次（t035_5min）：FAIL，并由此发现一个产品缺陷。** 12 项检查中有 2 项失败：
+- `identity_attribution`：每个模拟聊天都只对应 1 个历史分组，没有串号；但每个会话少记了 2–7 条调用。
+  - server.log 中出现 47 次「写入历史失败：database is locked」。
+  - 原因：`history_record` 使用延迟事务，先读后写；在 WAL 模式下并发写入时，读锁升级为写锁会直接报 locked，不等待。当时机器空闲内存最低只有 519 MB，加剧了这一问题。
+  - **修复（ef53d95）**：写入改为 `BEGIN IMMEDIATE`，遇到 locked/busy 时最多退避重试 3 次（每次 0.1–0.3 s）。
+- `no_unexpected_errors`：1 次 BROWSER_CRASHED。这是压测脚本的问题：它在崩溃注入调用返回后才记录崩溃时刻，而注入期间已有调用拿到了崩溃结果。现已改为先记录时刻再注入。
+
+**第 2 次（t035_5min_b，修复并重建后）：12/12 PASS**
+- 共 10 个会话，客户端最大重叠 10；历史记录条数与客户端调用数逐会话完全一致（例如 code-1 为 515/515）；server.log 中没有写入失败。
+- 短读 1455 次全部成功：p50 102 ms、p95 1061 ms、p99 2.6 s，含崩溃、最小化、取消等干预。
+  - 这里是端到端时间，包含 Python 客户端和 GIL 竞争，不是服务端执行时间；服务端口径见 T037。
+- 服务进程：工作集 74.5→80.6 MB（峰值 82）；句柄 868→1008；线程 27→46；排队峰值 0。
+- 结束时池已清空，无残留进程，前台窗口不是我们的。
+- history.db 从 8.9 MB 增长到 17.6 MB（库副本中原有生产记录，加上约 3900 条调用）。
+- 限制：5 分钟不足以判断句柄和线程是否持续增长，**30 分钟运行未执行**，列为遗留项。
+
+## 12. 验收入口（给测试工程师）
+
+所有命令都在 `%TEMP%\zvfix` 下执行，使用隔离端口（≥18767）、隔离数据目录和隔离构建；令牌只通过环境变量传递，不写入文件。
+
+1. **启动隔离实例**：`python tests/python/start_isolated.py`（基于 `zvfix_env.Isolated`）。
+   - 环境变量：`ZVFIX_ENV_ROOT`、`ZVFIX_PORT_START=18767`、`ZVFIX_ZERO_EXE=%TEMP%\zvfix_build_b\...\ZERO.exe`。
+   - 启动前先确认端口没有被其他实例占用。
+2. **10 会话模拟客户端**：`python tests/python/sim_client.py --port <隔离端口> --sessions 10 --tool read_file --args "{...}" --rounds 3`。
+   - 令牌按脚本说明从环境变量读取。
+   - 每个会话使用稳定的聊天标识；未生效的文本结果按失败计。
+3. **压测脚本**：`python tests/python/load_3223.py --minutes N --out <目录>`，或 `%TEMP%\zvfix_tools\run_load.ps1 -Minutes N -OutDir <目录>`。
+   - 脚本自带隔离实例，以 3 GIS / 2 记忆 / 2 窗口 / 3 写代码的组合运行，并注入干预。
+   - 输出 summary.json（12 项检查）、raw_calls.jsonl 和 resources.jsonl。
+4. **pytest**：`%TEMP%\zvfix_tools\run_t.ps1 -Out <名称>.txt -Files <测试路径>`，输出写到 `%TEMP%\zvfix_ui\`。
+
+## 13. 高风险 / 未解决问题
+
+1. **进程内 CPU 密集搜索与事件循环争用 GIL**。4 个连续搜索时，端到端短读 p95 约 840 ms，而服务端执行 p95 为 110 ms，排队为 0。缓解方向：把搜索移到子进程，或在搜索中让出 GIL。目前只用 T037b 把排队控制在有界范围内。
+2. **mcp 客户端库的 terminate_session 在断开时偶发抛出 CancelledError**。这发生在全部调用完成之后，属于客户端库的问题；sim_client 已记录并吞掉这个异常（`client_teardown_cancelled`）。
+3. **历史写入在极端负载下仍可能失败**：重试 3 次后仍失败时，只写日志，不会影响工具结果。第 2 次运行中没有出现。
+4. **30 分钟连续运行未执行**，只有 5 分钟的结果。
+5. 软错误（soft_error）仍以纯文本结果返回，客户端只能靠文本识别（待用户确认）。
+
+## 14. 待用户确认
+
+- 保留期默认值 **「待用户确认」**：abandoned_hours=24、screenshot_days=7、screenshot_max_mb=1024；事件和会话记录不自动删除。
+- **`foreground_changed` 维持为报告级字段**：默认只报告，不判失败。可通过 6c 引入的策略开关改为判失败。
+- 「全部」页上限 500 条（可配置范围 50–5000）。
+- 软错误以纯文本返回。
+
+**网址打码启发式**（复制诊断信息时使用；`VisualSessionStore.BareUrlRx` / `MaskUrls`，自检用例在 `App.xaml.cs`）：
+- 带协议的网址只保留 `scheme://host`，IPv6 带方括号。
+- 无协议的 `www.*`，以及「主机 + 端口或路径」形式，只保留主机。
+- mailto 只保留域名：`mailto:…@example.com`。
+- 不打码的内容：普通中文、文件名、相对路径、版本号、邮箱。
+- 已知限制：启发式匹配可能误判。例如形如 `a.bc/xyz` 的文件路径可能被当成网址，属于遗留项。
+
+## 15. R01–R08 对应
+
+| 需求 | 对应用例 / 实现 | 状态 |
+|---|---|---|
+| R01 AI 主动选择视觉工具与验证 | `_base_instructions` 约定、`next_actions`（6b）；T017–T021、T043、T044 | PASS |
+| R02 用户正常工作时 AI 仍稳定 | 后台原生消息、不抢焦点；T006–T008、T022–T025；`foreground_changed` | PASS（非标准控件仍走 UIA，见 §7.2） |
+| R03 清楚展示视觉进度和完成情况 | 面板、通知、UI 复审；T039–T042、T045 | PASS |
+| R04 同一 MCP 工具真正多会话并发 | 调度池、会话信号量、可配置上限；T029–T038、T035 缩短版 | PASS（GIL 风险见 §13.1；30 分钟运行未执行） |
+| R05 视觉、控件和 Web GIS 的真实人手式验收 | T026、T027、Win32/Leaflet 夹具 | PASS（自动化部分）；人工验收待测试工程师进行 |
+| R06 P0 稳定性 | 批次 1、O1–O4、X2，以及历史丢失修复（ef53d95） | PASS |
+| R07 观测授权与安全体验 | 保留现有授权；A2 文案；网址打码 | PASS |
+| R08 完成定义 | 本报告；没有部署 | 进行中：待用户确认项和遗留项见 §14、§16 |
+
+## 16. 遗留项
+
+1. 30 分钟连续运行（T035 完整版）未执行。
+2. 迁移复验（新取真实库副本）未执行。
+3. 搜索的 GIL 争用：建议把搜索移到子进程。
+4. 「截图↓」提示目前不能用 Tab 聚焦。
+5. 紧凑档下第三行字段被截掉一半。
+6. 网址打码启发式可能误判。
+7. 回滞阈值（<400 进入 / >440 退出）没有自动化的窗口缩放测试。
+8. 软错误以纯文本返回。
+9. 更多负载组合（更长时间、更多会话）。
+
+## 17. 部署与回退
+
+- **deployed=NO**：只做了本地提交，生产实例、生产库和 bin\Debug 都没有动。
+- 回退方式：不合并 `feature/vision-fix`，或删除工作树和本地分支即可。生产环境未受影响，不需要额外操作。
+- **HOUSE 未写入**；任务包文档和 LocalMCP\doc 未修改。
+- 附带说明：调试时曾误写 `C:\Users\Public\placeholder_never_used.txt`，随即删除，并已确认不存在。
+
+本报告不代表全部完成：遗留项和待用户确认项见 §14、§16。
