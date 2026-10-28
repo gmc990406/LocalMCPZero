@@ -128,7 +128,7 @@ NOTE = RO if TRUST else ToolAnnotations(readOnlyHint=False, destructiveHint=Fals
 
 # ---------------- 历史记录（按 MCP 会话 / 按工具存储在本机 SQLite） ----------------
 # 分组规则（只使用真实存在的标识，不编造聊天 ID）：
-#   0. 客户端在请求中提供聊天标识（如 ChatGPT 的 x-openai-session）→ 同一个聊天归为一组（kind=chat），最准确
+#   0. 客户端在请求中提供聊天标识（ChatGPT 的 x-openai-session，或任意客户端的 x-zero-conversation-id）→ 同一个聊天归为一组（kind=chat），最准确
 #   1. 客户端支持 MCP 会话（回传 Mcp-Session-Id）→ 同一会话的操作归为一组（kind=session）
 #   2. 不支持 → 按「同一客户端 + 30 分钟内」推断分组（kind=activity，界面标注“推断”）
 #   3. AI 可用 history_note(new_conversation=True) 新开一组（kind=explicit），
@@ -148,12 +148,17 @@ def call_cancelled() -> bool:
     return bool(ev is not None and ev.is_set())
 
 
-def _disconnect_failure(name: str, t0: float, done: bool) -> dict:
-    """客户端在结果送达前断开：不能算完成（任务包 03：suspected_disconnected）"""
-    return _norm_failure({"ok": False, "code": "CLIENT_DISCONNECTED", "status": "suspected_disconnected",
-                          "message": "客户端连接在调用完成前断开（取消或隧道中断），结果未送达"
-                                     + ("；工具已执行完毕但不计为完成" if done else "；已通知工具尽快停止")
-                                     + "，状态记为 suspected_disconnected"}, name, t0)
+def _disconnect_failure(name: str, t0: float, done: bool, result=None) -> dict:
+    """客户端在结果送达前断开：不能算完成（任务包 03：suspected_disconnected）。
+    result 是工具实际返回的内容：工具因取消提前结束（例如 run_command 已结束进程树）时如实说明，而不是写“已执行完毕”"""
+    stopped = done and isinstance(result, str) and result.startswith("已取消")
+    tail = ("；工具收到取消后已提前停止（" + result.split("\n", 1)[0][:80] + "），未执行完毕" if stopped
+            else "；工具已执行完毕但不计为完成" if done else "；已通知工具尽快停止")
+    info = {"ok": False, "code": "CLIENT_DISCONNECTED", "status": "suspected_disconnected",
+            "message": "客户端连接在调用完成前断开（取消或隧道中断），结果未送达" + tail + "，状态记为 suspected_disconnected"}
+    if done:
+        info["tool_outcome"] = "stopped_early" if stopped else "finished"
+    return _norm_failure(info, name, t0)
 CLIENT_NAMES: dict = {}     # User-Agent -> 客户端名称（来自 initialize 的 clientInfo）
 SID_NAMES: dict = {}        # 会话标识 -> 客户端名称
 
@@ -322,9 +327,16 @@ def _upstream() -> str:
     return info.get("up", "") if isinstance(info, dict) else ""
 
 
+def _hist_chat() -> str:
+    """历史分组用的稳定聊天标识：上游聊天 ID 优先，其次客户端声明的 x-zero-conversation-id（zero:…）。
+    每次调用都重新 initialize 的客户端只要带对话头，也会归到同一组（与治理任务 / 运行状态的会话口径一致）"""
+    info = REQ_INFO.get()
+    return (info.get("up") or info.get("zero_conv") or "") if isinstance(info, dict) else ""
+
+
 def _new_group(c, kind: str, now: float) -> int:
     name, key, ua, sid = _client()
-    up = _upstream()
+    up = _hist_chat()
     if up:
         kind, sid = "chat", ""
     elif sid:   # 一个会话同一时刻只绑定一个组
@@ -336,7 +348,7 @@ def _new_group(c, kind: str, now: float) -> int:
 def _conversation(c, now: float) -> int:
     """找到当前请求所属的组，没有就新建"""
     _, key, _, sid = _client()
-    up = _upstream()
+    up = _hist_chat()
     if up:
         row = c.execute("SELECT id FROM conversations WHERE upstream_id=? AND mode=? ORDER BY id DESC LIMIT 1",
                         (up, MODE)).fetchone()
@@ -807,8 +819,8 @@ def _governed(name: str, fn):
         finally:
             CALL_CANCEL.reset(cancel_tok)
         if gone():
-            info = _disconnect_failure(name, t0, True)
-            log(f"{name} 完成时客户端已断开：trace={info['trace_id']}，不计为完成")
+            info = _disconnect_failure(name, t0, True, r)
+            log(f"{name} 完成时客户端已断开：trace={info['trace_id']}，{info.get('tool_outcome')}，不计为完成")
             await rec("失联：" + json.dumps(info, ensure_ascii=False), False)
             raise ToolError(json.dumps(info, ensure_ascii=False))
         fail = _failure_of(r) if name not in RAW_OUTPUT_TOOLS else None
@@ -1073,6 +1085,41 @@ class _TreeJob:
         k.CreateJobObjectW.restype = wintypes.HANDLE
         k.OpenProcess.restype = wintypes.HANDLE
         self.h = k.CreateJobObjectW(None, None)
+        self.kill_on_close = False
+        if self.h:
+            # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE：即使 MCP 服务进程在命令执行中崩溃，作业句柄关闭时系统也会结束其中全部进程
+            class _IO(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_ulonglong) for n in ("r", "w", "o", "rt", "wt", "ot")]
+
+            class _Basic(ctypes.Structure):
+                _fields_ = [("a", ctypes.c_longlong), ("b", ctypes.c_longlong), ("LimitFlags", wintypes.DWORD),
+                            ("minws", ctypes.c_size_t), ("maxws", ctypes.c_size_t), ("apl", wintypes.DWORD),
+                            ("aff", ctypes.c_size_t), ("pc", wintypes.DWORD), ("sc", wintypes.DWORD)]
+
+            class _Ext(ctypes.Structure):
+                _fields_ = [("Basic", _Basic), ("Io", _IO), ("pml", ctypes.c_size_t), ("jml", ctypes.c_size_t),
+                            ("ppmu", ctypes.c_size_t), ("pjmu", ctypes.c_size_t)]
+            info = _Ext()
+            info.Basic.LimitFlags = 0x2000
+            self.kill_on_close = bool(k.SetInformationJobObject(ctypes.c_void_p(self.h), 9, ctypes.byref(info), ctypes.sizeof(info)))
+
+    @staticmethod
+    def popen(args: list, **kw):
+        """Windows：以 CREATE_SUSPENDED 启动 → 放入作业 → 再恢复运行，消除“启动到入作业之间派生的孙进程漏网”的时间窗。
+        返回 (Popen, job)。非 Windows 直接启动（新进程组）。"""
+        job = _TreeJob()
+        if not (IS_WIN and job.h):
+            return subprocess.Popen(args, start_new_session=not IS_WIN, **kw), job
+        import ctypes
+        p = subprocess.Popen(args, creationflags=0x00000004, **kw)          # CREATE_SUSPENDED
+        job.add(p.pid)
+        ntdll = ctypes.WinDLL("ntdll")
+        if ntdll.NtResumeProcess(ctypes.c_void_p(int(p._handle))) != 0:      # 恢复失败：不能留下挂起的子进程
+            with contextlib.suppress(Exception):
+                p.terminate()
+            p.wait(5)
+            raise OSError("命令进程启动后无法恢复运行（NtResumeProcess 失败）")
+        return p, job
 
     def add(self, pid: int) -> bool:
         if not self.h:
@@ -1111,10 +1158,7 @@ class _TreeJob:
 
 def _run_tree(args: list, cwd: str, timeout: float, cancelled=lambda: False) -> tuple:
     """运行命令并收集输出；结束（正常退出 / 超时 / 取消）后清理整个进程树。返回 (退出码或 None, 输出字节, 状态, 清理的残留进程数)"""
-    job = _TreeJob()
-    p = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         start_new_session=not IS_WIN)
-    job.add(p.pid)
+    p, job = _TreeJob.popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     bufs = {"out": [], "err": []}
 
     def pump(f, key):
@@ -1707,8 +1751,16 @@ def _policy_hint() -> str:
         return ""
 
 
-def refresh_instructions():
-    """每次客户端连接时刷新服务说明（带上最新的置顶记忆和任务策略）"""
+_INSTR_AT = [0.0]
+INSTR_TTL = 5.0         # 每次调用都重新 initialize 的客户端（隧道）：5 秒内复用上次生成的说明，不再每次读两个数据库
+
+
+def refresh_instructions(force: bool = True):
+    """客户端连接时刷新服务说明（带上最新的置顶记忆和任务策略）。force=False 时 5 秒内不重复生成"""
+    now = time.monotonic()
+    if not force and now - _INSTR_AT[0] < INSTR_TTL:
+        return
+    _INSTR_AT[0] = now
     mcp._mcp_server.instructions = BASE_INSTRUCTIONS + MEM_HINT + _policy_hint() + pinned_memories()
 
 
@@ -1785,7 +1837,7 @@ def history_note(title: str = "", summary: str = "", memories: str = "", new_con
     conversation_id=编号：把当前会话接回之前的组（同一个聊天里之前 history_note 返回过的编号），之后的操作也记到那一组。
     客户端提供聊天标识时（如 ChatGPT），ZERO 会自动按聊天归组，new_conversation 和 conversation_id 会被忽略。"""
     _, key, _, sid = _client()
-    up = _upstream()
+    up = _hist_chat()
     now = time.time()
     with _db() as c:
         if up:
@@ -1826,11 +1878,27 @@ def history_note(title: str = "", summary: str = "", memories: str = "", new_con
             mem = "\n记忆库：" + "；".join(memory_save(ln) for ln in lines)
         else:
             mem = "\n（记忆库未启用或不允许 AI 写入，memories 未保存）"
+    mem += _unfinished_hint()
     if up:
         return f"已保存到分组 #{cid}（{KIND_TEXT.get(kind, kind)}：ZERO 会自动把同一个聊天的操作归到这一组）。" + mem
     tip = "" if sid else "（当前客户端未提供聊天或会话标识，分组按时间推断）"
     return (f"已保存到分组 #{cid}（{KIND_TEXT.get(kind, kind)}）{tip}。"
             f"在同一个聊天里之后再调用 history_note 时可传 conversation_id={cid}，保证记录归到同一组。" + mem)
+
+
+def _unfinished_hint() -> str:
+    """history_note 末尾提示：调用方自己登记、还没结束的计划任务（含已超时但仍在宽限期内的）"""
+    if not (G and GOV_DB and "task_complete" in globals().get("TOOL_NAMES", set())):
+        return ""
+    try:
+        rows = G.unfinished_tasks(GOV_DB, _actor()["key"], G.pfloat(_policy(), "task.expiry_grace_minutes"))
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    items = "；".join(f"{r['id']}「{r['title'][:40]}」（{G.STATE_TEXT.get(r['state'], r['state'])}）" for r in rows)
+    return (f"\n你有未结束的任务：{items}。如果已经做完，请用 task_complete（带 task_handle）结束；"
+            "已超时的任务在宽限期内仍可用原 task_handle 结束。")
 
 
 # ---------------- 任务计划（AI 登记、ZERO 持久化；严格模式下作为高风险工具的前置条件） ----------------
@@ -1891,8 +1959,9 @@ def task_update(task_id: str, task_handle: str, phase: str = "", plan: str = "",
     """更新自己登记的任务：phase 当前阶段，plan 新的完整计划（每行一步，留空不改），note 进展说明。同时续期任务。"""
     def go():
         steps = [x.strip() for x in plan.splitlines() if x.strip()][:50] if plan else None
+        pol = _policy()
         r = G.task_update(GOV_DB, task_id, task_handle, MODE, _actor(), phase or None, steps, redact(note, 1000),
-                          G.pint(_policy(), "task.lease_minutes"))
+                          G.pint(pol, "task.lease_minutes"), G.pfloat(pol, "task.expiry_grace_minutes"))
         return _j({"ok": True, "task_id": r["id"], "state": r["state"], "phase": r["phase"], "approval": r["approval"]})
     return _gov_call(go)
 
@@ -1909,7 +1978,7 @@ def task_get(task_id: str) -> str:
 
 
 def task_list(state: str = "", kind: str = "", mine: bool = False, limit: int = 20) -> str:
-    """列出任务。state 可用逗号分隔多个（queued, leased, running, review_required, completed, deferred, failed, cancelled）；
+    """列出任务。state 可用逗号分隔多个（queued, leased, running, review_required, completed, deferred, failed, cancelled, abandoned）；
     kind：manual_plan / ui_validation / memory_review；mine=True 只看自己登记或领取的任务。"""
     def go():
         rows = G.task_list(GOV_DB, MODE, state, kind, max(1, min(int(limit), 100)), _actor()["key"] if mine else "")
@@ -1921,9 +1990,11 @@ def task_list(state: str = "", kind: str = "", mine: bool = False, limit: int = 
 
 def task_complete(task_id: str, task_handle: str, result: str, evidence: str = "", failed: bool = False) -> str:
     """结束自己登记的任务：result 写结果，evidence 写可核查的依据（文件路径、测试输出等）；failed=True 表示任务失败。
-    ZERO 会附上服务端记录到的任务期间工具调用次数，不以 AI 的描述作为唯一依据。"""
+    ZERO 会附上服务端记录到的任务期间工具调用次数，不以 AI 的描述作为唯一依据。
+    任务超时被标记为「已超时/疑似遗弃」后，宽限期内仍可用原 task_handle 结束。"""
     def go():
-        res = G.task_complete(GOV_DB, task_id, task_handle, MODE, _actor(), redact(result, 4000), redact(evidence, 4000), bool(failed))
+        res = G.task_complete(GOV_DB, task_id, task_handle, MODE, _actor(), redact(result, 4000), redact(evidence, 4000), bool(failed),
+                              G.pfloat(_policy(), "task.expiry_grace_minutes"))
         return _j({"ok": True, "task_id": task_id, "state": "failed" if failed else "completed", "data": res})
     return _gov_call(go)
 
@@ -1945,7 +2016,7 @@ def governance_status() -> str:
     """查看记忆治理与任务概况：记忆数量、待处理的维护任务、待用户审批的提案、自己当前领取的任务。"""
     def go():
         ov = G.overview(MEMORY_DB if MEMORY_ON else "", GOV_DB, MODE)
-        mine = [_task_brief(r) for r in G.task_list(GOV_DB, MODE, "leased,running", "", 10, _actor()["key"])]
+        mine = [_task_brief(r) for r in G.task_list(GOV_DB, MODE, "leased,running,abandoned", "", 10, _actor()["key"])]
         return _j({"ok": True, "data": ov, "my_tasks": [{k: m.get(k) for k in ("id", "kind", "title", "state_text", "lease_until")} for m in mine],
                    "next_actions": (["可用 governance_claim 领取一个记忆维护任务（可选）"] if ov.get("tasks_queued") else [])})
     return _gov_call(go)
@@ -2016,6 +2087,42 @@ except Exception as _e:
 if UI:
     UI.register(mcp, globals())
 
+# ---------------- 视觉任务会话（visual_*：持久状态机 / 心跳 / 观察 / 单步 + 验证），见 zero_visual.py ----------------
+V = None
+VISUAL_TOOLS: list = []
+if UI:
+    try:
+        import zero_visual as V
+        VISUAL_TOOLS = V.register(mcp, globals())
+    except Exception as _e:
+        V = None
+        log(f"视觉任务会话模块不可用：{_e}")
+if VISUAL_TOOLS:
+    STRICT_ERROR_TOOLS.update(VISUAL_TOOLS)
+    _PARALLEL_KIND.update(dict.fromkeys(VISUAL_TOOLS, "ui"))
+    if "visual_step" in VISUAL_TOOLS:
+        WRITE_TOOLS.add("visual_step")
+        UI_CONTROL_TOOLS.add("visual_step")
+
+
+def _sweeper():
+    """后台巡检（与 14 天治理周期无关）：视觉会话心跳/遗弃/紧急停止/截图保留，每 5 秒；
+    治理任务租约过期清扫按 task.expiry_sweep_seconds（默认 30 秒）"""
+    last_task = 0.0
+    while True:
+        time.sleep(5)
+        with contextlib.suppress(Exception):
+            if V and VISUAL_TOOLS:
+                V.sweep(log)
+        with contextlib.suppress(Exception):
+            if G and GOV_DB:
+                every = G.pfloat(_policy(), "task.expiry_sweep_seconds") or 30
+                if time.monotonic() - last_task >= every:
+                    last_task = time.monotonic()
+                    n = G.sweep_expired(GOV_DB, G.pfloat(_policy(), "task.expiry_grace_minutes") or G.GRACE_MINUTES)
+                    if n:
+                        log(f"任务租约清扫：{n} 个过期任务已处理（回到队列或标记疑似遗弃）")
+
 if history_init():
     mcp.tool(annotations=NOTE)(history_note)
     if HISTORY_SHARE:
@@ -2065,6 +2172,10 @@ def _base_instructions() -> str:
               + ("；ui_action 只能操作用户在 ZERO 中授权的窗口（可用 ui_request_access 申请）" if "ui_action" in TOOL_NAMES else "") + "。")
     if "browser_open" in TOOL_NAMES:
         s += "可用 browser_open / browser_inspect 在隔离的浏览器中查看用户允许的网址（默认只允许本机地址）。"
+    if "visual_start" in TOOL_NAMES:
+        s += ("多步界面任务请用视觉任务会话：visual_start → visual_observe → visual_step(expected=…) → visual_finish；"
+              "用户在 ZERO「视觉工作台」实时看到进度，可暂停/取消/紧急停止。只有带验证证据的 visual_finish(outcome='completed') 才算完成；"
+              "长时间没有动作时用 visual_heartbeat 报告仍在推进（不延长任务租约）。")
     return s + HIST_HINT
 
 
@@ -2077,6 +2188,9 @@ def _send_json(send, status: int, obj: dict):
         await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json")]})
         await send({"type": "http.response.body", "body": json.dumps(obj).encode()})
     return go()
+
+
+_UVI: list = []         # 运行中的 uvicorn.Server（供测试关闭端点设置 should_exit）
 
 
 def with_auth(app):
@@ -2098,6 +2212,14 @@ def with_auth(app):
             log(f"拒绝未授权请求 {method} {'/'.join(path.split('/')[:2])}/…")
             await send({"type": "http.response.start", "status": 401, "headers": [(b"content-type", b"text/plain")]})
             return await send({"type": "http.response.body", "body": b"unauthorized"})
+        if scope.get("path") == "/zero/shutdown":
+            # 仅供隔离测试：MCP_ALLOW_SHUTDOWN=1、已鉴权、来自本机时优雅退出（uvicorn should_exit，进程正常结束子进程与浏览器）
+            peer = (scope.get("client") or ("", 0))[0]
+            if method == "POST" and os.environ.get("MCP_ALLOW_SHUTDOWN") == "1" and peer in ("127.0.0.1", "::1") and _UVI:
+                log("收到测试关闭请求，正在优雅退出")
+                _UVI[0].should_exit = True
+                return await _send_json(send, 200, {"ok": True, "message": "shutting down"})
+            return await _send_json(send, 404, {"error": "not_found"})
         ua = headers.get(b"user-agent", b"").decode(errors="replace")[:200]
         sid = headers.get(b"mcp-session-id", b"").decode(errors="replace")[:64]
         up = headers.get(b"x-openai-session", b"").decode(errors="replace").strip()[:200]
@@ -2258,7 +2380,7 @@ async def _sniff(receive, info: dict):
                     CLIENT_NAMES[info["ua"]] = name
                     info["init"] = name
                     if MEMORY_DB or GOV_DB:
-                        refresh_instructions()
+                        refresh_instructions(force=False)
                 elif d.get("method") == "tools/call" and isinstance(p.get("name"), str):
                     args = p.get("arguments")
                     info["call"] = (p["name"][:80], args if isinstance(args, dict) else {"arguments": args})
@@ -2279,5 +2401,11 @@ if __name__ == "__main__":
     _closed = [PERM_TEXT[p] for p in PERM_TOOLS if p not in PERMS and (FULL or p not in FULL_ONLY)]
     log(f"已关闭的权限：{'、'.join(_closed) if _closed else '无'}")
     log(f"已启用工具：{', '.join(sorted(t.name for t in mcp._tool_manager.list_tools()))}")
+    if V and VISUAL_TOOLS:
+        V.on_start(log)
+    threading.Thread(target=_sweeper, name="zero-sweeper", daemon=True).start()
     log(f"监听 http://127.0.0.1:{PORT}/<token>/mcp")
-    uvicorn.run(with_auth(mcp.streamable_http_app()), host="127.0.0.1", port=PORT, log_level="warning", access_log=False)
+    _UVI.append(uvicorn.Server(uvicorn.Config(with_auth(mcp.streamable_http_app()), host="127.0.0.1", port=PORT,
+                                              log_level="warning", access_log=False)))
+    _UVI[0].run()
+    log("服务已停止")

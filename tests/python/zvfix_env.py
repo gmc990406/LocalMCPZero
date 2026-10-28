@@ -27,7 +27,7 @@ REPO = HERE.parent.parent
 RESOURCES = REPO / "src" / "ZERO" / "Resources"
 ARTIFACTS = REPO / "tests" / "artifacts"
 LIVE_PORT = 8766
-SCRIPTS = ("server.py", "zero_gov.py", "zero_ui.py", "zero_schema.json")
+SCRIPTS = ("server.py", "zero_gov.py", "zero_ui.py", "zero_visual.py", "zero_schema.json")
 ALL_PERMS = ("file_read,file_write,system,screenshot,command,jobs,history,memory_read,memory_write,tasks,governance,"
              "ui_read,ui_capture,ui_control,browser_read,browser_control")
 TEST_POLICY = {"browser.headless": "1", "ui.stop": "0", "ui.observe_mode.full": "all",
@@ -131,6 +131,7 @@ class Isolated:
             "MCP_ZERO_EXE": self.zero_exe, "MCP_HOST_PID": str(os.getpid()),
             "MCP_REQLOG": str(self.root / "diagnostics" / "requests.jsonl"),
             "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1",
+            "MCP_ALLOW_SHUTDOWN": "1",          # 仅隔离实例：允许 stop() 通过已鉴权的 /zero/shutdown 优雅退出
         })
         e.update(self.extra_env)
         return e
@@ -138,7 +139,15 @@ class Isolated:
     # ---------- 启停 ----------
     def start(self, timeout: float = 30):
         self.prepare()
-        log = open(self.log_path, "wb")
+        return self._launch(timeout)
+
+    def relaunch(self, timeout: float = 30):
+        """停止后用同一份隔离数据重新启动（不清空目录），用于验证服务重启后的持久状态"""
+        self.stop()
+        return self._launch(timeout)
+
+    def _launch(self, timeout: float = 30):
+        log = open(self.log_path, "ab")
         flags = 0x00000200 if os.name == "nt" else 0          # CREATE_NEW_PROCESS_GROUP：可用 CTRL_BREAK 优雅停止
         flags |= 0x08000000 if os.name == "nt" else 0         # CREATE_NO_WINDOW：不弹窗、不抢焦点
         self.proc = subprocess.Popen([sys.executable, "-u", str(self.runtime / "server.py")], cwd=str(self.runtime),
@@ -161,16 +170,25 @@ class Isolated:
         if not p or p.poll() is not None:
             return
         tree = descendants(p.pid)              # 停止前记录本实例的全部子孙进程（PID + 创建时间，防止 PID 复用误伤）
-        # 隔离服务以 CREATE_NO_WINDOW 启动、没有控制台，无法接收 CTRL_BREAK；
-        # 浏览器已经优雅关闭，这里只按 PID 结束本测试自己启动的隔离 Python 进程（与 ZERO 用 Job Object 停止子进程一致）。
-        p.terminate()
+        # 优雅停止：POST 已鉴权的 /zero/shutdown（仅 MCP_ALLOW_SHUTDOWN=1 的隔离实例有效）→ uvicorn should_exit，进程自行退出。
+        # 只有优雅退出超时，才按 PID 结束本测试自己启动的隔离 Python 进程。
+        how = "graceful"
         try:
-            p.wait(10)
-        except subprocess.TimeoutExpired:
-            pass
+            import urllib.request
+            req = urllib.request.Request(f"http://127.0.0.1:{self.port}/zero/shutdown", data=b"{}", method="POST",
+                                         headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=5).read()
+            p.wait(15)
+        except Exception:
+            how = "terminate_fallback"
+            if p.poll() is None:
+                p.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    p.wait(10)
         self.cleanup = reap(tree)
+        self.cleanup["stop"] = how
         with contextlib.suppress(Exception):
-            save_artifact(f"cleanup_{self.name}.json", dict(self.cleanup, server_pid=p.pid))
+            save_artifact(f"cleanup_{self.name}.json", dict(self.cleanup, server_pid=p.pid, exit_code=p.returncode))
 
     @property
     def url(self) -> str:
@@ -218,6 +236,26 @@ class Isolated:
         try:
             return [dict(zip(("ts", "tool", "action", "ok", "detail"), r)) for r in
                     c.execute("SELECT ts, tool, action, ok, detail FROM ui_actions WHERE tool=? AND ts>=? ORDER BY id", (tool, since))]
+        finally:
+            c.close()
+
+
+    def gov(self, sql: str, args: tuple = ()) -> list:
+        """只读查询隔离治理库（visual_sessions / visual_events 等）"""
+        c = sqlite3.connect(f"file:{(self.data / 'governance.db').as_posix()}?mode=ro", uri=True, timeout=10)
+        c.row_factory = sqlite3.Row
+        try:
+            return [dict(r) for r in c.execute(sql, args)]
+        finally:
+            c.close()
+
+    def gov_write(self, sql: str, args: tuple = ()):
+        """测试专用：直接改隔离副本（例如把心跳时间调旧以模拟超时），绝不用于生产库"""
+        assert str(env_root()) in str(self.data), "只允许修改隔离副本"
+        c = sqlite3.connect(str(self.data / "governance.db"), timeout=10)
+        try:
+            c.execute(sql, args)
+            c.commit()
         finally:
             c.close()
 

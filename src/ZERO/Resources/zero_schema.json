@@ -35,7 +35,7 @@
     ]
   },
   "governance": {
-    "version": 1,
+    "version": 2,
     "base": [],
     "steps": [
       {
@@ -54,6 +54,22 @@
           "CREATE TABLE IF NOT EXISTS ui_actions(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, client TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT '', tool TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', action TEXT NOT NULL DEFAULT '', ok INTEGER NOT NULL DEFAULT 1, detail TEXT NOT NULL DEFAULT '')",
           "CREATE INDEX IF NOT EXISTS ix_uiact_ts ON ui_actions(ts)",
           "CREATE TABLE IF NOT EXISTS scan_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, started REAL NOT NULL, finished REAL NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 0, trigger TEXT NOT NULL DEFAULT '', stats_json TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT '')"
+        ]
+      },
+      {
+        "v": 2,
+        "note": "视觉任务会话：visual_sessions / visual_events / visual_observations（增量新增，不改动 v1 表；回滚 = 停止使用新表，不 DROP）",
+        "sql": [
+          "CREATE TABLE IF NOT EXISTS visual_sessions(id TEXT PRIMARY KEY, mode TEXT DEFAULT '', owner_key TEXT DEFAULT '', owner_reliable INTEGER DEFAULT 0, client_display TEXT DEFAULT '', session_label TEXT DEFAULT '', task_id TEXT DEFAULT '', kind TEXT DEFAULT 'desktop_uia', goal TEXT DEFAULT '', target_json TEXT DEFAULT '{}', window_json TEXT DEFAULT '{}', state TEXT DEFAULT 'created', phase TEXT DEFAULT '', step_id TEXT DEFAULT '', last_action TEXT DEFAULT '', last_result_code TEXT DEFAULT '', last_observation_id TEXT DEFAULT '', last_success_at REAL DEFAULT 0, queued_at REAL DEFAULT 0, created_at REAL NOT NULL, started_at REAL DEFAULT 0, updated_at REAL NOT NULL, activity_at REAL DEFAULT 0, heartbeat_at REAL DEFAULT 0, heartbeat_kind TEXT DEFAULT '', disconnected_at REAL DEFAULT 0, finished_at REAL DEFAULT 0, expires_at REAL DEFAULT 0, retry_count INTEGER DEFAULT 0, recovery_strategy TEXT DEFAULT '', wait_reason TEXT DEFAULT '', op_count INTEGER DEFAULT 0, revision INTEGER DEFAULT 1, cancel_requested INTEGER DEFAULT 0, last_error_code TEXT DEFAULT '', last_error TEXT DEFAULT '', outcome TEXT DEFAULT '', summary TEXT DEFAULT '', evidence_json TEXT DEFAULT '[]', capabilities_json TEXT DEFAULT '{}', metadata_json TEXT DEFAULT '{}', trace_id TEXT DEFAULT '')",
+          "CREATE INDEX IF NOT EXISTS ix_vs_state ON visual_sessions(state, updated_at)",
+          "CREATE INDEX IF NOT EXISTS ix_vs_owner ON visual_sessions(owner_key, state)",
+          "CREATE INDEX IF NOT EXISTS ix_vs_task ON visual_sessions(task_id)",
+          "CREATE TABLE IF NOT EXISTS visual_events(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, seq INTEGER NOT NULL, ts REAL NOT NULL, event TEXT NOT NULL, from_state TEXT DEFAULT '', to_state TEXT DEFAULT '', reason TEXT DEFAULT '', trigger TEXT DEFAULT '', source TEXT DEFAULT '', actor TEXT DEFAULT '', revision INTEGER DEFAULT 0, detail_json TEXT DEFAULT '{}', trace_id TEXT DEFAULT '', UNIQUE(session_id, seq))",
+          "CREATE INDEX IF NOT EXISTS ix_ve_session ON visual_events(session_id, seq)",
+          "CREATE INDEX IF NOT EXISTS ix_ve_ts ON visual_events(ts)",
+          "CREATE TABLE IF NOT EXISTS visual_observations(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, ts REAL NOT NULL, source TEXT DEFAULT '', window_revision INTEGER DEFAULT 0, freshness TEXT DEFAULT '', capture_file TEXT, sha256 TEXT DEFAULT '', width INTEGER DEFAULT 0, height INTEGER DEFAULT 0, bytes INTEGER DEFAULT 0, confidence REAL DEFAULT 0, element_path TEXT DEFAULT '', node_count INTEGER DEFAULT 0, window_json TEXT DEFAULT '{}', detail_json TEXT DEFAULT '{}', pruned_at REAL)",
+          "CREATE INDEX IF NOT EXISTS ix_vo_session ON visual_observations(session_id, ts)",
+          "CREATE INDEX IF NOT EXISTS ix_vo_ts ON visual_observations(ts)"
         ]
       }
     ]
@@ -93,6 +109,17 @@
     "ui.observe_mode.full": "all",
     "ui.observe_mode.restricted": "selected",
     "ui.allowed_processes.full": "",
-    "ui.allowed_processes.restricted": ""
+    "ui.allowed_processes.restricted": "",
+    "visual_sessions.enabled": "1",
+    "visual.ui_panel": "1",
+    "visual.freshness.active_seconds": "30",
+    "visual.freshness.idle_seconds": "120",
+    "visual.heartbeat_min_seconds": "5",
+    "visual.max_retries": "3",
+    "visual.retention.abandoned_hours": "24",
+    "visual.retention.screenshot_days": "7",
+    "visual.retention.screenshot_max_mb": "1024",
+    "task.expiry_grace_minutes": "30",
+    "task.expiry_sweep_seconds": "30"
   }
 }
