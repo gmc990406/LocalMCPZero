@@ -63,6 +63,7 @@ class SimSession:
         self._stack = None
         self.s = None
         self.transport_errors = 0
+        self.teardown_cancelled = False
 
     async def __aenter__(self):
         from mcp import ClientSession
@@ -75,8 +76,16 @@ class SimSession:
         return self
 
     async def __aexit__(self, *exc):
-        with contextlib.suppress(Exception):
+        try:
             await self._stack.aclose()
+        except Exception:
+            pass
+        except asyncio.CancelledError:
+            # mcp 客户端库关闭时（DELETE 结束会话）偶发内部取消域外泄；只在本任务并未被外部取消时吞掉，并记一笔
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            self.teardown_cancelled = True
 
     async def call(self, tool: str, args: dict | None = None, timeout: float = 120, expect: tuple = ()) -> dict:
         """调用工具并记录指标；expect 为该场景下"预期内"的错误码（如 QUEUE_FULL、REVISION_CONFLICT）"""
