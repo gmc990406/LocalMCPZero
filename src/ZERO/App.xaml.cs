@@ -148,9 +148,25 @@ public partial class App : Application
                 ("file:///C:/Users/x/secret.txt", "file://…"),
                 ("错误：导航到 https://shop.example.cn/cart?token=abc，页面没有响应", "错误：导航到 https://shop.example.cn，页面没有响应"),
                 ("没有网址的文本", "没有网址的文本"),
+                // 不带协议 / mailto / IPv6
+                ("重置链接 www.x.com/reset?code=123456 已失效", "重置链接 www.x.com 已失效"),
+                ("见 x.com/a?token=abc，然后重试", "见 x.com，然后重试"),
+                ("打开 WWW.Example.ORG:9443/p#frag 看看", "打开 WWW.Example.ORG 看看"),
+                ("内网 192.168.1.5:8080/admin?key=1 不通", "内网 192.168.1.5 不通"),
+                ("联系 mailto:alice@example.com?subject=hi 处理", "联系 mailto:…@example.com 处理"),
+                ("IPv6 http://[2001:db8::1]:9443/p?q=2 超时", "IPv6 http://[2001:db8::1] 超时"),
+                ("本机 http://[fe80::1%eth0]/x 和 https://user:pw@[::1]:9000/y", "本机 http://[fe80::1%eth0] 和 https://[::1]"),
             };
             var cases = urlCases.Select(u => { var got = Services.VisualSessionStore.MaskUrls(u.input); return new { kind = "url", u.input, want = u.want, got, ok = got == u.want }; }).ToList<object>();
-            foreach (var (inp, want) in new[] { ("浏览器 · https://user:pw@a.example.com:8443/x?q=1", "浏览器 · a.example.com"), ("浏览器 · http://intranet.local/a/b/c…", "浏览器 · intranet.local") })
+            // 不该打码的：普通中文、文件名、相对路径、版本号、邮箱（启发式见 VisualSessionStore.BareUrlRx）
+            foreach (var keep in new[] { "已写入 report.md 和 docs/RESULT.md，日志见 C:\\tmp\\run.log", "备份到 notes.txt/old 目录", "版本 v1.2.3/构建 45.6 · 2026.10.28",
+                                         "例如 e.g. 这样，邮箱 bob@example.com 不是网址", "src/ZERO/App.xaml.cs 第 152 行", "纯中文文本：已完成。下一步？" })
+            {
+                var got = Services.VisualSessionStore.MaskUrls(keep);
+                cases.Add(new { kind = "url_keep", input = keep, want = keep, got, ok = got == keep });
+            }
+            foreach (var (inp, want) in new[] { ("浏览器 · https://user:pw@a.example.com:8443/x?q=1", "浏览器 · a.example.com"), ("浏览器 · http://intranet.local/a/b/c…", "浏览器 · intranet.local"),
+                                                ("浏览器 · www.x.com/reset?code=9", "浏览器 · www.x.com"), ("浏览器 · http://[::1]:9000/y", "浏览器 · [::1]") })
             {
                 var got = Services.VisualSessionStore.BrowserTargetText(inp);
                 cases.Add(new { kind = "browser_target", input = inp, want, got, ok = got == want });

@@ -405,20 +405,54 @@ public static class VisualSessionStore
         return string.Join(Environment.NewLine, lines);
     }
 
+    // 主机：IPv6 字面量（[2001:db8::1]、[fe80::1%eth0]）或普通主机名 / IPv4（端口、路径、参数都不算主机）
     static readonly System.Text.RegularExpressions.Regex UrlRx = new(
-        @"\b([A-Za-z][A-Za-z0-9+.\-]{1,15})://(?:[^\s/?#@「」<>""']*@)?([^\s/?#@:「」<>""'…，。；、（）！？]*)([^\s「」<>""'，。；、（）！？]*)",
+        @"\b([A-Za-z][A-Za-z0-9+.\-]{1,15})://(?:[^\s/?#@「」<>""']*@)?(\[[0-9A-Fa-f:.]*(?:%[0-9A-Za-z.]+)?\]|[^\s/?#@:\[\]「」<>""'…，。；、（）！？]*)([^\s「」<>""'，。；、（）！？]*)",
         System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>mailto:收件人@域名?参数 → mailto:…@域名（收件人和参数都去掉）</summary>
+    static readonly System.Text.RegularExpressions.Regex MailtoRx = new(
+        @"\b[Mm][Aa][Ii][Ll][Tt][Oo]:[^\s@/?#「」<>""'，。；、（）！？]*@(\[[0-9A-Fa-f:.]*\]|[A-Za-z0-9.\-]+)[^\s「」<>""'，。；、（）！？]*",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>常见文件扩展名：不带协议的「名字.扩展名/…」不当网址（.md / .sh / .py 也是真实顶级域名，这类网址只有带 www. 或协议时才识别）</summary>
+    const string FileExts = "md|markdown|txt|log|py|pyc|pyw|cs|csproj|sln|xaml|resx|props|targets|config|js|mjs|cjs|ts|tsx|jsx|json|jsonl|xml|html|htm|css|ini|cfg|conf|yaml|yml|toml|csv|tsv|" +
+                            "png|jpg|jpeg|gif|bmp|svg|webp|ico|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|gz|tar|exe|dll|pdb|bat|cmd|sh|db|sqlite|bak|tmp|lock|dat|bin|" +
+                            "cpp|hpp|go|rs|java|kt|rb|php|sql|wav|mp3|mp4|mov|avi|lnk";
+
+    /// <summary>不带协议的网址（启发式）：
+    /// ① www.开头的主机名，后面可有可无端口 / 路径 / 参数；
+    /// ② 其他「主机名.字母顶级域」或 IPv4，必须紧跟 :端口 或 / ? # 才算网址（x.com/a?token=… → x.com），
+    ///    顶级域是常见文件扩展名（report.md/…、notes.txt/…）的不算；
+    /// 前面紧挨字母数字、点、横线、斜杠、反斜杠、百分号时不算（避免把路径 docs/RESULT.md、C:\a.b.json 中间一段当主机）。
+    /// 所以普通中文、单独的文件名（report.md）、版本号（v1.2.3/…）、邮箱（a@b.com）不变；代价是「foo.bar/baz」这类写法会被当成网址只留 foo.bar</summary>
+    static readonly System.Text.RegularExpressions.Regex BareUrlRx = new(
+        @"(?<![A-Za-z0-9_.\-/\\%])(?:((?i:www)\.(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})(?![A-Za-z0-9-])(?::\d{1,5})?(?:[/?#][^\s「」<>""'，。；、（）！？]*)?" +
+        @"|((?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?!(?i:" + FileExts + @")(?![A-Za-z]))[A-Za-z]{2,24}|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?[/?#][^\s「」<>""'，。；、（）！？]*)",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    static string BareHost(System.Text.RegularExpressions.Match m) => m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
 
     /// <summary>网址打码（http / https 及其他「协议://」形式）：只保留「协议://主机」，用户名密码、端口、路径、查询参数、片段全部去掉；
     /// 没有主机的（如 file:///）写成「协议://…」。复制诊断里的任务、阶段、错误、最后动作、恢复策略和每条事件都经过这里</summary>
-    public static string MaskUrls(string text) => string.IsNullOrEmpty(text) ? text ?? "" :
-        UrlRx.Replace(text, m => m.Groups[1].Value.ToLowerInvariant() + "://" + (m.Groups[2].Value.Length > 0 ? m.Groups[2].Value : "…"));
+    public static string MaskUrls(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return text ?? "";
+        text = UrlRx.Replace(text, m => m.Groups[1].Value.ToLowerInvariant() + "://" + (m.Groups[2].Value.Length > 0 ? m.Groups[2].Value : "…"));
+        text = MailtoRx.Replace(text, m => "mailto:…@" + m.Groups[1].Value);
+        return BareUrlRx.Replace(text, BareHost);
+    }
 
     /// <summary>浏览器目标只输出主机名（「浏览器 · example.com」）；找不到网址时原样返回（已打码的文本）</summary>
     public static string BrowserTargetText(string target)
     {
         var m = UrlRx.Match(target ?? "");
-        if (!m.Success) return target ?? "";
+        if (!m.Success)
+        {
+            var b = BareUrlRx.Match(target ?? "");
+            if (!b.Success) return target ?? "";
+            return target!.StartsWith("浏览器", StringComparison.Ordinal) ? "浏览器 · " + BareHost(b) : MaskUrls(target);
+        }
         var host = m.Groups[2].Value.Length > 0 ? m.Groups[2].Value : "（无主机）";
         return target!.StartsWith("浏览器", StringComparison.Ordinal) ? "浏览器 · " + host : UrlRx.Replace(target, mm => mm.Groups[2].Value.Length > 0 ? mm.Groups[2].Value : "…");
     }
