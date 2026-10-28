@@ -152,7 +152,9 @@ public partial class VisualTasksPanel : UserControl
     /// <summary>详情卡片高度低于这个值时收起截图列（窗口高 800 时时间线不被挤出卡片）</summary>
     public const double CompactDetailHeight = 420;
     /// <summary>详情卡片低于这个值（窗口最小高 720）：两块最小高度压到 40 / 66，元信息单行省略，保证时间线行真正露出来</summary>
-    public const double TinyDetailHeight = 400;   // 实测：有状态横幅时 1120x800 卡片约 352，按 330 判定时间线会被卡片底裁掉约 21
+    public const double TinyDetailHeight = 400;
+    /// <summary>回滞：已在紧凑档时，卡片高于这个值才退出（1280x800 卡片约 431，离 400 太近，避免横幅出现/消失时来回跳）</summary>
+    public const double TinyLeaveHeight = 440;   // 实测：有状态横幅时 1120x800 卡片约 352，按 330 判定时间线会被卡片底裁掉约 21
     bool _tinyDetail;
     TextBlock? _agoField, _shotHint;
 
@@ -171,7 +173,8 @@ public partial class VisualTasksPanel : UserControl
         ThumbPanel.HorizontalAlignment = compact ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
         Fields.Margin = compact ? new Thickness(0) : new Thickness(0, 0, 14, 0);
         if (_shotHint != null) _shotHint.Visibility = compact ? Visibility.Visible : Visibility.Collapsed;
-        bool tiny = DetailCard.ActualHeight > 0 && DetailCard.ActualHeight < TinyDetailHeight;
+        double ch = DetailCard.ActualHeight;
+        bool tiny = ch > 0 && ch < (_tinyDetail ? TinyLeaveHeight : TinyDetailHeight);
         _tinyDetail = tiny;
         RowBody.MinHeight = tiny ? 40 : 90;
         RowTimeline.MinHeight = tiny ? 66 : 112;
@@ -183,6 +186,8 @@ public partial class VisualTasksPanel : UserControl
         DetailMeta.TextWrapping = tiny ? TextWrapping.NoWrap : TextWrapping.Wrap;          // 悬停看全文
         DetailMeta.TextTrimming = tiny ? TextTrimming.CharacterEllipsis : TextTrimming.None;
         TimelineTitle.Margin = tiny ? new Thickness(0, 6, 0, 4) : new Thickness(0, 10, 0, 6);
+        var tlTag = _sTier || tiny ? "oneline" : null;                                    // 触发方列单行省略
+        if (!Equals(Timeline.Tag, tlTag)) Timeline.Tag = tlTag;
     }
 
     /// <summary>时间线列表真正露在详情卡片内容区（以及面板）里的高度：max(0, min(内容区底, 面板底, 列表底) − 列表顶)。
@@ -883,6 +888,8 @@ public partial class VisualTasksPanel : UserControl
                            timeline_height = Math.Round(Timeline.ActualHeight, 1), card_height = Math.Round(DetailCard.ActualHeight, 1),
                            timeline_visible_height = Math.Round(TimelineVisibleHeight(), 1), tiny = _tinyDetail,
                            meta_single_line = DetailMeta.TextWrapping == TextWrapping.NoWrap,
+                           trigger_single_line = Equals(Timeline.Tag, "oneline"),
+                           timeline_first_row_h = Math.Round((Timeline.ItemContainerGenerator.ContainerFromIndex(0) as FrameworkElement)?.ActualHeight ?? 0, 1),
                            shot_hint = _shotHint != null && _shotHint.Parent == Fields && _shotHint.Visibility == Visibility.Visible,
                            compact = _compactDetail, thumb_col = ThumbCol.ActualWidth,
                            field_labels = Fields.Children.OfType<TextBlock>().Where(f => Grid.GetColumn(f) == 0).Select(f => f.Text).ToList(),

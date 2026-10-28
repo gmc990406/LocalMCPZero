@@ -299,7 +299,7 @@ def test_ui_followup_url_mask_and_list_limit():
 
 
 # ---------------- UI 复审第 2/3 轮：窗口高 800 / 最小高 720 时时间线真正露在详情卡片内；字段顺序 ----------------
-@pytest.mark.parametrize("width,height,min_visible", [(1120, 800, 90), (1280, 800, 90), (1120, 720, 44), (1120, 640, 44)])
+@pytest.mark.parametrize("width,height,min_visible", [(1120, 800, 90), (1280, 800, 90), (1120, 720, 80), (1120, 640, 44)])
 def test_ui_round2_timeline_visible_at_height_800(inst, sessions, width, height, min_visible):
     # 选「失败」会话：字段最多（含错误行），最容易把时间线挤出去。用「可见高度」（卡片内容区底 − 时间线顶），不用布局高度
     d = snapshot(inst, f"stage5_round2_{width}x{height}", f"--select-session={sessions['fail']}", width=width, height=height)
@@ -317,5 +317,44 @@ def test_ui_round2_timeline_visible_at_height_800(inst, sessions, width, height,
         assert det["compact"] and det["thumb_col"] == 0, det       # size-s：截图列收起，字段占满整行
     labels = det["field_labels"]
     assert labels.index("开始 / 结束") == labels.index("最后活动") + 1, labels
+    _check_trigger_single_line(det)
     assert d["_fg_same"], "快照抢了焦点"
     Z.save_artifact(f"stage5_round2_{width}x{height}_dump.json", d)
+
+
+def _check_trigger_single_line(det):
+    """UI 终审：size-s 与紧凑档下「触发方」列单行省略（全文在 ToolTip），时间线第一行完整露出不被裁切"""
+    info = {k: det.get(k) for k in ("tiny", "compact", "trigger_single_line", "timeline_first_row_h", "timeline_visible_height")}
+    if det["tiny"] or det["compact"]:
+        assert det["trigger_single_line"], info
+        assert 0 < det["timeline_first_row_h"] <= det["timeline_visible_height"], info
+    else:
+        assert not det["trigger_single_line"], info
+
+
+# ---------------- UI 终审：主窗口最小高 720 + 横幅（MCP 未知）+ 有事件的会话 ----------------
+def test_ui_final_720_banner_with_events(inst, sessions, tmp_path):
+    if inst.proc is None or inst.proc.poll() is not None:
+        inst.relaunch()
+        time.sleep(6)
+    # 用测试库的只读副本，把运行心跳改旧 → 面板顶部出现「MCP 未知 / 等待重接」横幅；不影响隔离实例本身
+    copy = tmp_path / "governance_banner.db"
+    src = sqlite3.connect(f"file:{inst.data / 'governance.db'}?mode=ro", uri=True)
+    dst = sqlite3.connect(str(copy))
+    src.backup(dst)
+    src.close()
+    stale = json.dumps({"ts": time.time() - 120, "pid": 0, "helpers": 0, "browsers": 0})
+    dst.execute("UPDATE settings SET value=? WHERE key='runtime.visual_health.full'", (stale,))
+    dst.commit()
+    dst.close()
+    d = snapshot(inst, "stage5_final_1120x720_banner", f"--select-session={sessions['fail']}", db=copy, width=1120, height=720)
+    det = d["detail"]
+    info = {k: det.get(k) for k in ("timeline", "timeline_visible_height", "card_height", "tiny", "compact",
+                                     "trigger_single_line", "timeline_first_row_h")}
+    assert d["service_up"] is False and d["banner"], d["banner"]
+    assert det["timeline"] >= 3, info                       # 有事件
+    assert det["tiny"] and det["compact"], info
+    assert det["timeline_visible_height"] >= 44, info
+    _check_trigger_single_line(det)
+    assert d["_fg_same"], "快照抢了焦点"
+    Z.save_artifact("stage5_final_1120x720_banner_dump.json", d)

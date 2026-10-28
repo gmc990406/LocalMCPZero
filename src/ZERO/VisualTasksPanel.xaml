@@ -300,7 +300,20 @@
                                         </StackPanel>
                                         <TextBlock Grid.Column="2" Text="{Binding Reason}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap"
                                                    Margin="0,0,8,0"/>
-                                        <TextBlock Grid.Column="3" Text="{Binding Trigger}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+                                        <!-- 触发方：size-s 档与紧凑档（列表 Tag=oneline）单行省略，悬停看全文；其他档位换行 -->
+                                        <TextBlock Grid.Column="3" Text="{Binding Trigger}" ToolTip="{Binding Trigger}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="TextWrapping" Value="Wrap"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding Tag, RelativeSource={RelativeSource AncestorType=ListBox}}" Value="oneline">
+                                                            <Setter Property="TextWrapping" Value="NoWrap"/>
+                                                            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
                                     </Grid>
                                 </DataTemplate>
                             </ListBox.ItemTemplate>
