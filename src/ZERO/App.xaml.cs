@@ -115,6 +115,8 @@ public partial class App : Application
         //   ZERO.exe --snapshot-vision=路径.png [--select=标题关键字] [--width=1280 --height=800]
         //            [--vision-section=tasks|windows|log|grants|health] [--select-session=会话ID] [--vision-mode=restricted|full]
         //            [--dump-vision=状态.json] [--vision-stress=1]
+        //            [--vision-scroll-probe=1]（测量定时刷新是否让列表跳动；结果写进 dump 的 scroll_probe）
+        //            [--vision-list-mode=replace]（仅测量对比：退回旧的整表替换 ItemsSource）
         //   ZERO.exe --vision-ctl=pause|resume|cancel --sid=会话ID --rev=revision --out=结果.json
         //   ZERO.exe --selftest-vision-notifier=结果.json
         string? ArgOf(string k) => Array.Find(e.Args, a => a.StartsWith("--" + k + "="))?[(k.Length + 3)..].Trim('"');
@@ -166,6 +168,7 @@ public partial class App : Application
             var w = new MainWindow();
             w.WindowStartupLocation = WindowStartupLocation.Manual;
             w.Left = -4000; w.Top = 0; w.ShowActivated = false; w.ShowInTaskbar = false;
+            NeverActivate(w);   // 实测仅 ShowActivated=false 时主窗口快照仍会短暂成为前台窗口；加 WS_EX_NOACTIVATE 彻底不抢焦点
             var widthArg = Array.Find(e.Args, a => a.StartsWith("--width="));
             var heightArg = Array.Find(e.Args, a => a.StartsWith("--height="));
             if (widthArg != null && double.TryParse(widthArg["--width=".Length..], out var ww)) w.Width = ww;
@@ -226,6 +229,7 @@ public partial class App : Application
         if (W > 0 && W < 1280) { tier = "size-s"; side = 200; padX = 18; padY = 16; listCol = 260; visionList = 240; shotMin = 280; gap = 14; }
         else if (W > 0 && W < 1500) { tier = "size-m"; side = 220; padX = 24; padY = 20; listCol = 300; visionList = 280; shotMin = 360; gap = 16; }
         double pw = W > 0 ? W - side - 2 * padX - 24 : 1200, ph = H > 0 ? H - 2 * padY - 64 : 800;
+        VisualTasksPanel.LegacyReplaceList = arg("vision-list-mode") == "replace";
         var page = new VisionWindow(Services.AppSettings.Load(), null);
         var mode = arg("vision-mode");
         if (mode is "full" or "restricted") page.ModeOverride = mode;
@@ -261,10 +265,12 @@ public partial class App : Application
         if (!string.IsNullOrEmpty(sid)) page.SelectVisualSession(sid);
         await tasks.RefreshAsync();
         await System.Threading.Tasks.Task.Delay(1500);   // 详情（事件、缩略图）异步加载
+        object? scrollProbe = arg("vision-scroll-probe") == "1" ? await tasks.ScrollProbeAsync() : null;
         var dump = arg("dump-vision");
         if (dump != null)
         {
             var o = System.Text.Json.JsonSerializer.SerializeToNode(tasks.DumpState(), JsonOut)!.AsObject();
+            if (scrollProbe != null) o["scroll_probe"] = System.Text.Json.JsonSerializer.SerializeToNode(scrollProbe, JsonOut);
             o["tier"] = tier; o["page_width"] = pw; o["page_height"] = ph;
             o["stress_switches"] = switches; o["max_dispatcher_gap_ms"] = maxGap;
             System.IO.File.WriteAllText(dump, o.ToJsonString(JsonOut));
@@ -338,7 +344,22 @@ public partial class App : Application
             Background = System.Windows.Media.Brushes.White,
             ShowInTaskbar = false,
         };
+        NeverActivate(w);
         w.Show();
         return w;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr h, int i);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] static extern IntPtr SetWindowLongPtr(IntPtr h, int i, IntPtr v);
+
+    /// <summary>快照 / 调试窗口：窗口句柄创建时加 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW，系统不会把它设为前台窗口，也不进 Alt+Tab</summary>
+    static void NeverActivate(Window w)
+    {
+        w.SourceInitialized += (_, _) =>
+        {
+            const int GWL_EXSTYLE = -20; const long WS_EX_NOACTIVATE = 0x08000000, WS_EX_TOOLWINDOW = 0x80;
+            var h = new System.Windows.Interop.WindowInteropHelper(w).Handle;
+            SetWindowLongPtr(h, GWL_EXSTYLE, new IntPtr(GetWindowLongPtr(h, GWL_EXSTYLE).ToInt64() | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW));
+        };
     }
 }
