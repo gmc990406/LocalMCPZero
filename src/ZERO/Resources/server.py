@@ -1365,7 +1365,8 @@ def _run_tree(args: list, cwd: str, timeout: float, cancelled=lambda: False) -> 
 
 async def run_command(command: str, cwd: str = ".", timeout_seconds: int = 60) -> str:
     """前台运行命令并返回输出（Windows 用 PowerShell）。适合 2 分钟内结束的命令；耗时任务请用 start_job。
-    命令结束后会清理它启动的全部子进程（需要常驻的服务请用 start_job 启动）。"""
+    命令结束后会清理它启动的全部子进程（需要常驻的服务请用 start_job 启动）。
+    注意：命令对文件的修改不经过 write_file/edit_file 的 expected_sha256 版本校验（不受 CAS 保护）；多 AI 协作改同一文件请用 edit_file。"""
     timeout_seconds = max(1, min(timeout_seconds, 120))
     log(f"run_command {command[:120]}")
     args, wd = shell_args(command), safe_path(cwd)

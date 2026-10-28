@@ -1097,7 +1097,17 @@ _BROWSER_CREATE = contextvars.ContextVar("ZERO_BROWSER_CREATE", default=False)
 _BROWSER_REGISTRY_LOCK = threading.RLock()
 _BROWSER_REGISTRY = {}
 _BROWSER_HANDLES = {}
-_BROWSER_MAX = 12
+_BROWSER_MAX = 12                  # 默认上限；治理策略 browser.max_sessions 可调（1–32）
+_BROWSER_IDLE_S = 1800             # 达到上限时回收闲置超过该秒数的浏览器；策略 browser.idle_reclaim_seconds 可调（≥5）
+
+
+def _browser_limits() -> tuple:
+    """(最大并行浏览器数, 闲置回收秒数)：读取治理策略，缺省 12 个 / 30 分钟"""
+    mx, idle = _BROWSER_MAX, _BROWSER_IDLE_S
+    with contextlib.suppress(Exception):
+        mx = _pint("browser.max_sessions") or mx
+        idle = _pint("browser.idle_reclaim_seconds") or idle
+    return max(1, min(int(mx), 32)), max(5, int(idle))
 _TOKEN_RX = re.compile(r"[0-9a-f]{32}")
 
 
@@ -1119,16 +1129,18 @@ def _browser_slot(create: bool = False):
         if not slot:
             if not create:
                 return None
-            if len(_BROWSER_REGISTRY) >= _BROWSER_MAX:
-                # 只清理超过半小时未用的闲置浏览器、已崩溃或已关闭的会话，绝不关闭别的 AI 正在使用的会话。
+            limit, idle_s = _browser_limits()
+            if len(_BROWSER_REGISTRY) >= limit:
+                # 只清理闲置超过 idle_s（默认半小时）且没有正在执行操作的浏览器、已崩溃或已关闭的会话，绝不关闭别的 AI 正在使用的会话。
                 old = [k for k, v in _BROWSER_REGISTRY.items()
-                       if time.monotonic() - v["used"] > 1800 or not v["browser"].alive() and not v["lock"]._is_owned()]
+                       if not v["lock"]._is_owned() and (time.monotonic() - v["used"] > idle_s or not v["browser"].alive())]
                 for k in old:
                     v = _BROWSER_REGISTRY.pop(k)
                     _BROWSER_HANDLES.pop(v["token"], None)
                     with contextlib.suppress(Exception): v["browser"].stop()
-            if len(_BROWSER_REGISTRY) >= _BROWSER_MAX:
-                raise UiError("BROWSER_CAPACITY", f"并行浏览器数量已达到 {_BROWSER_MAX} 个，请关闭不使用的浏览器会话", retryable=True)
+            if len(_BROWSER_REGISTRY) >= limit:
+                raise UiError("BROWSER_CAPACITY", f"并行浏览器数量已达到 {limit} 个，请关闭不使用的浏览器会话", retryable=True,
+                              data={"limit": limit, "idle_reclaim_seconds": idle_s, "retry_after": 10})
             a = NS["_actor"]()
             token = uuid.uuid4().hex
             slot = {"browser": Browser(), "lock": threading.RLock(), "used": time.monotonic(), "token": token, "key": key,
