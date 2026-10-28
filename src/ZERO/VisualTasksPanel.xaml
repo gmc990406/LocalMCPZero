@@ -1,26 +1,50 @@
 <UserControl x:Class="ZERO.VisualTasksPanel"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sys="clr-namespace:System;assembly=mscorlib"
              FontFamily="{StaticResource UiFont}"
              UseLayoutRounding="True" SnapsToDevicePixels="True">
     <UserControl.Resources>
-        <!-- 统计胶囊：图标 + 文字 + 数字（不只靠颜色） -->
+        <!-- 字号档位（ApplySizeTier 按 1120 / 1280 / 1500 档改写）：正文 12.5 / 13 / 13.5，小字 = 正文 − 1，标题 = 正文 + 0.5 -->
+        <sys:Double x:Key="VtBody">13</sys:Double>
+        <sys:Double x:Key="VtSmall">12</sys:Double>
+        <sys:Double x:Key="VtTitle">13.5</sys:Double>
+        <sys:Double x:Key="VtHead">15.5</sys:Double>
+
+        <!-- 状态图标：所有图标都按 24×24 网格原样绘制（Stretch=None），再整体缩放到 IconBox 大小，
+             窄图标（暂停）不会被 Uniform 拉大，各状态图标视觉大小一致 -->
+        <Style x:Key="StateIcon24" TargetType="Path" BasedOn="{StaticResource ZeroIconPath}">
+            <Setter Property="Width" Value="24"/>
+            <Setter Property="Height" Value="24"/>
+            <Setter Property="Stretch" Value="None"/>
+            <Setter Property="StrokeThickness" Value="2.1"/>
+        </Style>
+
+        <!-- 统计胶囊：图标 + 文字 + 数字（不只靠颜色；文字一律深色，颜色只在图标上） -->
         <Style x:Key="StatChip" TargetType="Border">
-            <Setter Property="Background" Value="#F2F3F7"/>
+            <Setter Property="Background" Value="{StaticResource ChipBg}"/>
             <Setter Property="CornerRadius" Value="8"/>
-            <Setter Property="Padding" Value="10,5"/>
+            <Setter Property="Padding" Value="9,5,10,5"/>
             <Setter Property="Margin" Value="0,0,8,6"/>
         </Style>
+        <Style x:Key="StatText" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="{DynamicResource VtSmall}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
         <Style x:Key="FieldLabel" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="11.5"/>
-            <Setter Property="Foreground" Value="{StaticResource TextTertiary}"/>
+            <Setter Property="FontSize" Value="{DynamicResource VtSmall}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextSecondary}"/>
             <Setter Property="Margin" Value="0,3,12,3"/>
         </Style>
         <Style x:Key="FieldValue" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontSize" Value="{DynamicResource VtBody}"/>
             <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
             <Setter Property="TextWrapping" Value="Wrap"/>
             <Setter Property="Margin" Value="0,3,0,3"/>
+        </Style>
+        <Style x:Key="BtnIcon" TargetType="Path" BasedOn="{StaticResource StateIcon24}">
+            <Setter Property="Stroke" Value="{StaticResource TextPrimary}"/>
         </Style>
         <Style x:Key="VirtList" TargetType="ListBox" BasedOn="{StaticResource PlainList}">
             <!-- PlainList 默认关闭了逻辑滚动（会让虚拟化失效），这里重新打开：长列表只实例化可见行 -->
@@ -32,25 +56,32 @@
             <Setter Property="VirtualizingPanel.CacheLength" Value="4,4"/>
         </Style>
         <DataTemplate x:Key="SessionTemplate">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
-                <Border Background="{Binding StateBg}" CornerRadius="6" Padding="6,2" VerticalAlignment="Top" Margin="0,1,10,0" MinWidth="64">
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                        <TextBlock Text="{Binding Glyph}" FontSize="11.5" Foreground="{Binding StateFg}" Margin="0,0,4,0"/>
-                        <TextBlock Text="{Binding StateText}" FontSize="11.5" FontWeight="SemiBold" Foreground="{Binding StateFg}"/>
+            <!-- 状态标签单独一行，标题和说明占满整列宽度（窄列时不再挤在标签右侧被截断） -->
+            <StackPanel>
+                <Border Background="{Binding StateBg}" CornerRadius="6" Padding="6,3,7,3" HorizontalAlignment="Left" Margin="0,0,0,5">
+                    <StackPanel Orientation="Horizontal">
+                        <Viewbox Width="14" Height="14" Margin="0,0,5,0" VerticalAlignment="Center">
+                            <Path Style="{StaticResource StateIcon24}" Data="{Binding Icon}" Stroke="{Binding IconBrush}"/>
+                        </Viewbox>
+                        <TextBlock Text="{Binding StateText}" FontSize="{DynamicResource VtSmall}" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"
+                                   VerticalAlignment="Center"/>
                     </StackPanel>
                 </Border>
-                <StackPanel Grid.Column="1">
-                    <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock Text="{Binding Meta1}" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock Text="{Binding Meta2}" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock Text="{Binding ErrorLine}" FontSize="11.5" Foreground="{StaticResource Red}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"
-                               Visibility="{Binding ErrorVisibility}"/>
+                <StackPanel>
+                    <TextBlock Text="{Binding Title}" FontSize="{DynamicResource VtTitle}" FontWeight="SemiBold" Foreground="{Binding TextBrush}"
+                               TextTrimming="CharacterEllipsis" ToolTip="{Binding Title}"/>
+                    <TextBlock Text="{Binding Meta1}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0"
+                               TextWrapping="Wrap" MaxHeight="40" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock Text="{Binding Meta2}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0"
+                               TextWrapping="Wrap" MaxHeight="40" TextTrimming="CharacterEllipsis"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,3,0,0" Visibility="{Binding ErrorVisibility}">
+                        <Viewbox Width="13" Height="13" Margin="0,1,4,0" VerticalAlignment="Top">
+                            <Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Error}" Stroke="{StaticResource Red}"/>
+                        </Viewbox>
+                        <TextBlock Text="{Binding ErrorLine}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextPrimary}" TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
                 </StackPanel>
-            </Grid>
+            </StackPanel>
         </DataTemplate>
     </UserControl.Resources>
 
@@ -64,18 +95,37 @@
 
         <!-- 顶部统计 -->
         <WrapPanel x:Name="StatsHost" Margin="0,0,0,4">
-            <Border Style="{StaticResource StatChip}"><TextBlock x:Name="StatRunning" FontSize="12" Text="▶ 运行 0"/></Border>
-            <Border Style="{StaticResource StatChip}"><TextBlock x:Name="StatObserving" FontSize="12" Text="◉ 观察 0"/></Border>
-            <Border Style="{StaticResource StatChip}"><TextBlock x:Name="StatWaiting" FontSize="12" Text="⏸ 等待 0"/></Border>
-            <Border Style="{StaticResource StatChip}"><TextBlock x:Name="StatRecovering" FontSize="12" Text="↻ 恢复 0"/></Border>
-            <Border Style="{StaticResource StatChip}"><TextBlock x:Name="StatLost" FontSize="12" Text="⚠ 疑似失联 0"/></Border>
-            <Border Style="{StaticResource StatChip}"><TextBlock x:Name="StatDone" FontSize="12" Text="✔ 完成 0"/></Border>
-            <Border Style="{StaticResource StatChip}" Background="#EFF3FA"><TextBlock x:Name="StatRuntime" FontSize="12" Text="Helper — · 浏览器 — · MCP 读取中…"/></Border>
+            <Border Style="{StaticResource StatChip}"><StackPanel Orientation="Horizontal">
+                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Play}" Stroke="{StaticResource Accent}"/></Viewbox>
+                <TextBlock x:Name="StatRunning" Style="{StaticResource StatText}" Text="运行 0"/></StackPanel></Border>
+            <Border Style="{StaticResource StatChip}"><StackPanel Orientation="Horizontal">
+                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Eye}" Stroke="{StaticResource Accent}"/></Viewbox>
+                <TextBlock x:Name="StatObserving" Style="{StaticResource StatText}" Text="观察 0"/></StackPanel></Border>
+            <Border Style="{StaticResource StatChip}"><StackPanel Orientation="Horizontal">
+                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Hand}" Stroke="{StaticResource Orange}"/></Viewbox>
+                <TextBlock x:Name="StatWaiting" Style="{StaticResource StatText}" Text="等待 0"/></StackPanel></Border>
+            <Border Style="{StaticResource StatChip}"><StackPanel Orientation="Horizontal">
+                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Refresh}" Stroke="{StaticResource Orange}"/></Viewbox>
+                <TextBlock x:Name="StatRecovering" Style="{StaticResource StatText}" Text="恢复 0"/></StackPanel></Border>
+            <Border Style="{StaticResource StatChip}"><StackPanel Orientation="Horizontal">
+                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path x:Name="StatLostIcon" Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Warning}" Stroke="{StaticResource TextTertiary}"/></Viewbox>
+                <TextBlock x:Name="StatLost" Style="{StaticResource StatText}" Text="疑似失联 0"/></StackPanel></Border>
+            <Border Style="{StaticResource StatChip}"><StackPanel Orientation="Horizontal">
+                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Check}" Stroke="{StaticResource Green}"/></Viewbox>
+                <TextBlock x:Name="StatDone" Style="{StaticResource StatText}" Text="完成 0"/></StackPanel></Border>
+            <Border Style="{StaticResource StatChip}" Background="{StaticResource InfoTintBg}"><StackPanel Orientation="Horizontal">
+                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path x:Name="StatRuntimeIcon" Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Info}" Stroke="{StaticResource Accent}"/></Viewbox>
+                <TextBlock x:Name="StatRuntime" Style="{StaticResource StatText}" Text="Helper — · 浏览器 — · MCP 读取中…"/></StackPanel></Border>
         </WrapPanel>
 
         <!-- 服务中断 / 功能关闭 / 紧急停止 提示 -->
-        <Border x:Name="Banner" Grid.Row="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,8" Background="#FFF4E5" Visibility="Collapsed">
-            <TextBlock x:Name="BannerText" FontSize="12" TextWrapping="Wrap" Foreground="{StaticResource TextPrimary}"/>
+        <Border x:Name="Banner" Grid.Row="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,8" Background="{StaticResource WarnTintBg}" Visibility="Collapsed">
+            <DockPanel>
+                <Viewbox DockPanel.Dock="Left" Width="16" Height="16" Margin="0,2,8,0" VerticalAlignment="Top">
+                    <Path x:Name="BannerIcon" Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Warning}" Stroke="{StaticResource Orange}"/>
+                </Viewbox>
+                <TextBlock x:Name="BannerText" FontSize="{DynamicResource VtBody}" TextWrapping="Wrap" Foreground="{StaticResource TextPrimary}"/>
+            </DockPanel>
         </Border>
 
         <!-- 过滤 -->
@@ -84,20 +134,20 @@
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
-            <Border Background="#E9E9EE" CornerRadius="8" HorizontalAlignment="Left">
+            <Border Background="{StaticResource SegmentTrack}" CornerRadius="8" HorizontalAlignment="Left" VerticalAlignment="Center">
                 <StackPanel x:Name="FilterBar" Orientation="Horizontal">
-                    <RadioButton Style="{StaticResource Segment}" GroupName="VsFilter" Content="进行中" Tag="open" IsChecked="True" Click="Filter_Click"/>
-                    <RadioButton Style="{StaticResource Segment}" GroupName="VsFilter" Content="需要关注" Tag="attention" Click="Filter_Click"/>
-                    <RadioButton Style="{StaticResource Segment}" GroupName="VsFilter" Content="全部（24 小时）" Tag="all" Click="Filter_Click"/>
+                    <RadioButton Style="{StaticResource SegmentDense}" MinWidth="64" GroupName="VsFilter" Content="进行中" Tag="open" IsChecked="True" Click="Filter_Click"/>
+                    <RadioButton Style="{StaticResource SegmentDense}" MinWidth="64" GroupName="VsFilter" Content="需要关注" Tag="attention" Click="Filter_Click"/>
+                    <RadioButton Style="{StaticResource SegmentDense}" MinWidth="96" GroupName="VsFilter" Content="全部（24 小时）" Tag="all" Click="Filter_Click"/>
                 </StackPanel>
             </Border>
-            <TextBlock x:Name="CountText" Grid.Column="1" FontSize="11.5" Foreground="{StaticResource TextTertiary}" VerticalAlignment="Center" Margin="12,0,0,0"
-                       TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="CountText" Grid.Column="1" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="12,0,0,0"
+                       TextWrapping="Wrap"/>
         </Grid>
 
         <Grid Grid.Row="3">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition x:Name="ListCol" Width="360"/>
+                <ColumnDefinition x:Name="ListCol" Width="300"/>
                 <ColumnDefinition x:Name="ListGap" Width="16"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
@@ -105,7 +155,7 @@
                 <Grid>
                     <ListBox x:Name="SessionList" Style="{StaticResource VirtList}" ItemTemplate="{StaticResource SessionTemplate}"
                              SelectionChanged="SessionList_SelectionChanged" AutomationProperties.Name="AI 视觉任务列表"/>
-                    <TextBlock x:Name="EmptyHint" FontSize="12.5" Foreground="{StaticResource TextTertiary}" TextWrapping="Wrap" Margin="12"
+                    <TextBlock x:Name="EmptyHint" FontSize="{DynamicResource VtBody}" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="12"
                                HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center" Visibility="Collapsed"/>
                 </Grid>
             </Border>
@@ -116,32 +166,56 @@
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="3*"/>
+                        <RowDefinition Height="3*" MinHeight="150"/>
                         <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="2*"/>
+                        <RowDefinition Height="2*" MinHeight="110"/>
                     </Grid.RowDefinitions>
                     <StackPanel>
                         <StackPanel Orientation="Horizontal">
-                            <Border x:Name="DetailStateBox" CornerRadius="6" Padding="8,3" Background="#F2F3F7" Margin="0,0,10,0" VerticalAlignment="Center">
-                                <TextBlock x:Name="DetailState" FontSize="12.5" FontWeight="SemiBold" Text="—"/>
+                            <Border x:Name="DetailStateBox" CornerRadius="6" Padding="7,3,9,3" Background="{StaticResource ChipBg}" Margin="0,0,10,0" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal">
+                                    <Viewbox Width="15" Height="15" Margin="0,0,5,0" VerticalAlignment="Center">
+                                        <Path x:Name="DetailStateIcon" Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Info}" Stroke="{StaticResource TextTertiary}"/>
+                                    </Viewbox>
+                                    <TextBlock x:Name="DetailState" FontSize="{DynamicResource VtBody}" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" Text="—"
+                                               VerticalAlignment="Center"/>
+                                </StackPanel>
                             </Border>
-                            <TextBlock x:Name="DetailTitle" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
-                                       Text="选择左侧的视觉任务"/>
+                            <TextBlock x:Name="DetailTitle" FontSize="{DynamicResource VtHead}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                                       Foreground="{StaticResource TextPrimary}" Text="选择左侧的视觉任务"/>
                         </StackPanel>
-                        <TextBlock x:Name="DetailMeta" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,5,0,0" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="DetailMeta" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" Margin="0,5,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
                     <WrapPanel x:Name="Buttons" Grid.Row="1" Margin="0,10,0,4">
-                        <Button x:Name="BtnPause" Style="{StaticResource SecondaryButton}" Padding="12,5" Margin="0,0,8,6" Click="Pause_Click" Content="暂停"
-                                ToolTip="暂停这个视觉任务：AI 的下一步操作会被拒绝，需要你在这里继续"/>
-                        <Button x:Name="BtnResume" Style="{StaticResource SecondaryButton}" Padding="12,5" Margin="0,0,8,6" Click="Resume_Click" Content="继续"
-                                ToolTip="允许 AI 继续：会话进入「恢复中」，AI 必须先重新观察窗口，不会重放之前的动作"/>
-                        <Button x:Name="BtnCancel" Style="{StaticResource SecondaryButton}" Padding="12,5" Margin="0,0,8,6" Click="Cancel_Click"
-                                ToolTip="取消这个视觉任务（不影响其他 AI 会话）">
-                            <TextBlock Text="取消任务" Foreground="{StaticResource Red}"/>
+                        <Button x:Name="BtnPause" Style="{StaticResource SecondaryButton}" Padding="10,5,12,5" Margin="0,0,8,6" Click="Pause_Click"
+                                ToolTip="暂停这个视觉任务：AI 的下一步操作会被拒绝，需要你在这里恢复">
+                            <StackPanel Orientation="Horizontal">
+                                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource BtnIcon}" Data="{StaticResource Icon.Pause}"/></Viewbox>
+                                <TextBlock Text="暂停" VerticalAlignment="Center"/>
+                            </StackPanel>
                         </Button>
-                        <Button x:Name="BtnCopy" Style="{StaticResource SecondaryButton}" Padding="12,5" Margin="0,0,8,6" Click="Copy_Click" Content="复制诊断信息"
-                                ToolTip="复制会话状态、最近事件和错误（不含密钥和完整会话标识）"/>
-                        <TextBlock x:Name="ActionResult" FontSize="11.5" VerticalAlignment="Center" Margin="4,0,0,6" Foreground="{StaticResource TextSecondary}"
+                        <Button x:Name="BtnResume" Style="{StaticResource SecondaryButton}" Padding="10,5,12,5" Margin="0,0,8,6" Click="Resume_Click"
+                                ToolTip="允许 AI 恢复：会话进入「恢复中」，AI 必须先重新观察窗口，不会重放之前的动作">
+                            <StackPanel Orientation="Horizontal">
+                                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource BtnIcon}" Data="{StaticResource Icon.Play}"/></Viewbox>
+                                <TextBlock Text="恢复" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="BtnCancel" Style="{StaticResource SecondaryButton}" Padding="10,5,12,5" Margin="0,0,8,6" Click="Cancel_Click"
+                                ToolTip="取消这个视觉任务（不影响其他 AI 会话）">
+                            <StackPanel Orientation="Horizontal">
+                                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Close}" Stroke="{StaticResource Red}"/></Viewbox>
+                                <TextBlock Text="取消任务" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="BtnCopy" Style="{StaticResource SecondaryButton}" Padding="10,5,12,5" Margin="0,0,8,6" Click="Copy_Click"
+                                ToolTip="复制会话状态、最近事件和错误码（含 AI 填写的任务描述；窗口标题打码，不含截图内容和任何凭据）">
+                            <StackPanel Orientation="Horizontal">
+                                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource BtnIcon}" Data="{StaticResource Icon.Copy}"/></Viewbox>
+                                <TextBlock Text="复制诊断信息" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <TextBlock x:Name="ActionResult" FontSize="{DynamicResource VtSmall}" VerticalAlignment="Center" Margin="4,0,0,6" Foreground="{StaticResource TextSecondary}"
                                    TextWrapping="Wrap"/>
                     </WrapPanel>
                     <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
@@ -157,25 +231,63 @@
                                 </Grid.ColumnDefinitions>
                             </Grid>
                             <StackPanel Grid.Column="1">
-                                <Border Background="{DynamicResource ShotPaneBg}" CornerRadius="10" MinHeight="150">
+                                <Border Background="{DynamicResource ShotPaneBg}" CornerRadius="12" MinHeight="150" ClipToBounds="True">
                                     <Grid>
                                         <Image x:Name="Thumb" Stretch="Uniform" MaxHeight="220" RenderOptions.BitmapScalingMode="HighQuality" Margin="4"/>
-                                        <TextBlock x:Name="ThumbHint" FontSize="11.5" Foreground="{DynamicResource ShotPaneFg}" TextWrapping="Wrap" TextAlignment="Center"
+                                        <TextBlock x:Name="ThumbHint" FontSize="{DynamicResource VtSmall}" Foreground="{DynamicResource ShotPaneFg}" TextWrapping="Wrap" TextAlignment="Center"
                                                    HorizontalAlignment="Center" VerticalAlignment="Center" Margin="12"/>
                                     </Grid>
                                 </Border>
-                                <TextBlock x:Name="ThumbMeta" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="2,6,0,0" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="ThumbMeta" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" Margin="2,6,0,0" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Grid>
                     </ScrollViewer>
-                    <TextBlock Grid.Row="3" Text="时间线（状态变化、原因、触发方、操作者）" FontSize="12" FontWeight="SemiBold" Margin="0,10,0,6"/>
-                    <ListBox x:Name="Timeline" Grid.Row="4" Style="{StaticResource VirtList}" AutomationProperties.Name="视觉任务时间线">
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <TextBlock Text="{Binding Line}" FontSize="11.5" FontFamily="{StaticResource MonoFont}" TextWrapping="Wrap"/>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
+                    <!-- 时间线：时间 | 图标 + 中文事件 | 原因 | 触发方；原始代码（状态码、revision、错误码、trace）在悬停提示里，复制诊断也带 -->
+                    <TextBlock x:Name="TimelineTitle" Grid.Row="3" Text="时间线" FontSize="{DynamicResource VtBody}" FontWeight="SemiBold" Margin="0,10,0,6"
+                               Foreground="{StaticResource TextPrimary}"/>
+                    <Grid Grid.Row="4">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <Grid Margin="0,0,16,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="64"/>
+                                <ColumnDefinition Width="2*"/>
+                                <ColumnDefinition Width="3*"/>
+                                <ColumnDefinition Width="1.2*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="时间" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}"/>
+                            <TextBlock Grid.Column="1" Text="事件" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}"/>
+                            <TextBlock Grid.Column="2" Text="原因" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}"/>
+                            <TextBlock Grid.Column="3" Text="触发方" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}"/>
+                        </Grid>
+                        <ListBox x:Name="Timeline" Grid.Row="1" Style="{StaticResource VirtList}" AutomationProperties.Name="视觉任务时间线"
+                                 HorizontalContentAlignment="Stretch">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid ToolTip="{Binding Tip}" Margin="0,2,0,2">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="64"/>
+                                            <ColumnDefinition Width="2*"/>
+                                            <ColumnDefinition Width="3*"/>
+                                            <ColumnDefinition Width="1.2*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding Time}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}"/>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="0,0,8,0">
+                                            <Viewbox Width="13" Height="13" Margin="0,1,5,0" VerticalAlignment="Top">
+                                                <Path Style="{StaticResource StateIcon24}" Data="{Binding Icon}" Stroke="{Binding IconBrush}"/>
+                                            </Viewbox>
+                                            <TextBlock Text="{Binding EventText}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                        <TextBlock Grid.Column="2" Text="{Binding Reason}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap"
+                                                   Margin="0,0,8,0"/>
+                                        <TextBlock Grid.Column="3" Text="{Binding Trigger}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Grid>
                 </Grid>
             </Border>
         </Grid>
