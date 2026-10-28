@@ -648,6 +648,38 @@ _PARALLEL_KIND = {
  **dict.fromkeys(("browser_open","browser_inspect","browser_action","browser_close"), "browser")
 }
 _PARALLEL_CAP = {"read":16,"search":4,"write":6,"command":3,"memory":8,"ui":8,"browser":5,"other":8}
+# 限额可配置（治理策略，服务启动时读取）：pool.caps="read=16,search=4,…" 覆盖各池并发数；
+# pool.queue_per_session / pool.queue_total 为排队上限（超出立即 QUEUE_FULL）；pool.wait_seconds 为排队等待上限（超时 RESOURCE_BUSY）
+_QUEUE_LIMITS = {"per_session": 8, "total": 120, "wait_seconds": 20.0}
+
+
+def _load_pool_config():
+    try:
+        pol = _policy()
+    except Exception:
+        return
+    for part in str(pol.get("pool.caps", "") or "").replace(";", ",").split(","):
+        k, _, v = part.partition("=")
+        k = k.strip()
+        if k in _PARALLEL_CAP and v.strip().isdigit() and 1 <= int(v) <= 256:
+            _PARALLEL_CAP[k] = int(v)
+    for key, name, lo, hi in (("pool.queue_per_session", "per_session", 1, 1000), ("pool.queue_total", "total", 1, 10000),
+                              ("pool.wait_seconds", "wait_seconds", 1, 600)):
+        with contextlib.suppress(Exception):
+            v = float(pol.get(key, "") or 0)
+            if lo <= v <= hi:
+                _QUEUE_LIMITS[name] = v if name == "wait_seconds" else int(v)
+
+
+_load_pool_config()
+
+
+def _busy_error(code: str, message: str, retry_after: float):
+    """过载时的可预测拒绝：带 retry_after（秒），客户端按此退避，不把整条 MCP 连接阻塞到超时"""
+    e = _gerr(code, message, [f"服务繁忙：等待 {retry_after:g} 秒后重试（retry_after）"])
+    if G and isinstance(e, G.GovError):
+        e.data = {"retry_after": retry_after}
+    return e
 
 
 class ParallelScheduler:
@@ -666,9 +698,9 @@ class ParallelScheduler:
         self.gates.setdefault(kind,asyncio.Semaphore(_PARALLEL_CAP[kind]))
         key = (kind,actor_key)
         self.sessions.setdefault(key,asyncio.Semaphore(3 if kind in ("read","memory") else 2))
-        if self.waiting.get(key,0)>=8 or sum(self.waiting.values())>=120:
+        if self.waiting.get(key,0)>=_QUEUE_LIMITS["per_session"] or sum(self.waiting.values())>=_QUEUE_LIMITS["total"]:
             self.full[kind] += 1
-            raise _gerr("QUEUE_FULL",kind+" 等待队列已满")
+            raise _busy_error("QUEUE_FULL", kind+" 等待队列已满", 2)
         self.waiting[key] = self.waiting.get(key,0)+1
         self.inflight[key] = self.inflight.get(key,0)+1
         queued = True
@@ -677,14 +709,15 @@ class ParallelScheduler:
         cid = uuid.uuid4().hex[:12]
         try:
             try:
-                await asyncio.wait_for(self.sessions[key].acquire(),20)
+                wait_s = _QUEUE_LIMITS["wait_seconds"]
+                await asyncio.wait_for(self.sessions[key].acquire(),wait_s)
                 local = True
-                await asyncio.wait_for(self.gates[kind].acquire(),20)
+                await asyncio.wait_for(self.gates[kind].acquire(),max(0.1, wait_s-(time.monotonic()-t0)))
                 global_slot = True
             except asyncio.TimeoutError:
                 self.busy[kind] += 1
                 self.last_busy[kind] = time.strftime("%H:%M:%S")
-                raise _gerr("RESOURCE_BUSY",kind+" 资源繁忙，等待超过 20 秒")
+                raise _busy_error("RESOURCE_BUSY", f"{kind} 资源繁忙，排队超过 {_QUEUE_LIMITS['wait_seconds']:g} 秒", 5)
             finally:
                 queued = False          # 排队阶段结束（拿到许可、超时或被取消）
                 self._dec(self.waiting, key)
@@ -780,7 +813,8 @@ def _governed(name: str, fn):
         try:
             ctx = await asyncio.to_thread(gov_before, name, kw)
         except Exception as e:
-            info = e.to_dict() if G and isinstance(e, G.GovError) else {"ok": False, "code": "BLOCKED", "message": str(e)}
+            info = _norm_failure(e.to_dict() if G and isinstance(e, G.GovError) else {"ok": False, "code": "BLOCKED", "message": str(e)},
+                                 name, t0)
             log(f"已拦截 {name}：{info.get('code')} {info.get('message', '')[:120]}")
             await rec("已拦截：" + json.dumps(info, ensure_ascii=False), False)
             raise ToolError(json.dumps(info, ensure_ascii=False)) from None
@@ -849,6 +883,113 @@ RETRYABLE_CODES = {"TIMEOUT", "HELPER_TIMEOUT", "HELPER_CRASH", "HELPER_UNAVAILA
                    "BROWSER_CRASHED", "BROWSER_START_FAILED", "WAITING_FOR_FOREGROUND", "MCP_TRANSPORT_DISCONNECTED"}
 
 
+# 错误码 → 默认下一步建议。工具自己给了 next_actions 时保持不变；没有给的按此表补齐，
+# 保证每个失败结果都带非空 next_actions，模型拿到错误就知道下一步怎么做（T043/T044）
+_NA_OBSERVE = "先 visual_observe（或 ui_inspect / browser_inspect）重新确认界面，不要直接重复有副作用的动作"
+DEFAULT_NEXT_ACTIONS = {
+    "PERMISSION_DENIED": ["请用户在 ZERO「权限」中开启对应权限，开启后重启 ZERO 服务并在 AI 客户端刷新工具列表"],
+    "FEATURE_DISABLED": ["请用户在 ZERO 中开启该功能后重试"],
+    "GOVERNANCE_UNAVAILABLE": ["治理数据库不可用：请用户检查 ZERO 服务状态，不要假定操作已完成"],
+    "BLOCKED": ["按 message 说明先满足前置条件（例如 task_create 登记任务或等待用户批准）后再调用"],
+    "BAD_ARGUMENT": ["按 message 修正参数后重试"],
+    "BAD_ACTION": ["按 message 列出的可用 action 修正后重试"],
+    "BAD_EXPECTED": ["按 message 列出的断言格式改写 expected 后重试"],
+    "EMERGENCY_STOP": ["用户已紧急停止：停止所有界面操作，向用户说明并等待用户在 ZERO 中解除"],
+    "PROTECTED_WINDOW": ["该窗口受保护，不能观察或操作；请换用其他目标或请用户手动处理"],
+    "SENSITIVE_FIELD": ["敏感字段（密码等）不能由 AI 读取或输入，请用户手动处理"],
+    "PATH_DENIED": ["该路径不允许访问，请换用允许的路径或请用户处理"],
+    "URL_BLOCKED": ["该网址不在允许列表中：请用户在 ZERO 治理中心 → 策略设置中添加，或换用允许的网址"],
+    "WINDOW_NOT_FOUND": ["ui_list_windows 重新查找目标窗口；视觉会话请 visual_observe 重新定位"],
+    "WINDOW_CHANGED": ["目标窗口已变化，旧句柄不再使用：visual_observe 重新定位后再决定下一步"],
+    "WINDOW_EMPTY": ["窗口暂时没有内容：稍后 ui_inspect / visual_observe 再看"],
+    "COORDINATES_STALE": [_NA_OBSERVE],
+    "OBSERVE_REQUIRED": ["先 visual_observe，再执行动作（旧动作不会自动重放）"],
+    "ELEMENT_NOT_FOUND": ["ui_inspect / visual_observe 重新获取元素路径后再操作"],
+    "ELEMENT_DISABLED": ["控件不可用：visual_observe 确认前置条件是否满足"],
+    "ELEMENT_STALE": [_NA_OBSERVE],
+    "ELEMENT_NOT_VISIBLE": ["元素没有可见区域：改用后台 UIA 动作，或请用户处理"],
+    "OPTION_NOT_FOUND": ["ui_inspect 查看可选项后用准确的选项名重试"],
+    "NOT_OBSERVED": ["先 ui_inspect / visual_observe 观察该窗口"],
+    "NOT_FOUND": ["确认标识是否正确（用列表类工具查询）后重试"],
+    "UI_LOCKED": ["同一窗口正被另一个操作占用：稍后重试（不要并发操作同一窗口）"],
+    "UNSUPPORTED": ["当前环境不支持该操作，请换用其他方式或请用户处理"],
+    "BACKGROUND_INPUT_UNSUPPORTED": ["该控件没有后台操作方式：请用户手动操作，或换用其他控件"],
+    "WAITING_FOR_FOREGROUND": ["需要前台输入，ZERO 不会抢前台：请用户把目标窗口切到前台后 visual_resume，再 visual_observe"],
+    "FOREGROUND_FORBIDDEN": ["视觉会话不执行改变前台/窗口大小的动作：请用户操作窗口，或使用后台 UIA 动作"],
+    "FOREGROUND_CHANGED": ["动作已执行，不要重复；目标窗口被带到了前台，会话已转为等待用户：向用户说明后由用户确认，再 visual_resume"],
+    "DESKTOP_UNAVAILABLE": ["桌面被锁定或不可用：请用户解锁电脑后重试，或改用 ui_inspect 读取控件结构"],
+    "CAPTURE_UNAVAILABLE": ["截图不可用（窗口最小化或被遮挡）：改用控件树观察，不要把旧截图当成当前画面"],
+    "CAPTURE_BLANK": ["截图为空白：改用控件树观察，或请用户确认窗口状态"],
+    "CAPTURE_FAILED": ["截图失败：稍后重试，或改用控件树观察"],
+    "CAPTURE_STALE": [_NA_OBSERVE],
+    "HELPER_UNAVAILABLE": ["UIA 辅助进程暂不可用：稍后重试；多次失败请告诉用户"],
+    "HELPER_CRASH": ["动作结果未知：" + _NA_OBSERVE],
+    "HELPER_TIMEOUT": ["动作结果未知：" + _NA_OBSERVE],
+    "UIA_ERROR": [_NA_OBSERVE],
+    "TIMEOUT": ["等待超时：" + _NA_OBSERVE],
+    "CDP_TIMEOUT": ["动作结果未知：先 browser_inspect / visual_observe 确认页面状态"],
+    "CANCELLED": ["调用已取消，结果未送达：先确认当前状态，不要假定已完成"],
+    "CLIENT_DISCONNECTED": ["连接在结果送达前断开：重新连接后先查询状态（visual_status / task_get / job_status），不要假定已完成"],
+    "BROWSER_SESSION_NOT_FOUND": ["浏览器句柄已失效：browser_open 重新打开后再继续"],
+    "BROWSER_NOT_FOUND": ["本机没有可用的 Edge / Chrome：请用户安装或检查浏览器"],
+    "BROWSER_FAILED": ["浏览器操作失败：browser_inspect 确认页面状态后再决定"],
+    "BROWSER_ERROR": ["浏览器操作失败：browser_inspect 确认页面状态后再决定"],
+    "BROWSER_CRASHED": ["浏览器已崩溃：browser_open 重新打开后先确认页面状态，不要直接重复有副作用的动作"],
+    "BROWSER_CLOSED": ["浏览器已关闭：browser_open 重新打开"],
+    "BROWSER_BUSY": ["浏览器正在执行其他操作：稍后重试"],
+    "BROWSER_CAPACITY": ["浏览器数量已达上限：browser_close 关闭不用的页面后重试"],
+    "BROWSER_START_FAILED": ["浏览器启动失败：稍后重试；多次失败请告诉用户"],
+    "SCRIPT_ERROR": ["脚本执行出错：按 message 修正后重试"],
+    "QUEUE_FULL": ["服务繁忙：等待 retry_after 秒后重试"],
+    "RESOURCE_BUSY": ["资源繁忙：等待 retry_after 秒后重试"],
+    "RATE_LIMITED": ["调用过于频繁：等待 retry_after 秒后重试"],
+    "VISUAL_SESSION_NOT_FOUND": ["visual_list() 查看自己的会话，或 visual_start(goal=…) 新建"],
+    "VISUAL_SESSION_FORBIDDEN": ["visual_start(goal=…) 为当前聊天新建会话"],
+    "REVISION_CONFLICT": ["visual_status 查看最新 revision 后再操作"],
+    "SESSION_TERMINAL": ["会话已结束：需要继续请 visual_start(goal, reopen_from=…) 新建会话"],
+    "SESSION_NOT_TERMINAL": ["原会话仍在进行中，直接继续使用它"],
+    "INVALID_TRANSITION": ["visual_status 查看当前状态后按允许的操作继续"],
+    "SESSION_PAUSED": ["会话已暂停：等待用户在 ZERO 中恢复，或 visual_status 查看原因"],
+    "USER_PAUSED": ["等待用户在 ZERO 视觉工作台中恢复"],
+    "WAITING_USER": ["向用户说明等待原因；用户处理后 visual_resume，再 visual_observe"],
+    "SESSION_BUSY": ["上一步还在执行：稍后 visual_status 查看"],
+    "STEP_UNSUPPORTED": ["只观察模式不能执行动作：需要操作请 visual_start(preferred_mode='uia' 或 'browser_cdp') 新建会话"],
+    "TARGET_REQUIRED": ["传入 hwnd、target_hint 或 browser_session 后重试"],
+    "TARGET_NOT_FOUND": ["ui_list_windows 确认目标窗口在观测范围内后重试，或请用户打开目标程序"],
+    "AMBIGUOUS_TARGET": ["从候选中选定 hwnd 后重试"],
+    "OUT_OF_BOUNDS": ["visual_observe 获取当前视口/元素大小后用范围内的坐标重试"],
+    "VERIFICATION_FAILED": [_NA_OBSERVE],
+    "VERIFICATION_REQUIRED": ["先用 visual_step(expected=…) 验证，或在 evidence 中给出可核对的依据；无法完成时 visual_finish(outcome='failed')"],
+    "RETRY_EXHAUSTED": ["重试次数已用完，会话已转为等待用户：请向用户说明情况"],
+    "DUPLICATE_SUBMIT": ["该操作已提交过，不要重复提交：先查询当前状态"],
+    "NO_TASK": ["先 task_create 登记任务"],
+    "TASK_REQUIRED": ["先 task_create 登记任务，再带 task_handle 调用"],
+    "LEASE_EXPIRED": ["任务租约已过期：task_get 查看状态，需要继续请 task_update 续期或重新登记"],
+    "LEASE_INVALID": ["任务句柄无效：task_list 查看自己的任务后使用正确的 task_handle"],
+    "ALREADY_CLAIMED": ["该任务已被其他会话认领：task_get 查看归属，不要抢占"],
+    "INVALID_STATE": ["当前状态不允许该操作：先查询状态（task_get / visual_status）后按允许的操作继续"],
+    "INVALID_ARGUMENT": ["按 message 修正参数后重试"],
+    "INVALID_ACTION": ["按 message 列出的可用操作修正后重试"],
+    "INVALID_DECISION": ["按 message 列出的可选决定修正后重试"],
+    "INVALID_KIND": ["按 message 列出的可选类型修正后重试"],
+    "APPROVAL_REQUIRED": ["该操作需要用户批准：提交审批后等待用户在 ZERO 中处理，不要绕过"],
+    "APPROVAL_REJECTED": ["用户已拒绝：不要再次执行，向用户确认下一步"],
+    "USE_SUBMIT": ["改用 message 指明的提交方式"],
+    "FILE_REVISION_REQUIRED": ["先读取文件获得当前 revision，再带 revision 写入"],
+    "FILE_REVISION_CONFLICT": ["文件已被修改：重新读取后合并改动再写入，不要覆盖他人修改"],
+    "PROTECTED": ["该对象受保护，不能修改或删除；请用户处理"],
+    "DELETED": ["对象已删除：需要时从回收站恢复或重新创建"],
+    "NOT_IN_TRASH": ["对象不在回收站中，无需恢复"],
+    "NOTHING_TO_CHANGE": ["没有需要修改的内容，无需重试"],
+    "CANDIDATE_CLOSED": ["该候选已处理，无需再操作"],
+}
+GENERIC_NEXT_ACTIONS = ["按 message 说明处理；结果不确定时先观察当前状态，不要直接重复有副作用的动作，必要时告诉用户"]
+
+
+def _next_for(code: str) -> list:
+    return list(DEFAULT_NEXT_ACTIONS.get(code) or GENERIC_NEXT_ACTIONS)
+
+
 def _error_info(e: BaseException):
     """把带错误码的异常转成 dict；普通异常返回 None"""
     if hasattr(e, "to_dict") and hasattr(e, "code"):
@@ -887,6 +1028,10 @@ def _norm_failure(d: dict, name: str, t0: float) -> dict:
             d["data"] = json.loads(scrub(json.dumps(d["data"], ensure_ascii=False, default=str)))
     d.setdefault("trace_id", uuid.uuid4().hex[:16])
     d.setdefault("retryable", d["code"] in RETRYABLE_CODES)
+    if isinstance(d.get("data"), dict) and "retry_after" in d["data"]:
+        d.setdefault("retry_after", d["data"]["retry_after"])
+    if not d.get("next_actions"):
+        d["next_actions"] = _next_for(d["code"])
     d["elapsed_ms"] = int((time.time() - t0) * 1000)
     d["tool"] = name
     return d
@@ -2168,14 +2313,20 @@ def _base_instructions() -> str:
     if "task_create" in TOOL_NAMES:
         s += "多步骤任务（连续修改文件、批量操作、界面测试）可用 task_create 登记计划，ZERO 会保存进度供用户和其他 AI 查看。"
     if "ui_list_windows" in TOOL_NAMES:
-        s += ("可用 ui_list_windows、ui_inspect" + ("、ui_screenshot" if "ui_screenshot" in TOOL_NAMES else "") + " 观察指定窗口和控件"
-              + ("；ui_action 只能操作用户在 ZERO 中授权的窗口（可用 ui_request_access 申请）" if "ui_action" in TOOL_NAMES else "") + "。")
+        s += ("可用 ui_list_windows、ui_inspect" + ("、ui_screenshot" if "ui_screenshot" in TOOL_NAMES else "")
+              + " 观察用户在 ZERO「视觉工作台」设定的观测范围（全部进程或指定进程）内的窗口和控件"
+              + ("；ui_action 可操作同一观测范围内的窗口，不需要逐窗口授权，但受「操作窗口控件」权限和紧急停止约束，"
+                 "密码框、登录/UAC 等安全窗口和 ZERO 主窗口始终禁止操作" if "ui_action" in TOOL_NAMES else "") + "。")
     if "browser_open" in TOOL_NAMES:
         s += "可用 browser_open / browser_inspect 在隔离的浏览器中查看用户允许的网址（默认只允许本机地址）。"
     if "visual_start" in TOOL_NAMES:
-        s += ("多步界面任务请用视觉任务会话：visual_start → visual_observe → visual_step(expected=…) → visual_finish；"
-              "用户在 ZERO「视觉工作台」实时看到进度，可暂停/取消/紧急停止。只有带验证证据的 visual_finish(outcome='completed') 才算完成；"
-              "长时间没有动作时用 visual_heartbeat 报告仍在推进（不延长任务租约）。")
+        s += ("界面验收和多步界面操作请使用视觉任务会话，规则：① 先 visual_start(goal=…) 获得 visual_session_id（不能自造 ID）；"
+              "② 每次动作前 visual_observe，动作用 visual_step(action, expected=…) 带后置条件，只投递未验证不算成功；"
+              "③ 只有 visual_finish(outcome='completed', evidence=…) 带验证证据才算完成，最后一次调用成功、任务租约未到期、浏览器断开都不算完成；"
+              "④ 状态为 waiting_user（等待用户）或 paused 时停止动作，向用户说明原因并等待，用户处理后 visual_resume 再 visual_observe；"
+              "⑤ 结果未知或失败后不要直接重放有副作用的动作（提交、输入、删除等），先 visual_observe 确认界面；"
+              "⑥ 长时间没有动作时用 visual_heartbeat 报告仍在推进（不延长任务租约）；⑦ 出错时按返回的 next_actions 处理。"
+              "用户在 ZERO「视觉工作台」实时看到进度，可暂停/取消/紧急停止；ZERO 不抢前台、不还原用户最小化的窗口，需要前台输入时会转为等待用户。")
     return s + HIST_HINT
 
 
