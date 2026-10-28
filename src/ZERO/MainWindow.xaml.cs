@@ -755,34 +755,50 @@ public partial class MainWindow : Window, IServiceHost
     bool _govReady;
     bool _scanRunning;
     int _lastUiRequests, _lastPending;
-    readonly HashSet<int> _knownVisionPids = new();
-    bool _visionProcessesInitialized;
-    bool _visionToastClickedAvailable;
+    // 托盘通知去重与汇总（按 PID + 进程启动时间识别；进程退出后移除，PID 复用 / 退出再出现都能再次提醒）
+    readonly VisionNotifier _visionNotifier = new();
+    bool _visionNotifyBusy;
+    /// <summary>当前托盘通知点击后的去向：null = 不处理；"" = 打开视觉工作台；其他 = 定位到这个视觉会话</summary>
+    string? _visionToastTarget;
+    DateTime _lastVisionToast = DateTime.MinValue;
 
-    // 右下角 Windows 托盘通知：按 PID 发现新启动的有窗口进程，不弹窗抢焦点。
-    void NotifyNewVisionProcesses()
+    // 右下角 Windows 托盘通知：不弹窗、不激活任何窗口、不抢焦点。窗口枚举和数据库读取都在后台线程。
+    async Task NotifyVisionAsync()
     {
-        var ws = Win32.ListWindows();
-        var current = ws.Where(w => w.Pid != Environment.ProcessId &&
-            w.Process is not ("consent.exe" or "LogonUI.exe" or "CredentialUIBroker.exe" or "LockApp.exe"))
-            .GroupBy(w => w.Pid).Select(g => g.First()).ToList();
-        if (!_visionProcessesInitialized)
+        if (_visionNotifyBusy || _tray == null) return;
+        _visionNotifyBusy = true;
+        try
         {
-            foreach (var w in current) _knownVisionPids.Add(w.Pid);
-            _visionProcessesInitialized = true;
-            return;
+            string mode = _state == State.Running ? (_runningFull ? "full" : "restricted") :
+                          (ModeFull.IsChecked == true ? "full" : "restricted");
+            var procs = await Task.Run(() => Win32.ListWindows()
+                .Where(w => w.Pid != Environment.ProcessId &&
+                            w.Process is not ("consent.exe" or "LogonUI.exe" or "CredentialUIBroker.exe" or "LockApp.exe"))
+                .GroupBy(w => w.Pid).Select(g => new VisionNotifier.Proc(g.Key, g.First().Process, ProcessStart(g.Key))).ToList());
+            var sessions = await Task.Run(() =>
+            {
+                try { return VisualSessionStore.Load(mode, 200, System.Threading.CancellationToken.None).Sessions; }
+                catch (Exception) { return new List<VisualSessionStore.VisualSession>(); }
+            });
+            bool all = GovernanceStore.Get("ui.observe_mode." + mode) == "all";
+            var added = _visionNotifier.UpdateProcesses(procs, DateTime.Now);
+            var sessionNotice = _visionNotifier.UpdateSessions(sessions.Select(x => (x.Id, x.Label, x.State, x.Goal)));
+            // 会话需要关注的提醒优先；同一轮只弹一条，且两条提醒之间至少间隔 8 秒（不连续刷屏）
+            var notice = sessionNotice ?? VisionNotifier.ProcessNotice(added, all);
+            if (notice == null || DateTime.Now - _lastVisionToast < TimeSpan.FromSeconds(8)) return;
+            _lastVisionToast = DateTime.Now;
+            _visionToastTarget = notice.SessionId ?? "";
+            _tray.ShowBalloonTip(5000, notice.Title, notice.Text,
+                notice.Kind == "session" ? Forms.ToolTipIcon.Warning : Forms.ToolTipIcon.Info);
         }
-        var added = current.Where(w => _knownVisionPids.Add(w.Pid)).ToList();
-        if (added.Count == 0 || _tray == null) return;
-        string mode = _state == State.Running ? (_runningFull ? "full" : "restricted") :
-                      (ModeFull.IsChecked == true ? "full" : "restricted");
-        bool all = GovernanceStore.Get("ui.observe_mode." + mode) == "all";
-        var names = string.Join("、", added.Take(3).Select(w => w.Process));
-        _visionToastClickedAvailable = true;
-        _tray.ShowBalloonTip(5000, "ZERO · 新进程已发现",
-            names + (added.Count > 3 ? $" 等 {added.Count} 个" : "") +
-            (all ? " 已自动加入 AI 观测范围" : " 点击此通知，在视觉工作台选择是否加入观测"),
-            Forms.ToolTipIcon.Info);
+        catch (Exception ex) { AppLog.Error("视觉通知", ex); }
+        finally { _visionNotifyBusy = false; }
+    }
+
+    static DateTime? ProcessStart(int pid)
+    {
+        try { using var p = System.Diagnostics.Process.GetProcessById(pid); return p.StartTime; }
+        catch (Exception) { return null; }
     }
 
     void InitGovernance()
@@ -808,12 +824,15 @@ public partial class MainWindow : Window, IServiceHost
         if (!_govReady) return;
         try
         {
-            NotifyNewVisionProcesses();
+            _ = NotifyVisionAsync();
             int reqs = GovernanceStore.Requests().Count;
             var o = GovernanceStore.Overview();
             int pending = (int)(o.DecisionsPending + o.TasksReview);
             if (reqs > _lastUiRequests && _tray != null)
+            {
+                _visionToastTarget = "";
                 _tray.ShowBalloonTip(5000, "AI 请求操作窗口", "打开 ZERO「视觉工作台」批准或拒绝", Forms.ToolTipIcon.Info);
+            }
             _lastUiRequests = reqs;
             _lastPending = pending;
             GovBadge.Text = pending > 0 ? pending.ToString() : "";
@@ -1307,10 +1326,19 @@ public partial class MainWindow : Window, IServiceHost
         _tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) Dispatcher.Invoke(ShowFromTray); };
         _tray.BalloonTipClicked += (_, _) =>
         {
-            if (!_visionToastClickedAvailable) return;
-            _visionToastClickedAvailable = false;
-            Dispatcher.BeginInvoke(() => { ShowFromTray(); Navigate("vision"); });
+            // 用户主动点了通知才打开窗口；会话提醒直接定位到对应的视觉会话
+            var target = _visionToastTarget;
+            if (target == null) return;
+            _visionToastTarget = null;
+            Dispatcher.BeginInvoke(() => OpenVisionTarget(target));
         };
+    }
+
+    void OpenVisionTarget(string target)
+    {
+        ShowFromTray();
+        Navigate("vision");
+        if (target.Length > 0) EnsureVision().SelectVisualSession(target);
     }
 
     void HideToTray()
