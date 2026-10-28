@@ -26,28 +26,36 @@
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
                 <Grid x:Name="PageHead" Grid.Row="0" Margin="0,0,0,14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
                     <TextBlock x:Name="PageTitle" Text="视觉工作台" FontWeight="SemiBold"
                                FontSize="{DynamicResource PageTitleFontSize}" VerticalAlignment="Center"/>
+                    <!-- 紧急停止：页头右侧，实心图标 -->
+                    <Button x:Name="BtnStop" Grid.Column="1" Style="{StaticResource PrimaryButton}" Background="{StaticResource Red}" Padding="16,8" Click="Stop_Click" MinWidth="124"
+                            VerticalAlignment="Center" AutomationProperties.Name="紧急停止"
+                            ToolTip="立即暂停所有 AI 视觉任务，拒绝所有界面和网页操作，撤销全部窗口授权并拒绝待处理的请求">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource ZeroIconFill}" Width="12" Height="12" Fill="White" Margin="0,0,8,0"
+                                  VerticalAlignment="Center" Data="{StaticResource Icon.Stop}"/>
+                            <TextBlock x:Name="StopText" Text="紧急停止" Foreground="White" FontWeight="SemiBold" FontSize="13.5"/>
+                        </StackPanel>
+                    </Button>
                 </Grid>
 
 
-                <!-- 工具栏：紧急停止 + 状态 -->
+                <!-- 工具栏：状态（紧急停止时前面加红色停止图标；文字保持深色） -->
                 <Grid Grid.Row="1" Margin="0,0,0,12">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <Button x:Name="BtnStop" Style="{StaticResource PrimaryButton}" Background="{StaticResource Red}" Padding="20,9" Click="Stop_Click" MinWidth="132"
-                            AutomationProperties.Name="紧急停止" ToolTip="立即暂停所有 AI 视觉任务，拒绝所有界面和网页操作，撤销全部窗口授权">
-                        <StackPanel Orientation="Horizontal">
-                            <Path Width="11" Height="11" Stretch="Uniform" Fill="White" Stroke="White" StrokeThickness="1.5" Margin="0,1,8,0"
-                                  VerticalAlignment="Center" Data="{StaticResource Icon.Stop}"/>
-                            <TextBlock x:Name="StopText" Text="紧急停止" Foreground="White" FontWeight="SemiBold" FontSize="14"/>
-                        </StackPanel>
-                    </Button>
+                    <Path x:Name="StatusIcon" Style="{StaticResource ZeroIconFill}" Width="11" Height="11" Fill="{StaticResource Red}" Margin="2,0,8,0"
+                          VerticalAlignment="Center" Data="{StaticResource Icon.Stop}" Visibility="Collapsed"/>
                     <TextBlock x:Name="StatusText" Grid.Column="1" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"
-                               Margin="14,0,0,0" TextWrapping="Wrap"/>
+                               TextWrapping="Wrap"/>
                     <Button Grid.Column="2" Style="{StaticResource IconButton}" ToolTip="刷新" Click="Refresh_Click">
                         <Path Style="{StaticResource IconPresenter}" Data="{StaticResource Icon.Refresh}"/>
                     </Button>
@@ -55,7 +63,7 @@
 
                 <!-- 分区：AI 视觉任务（默认）/ 窗口观测 / 操作记录 / 权限范围 / 系统健康；待处理的 AI 请求始终显示 -->
                 <StackPanel Grid.Row="2" Margin="0,0,0,10">
-                    <Border Background="#E9E9EE" CornerRadius="8" HorizontalAlignment="Left">
+                    <Border Background="{StaticResource SegmentTrack}" CornerRadius="8" HorizontalAlignment="Left">
                         <StackPanel x:Name="SectionBar" Orientation="Horizontal">
                             <RadioButton Style="{StaticResource Segment}" GroupName="Section" Content="AI 视觉任务" Tag="tasks" IsChecked="True" Click="Section_Click"/>
                             <RadioButton Style="{StaticResource Segment}" GroupName="Section" Content="窗口观测" Tag="windows" Click="Section_Click"/>
@@ -106,7 +114,7 @@
                                 <TextBlock x:Name="WinMeta" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0" TextWrapping="Wrap"/>
                             </StackPanel>
                             <WrapPanel x:Name="WinButtons" Grid.Row="1" Margin="0,10,0,0"/>
-                            <Border Grid.Row="2" Background="#E9E9EE" CornerRadius="8" HorizontalAlignment="Left" Margin="0,4,0,10">
+                            <Border Grid.Row="2" Background="{StaticResource SegmentTrack}" CornerRadius="8" HorizontalAlignment="Left" Margin="0,4,0,10">
                                 <StackPanel x:Name="ViewBar" Orientation="Horizontal">
                                     <RadioButton Style="{StaticResource Segment}" GroupName="View" Content="画面" Tag="shot" IsChecked="True" Click="View_Click"/>
                                     <RadioButton Style="{StaticResource Segment}" GroupName="View" Content="控件树" Tag="tree" Click="View_Click"/>
@@ -178,6 +186,6 @@
                 </Border>
 
                 <TextBlock x:Name="FooterHint" Grid.Row="4" Margin="4,12,0,0" FontSize="11.5" Foreground="{StaticResource TextTertiary}" TextWrapping="Wrap"
-                           Text="关闭这个窗口不会结束任何 AI 任务。通过「权限范围」统一控制 AI 可见范围；操作仍受权限总开关、紧急停止与安全窗口保护。后台优先使用 UIA，不强行置前；最小化画面可能受目标程序限制。"/>
+                           Text="离开此页或关闭 ZERO 主窗口（隐藏到托盘）不会结束任何 AI 任务。通过「权限范围」统一控制 AI 可见范围；操作仍受权限总开关、紧急停止与安全窗口保护。后台优先使用 UIA，不强行置前；最小化画面可能受目标程序限制。"/>
             </Grid>
 </UserControl>

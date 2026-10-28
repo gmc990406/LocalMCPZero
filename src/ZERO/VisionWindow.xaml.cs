@@ -127,10 +127,11 @@ public partial class VisionWindow : UserControl, ISizeTierAware
             StopText.Text = stop ? "解除紧急停止" : "紧急停止";
             BtnStop.Background = (Brush)FindResource(stop ? "Green" : "Red");
             var desk = Win32.DesktopUnavailable();
-            StatusText.Text = (stop ? "⛔ 已紧急停止：AI 的所有界面和网页操作都会被拒绝。 " : "") +
+            StatusIcon.Visibility = stop ? Visibility.Visible : Visibility.Collapsed;
+            StatusText.Text = (stop ? "已紧急停止：AI 的所有界面和网页操作都会被拒绝。 " : "") +
                                $"桌面：{(desk == null ? "可用" : desk)} · " +
                                (ObserveAll ? "全部进程自动观测" : $"已选 {AllowedProcesses.Count} 个进程") + $" · {ModeText}";
-            StatusText.Foreground = (Brush)FindResource(stop ? "Red" : "TextSecondary");
+            StatusText.Foreground = (Brush)FindResource(stop ? "TextPrimary" : "TextSecondary");
             var reqs = GovernanceStore.Requests();
             if (reqs.Count != _lastRequests) BuildRequests(reqs);
             _lastRequests = reqs.Count;
@@ -165,17 +166,35 @@ public partial class VisionWindow : UserControl, ISizeTierAware
             g.Children.Add(btns);
             RequestsHost.Children.Add(new Border
             {
-                Background = new SolidColorBrush(Color.FromRgb(0xFF, 0xF4, 0xE5)), CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 10, 10, 6),
+                Background = (Brush)FindResource("WarnTintBg"), CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 10, 10, 6),
                 Margin = new Thickness(0, 0, 0, 10), Child = g,
             });
         }
     }
 
+    /// <summary>紧急停止状态变化（页头按钮）；主窗口侧栏指示订阅它立即刷新</summary>
+    public static event Action? EmergencyStopChanged;
+
+    /// <summary>解除紧急停止前的确认（页头按钮、侧栏指示、托盘共用同一句话）</summary>
+    public static bool ConfirmRelease(Window? owner) =>
+        ZeroDialog.Show(owner ?? Application.Current.MainWindow, new DialogSpec("解除紧急停止？",
+            "解除后 AI 按观测范围和权限设置操作，不再需要逐窗口授权。被暂停的视觉任务不会自动继续，需要在「AI 视觉任务」里逐个恢复。",
+            DialogKind.Question, "解除"));
+
+    /// <summary>托盘或侧栏改变了紧急停止状态后刷新本页</summary>
+    public void RefreshAfterEmergencyStop()
+    {
+        _lastRequests = -1;
+        RefreshStatus();
+        _ = Tasks.RefreshAsync();
+    }
+
     void Stop_Click(object s, RoutedEventArgs e)
     {
         bool stop = !GovernanceStore.GetBool("ui.stop");
-        if (!stop && !ZeroDialog.Show(Window.GetWindow(this) ?? Application.Current.MainWindow, new DialogSpec("解除紧急停止？", "解除后 AI 按观测范围和权限设置操作，不再需要逐窗口授权。", DialogKind.Question, "解除"))) return;
+        if (!stop && !ConfirmRelease(Window.GetWindow(this))) return;
         Try(stop ? "紧急停止" : "解除紧急停止", () => GovernanceStore.EmergencyStop(stop));
+        EmergencyStopChanged?.Invoke();
         _lastRequests = -1;
         RefreshStatus();
         if (_section == "windows") ShowWindow();
