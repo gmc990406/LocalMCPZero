@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- T014 自愈测试工具：直接编译产品中的 ServiceSupervisor.cs，只输出到 %TEMP%（artifacts-path），不进入 ZERO 产物 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\src\ZERO\Services\ServiceSupervisor.cs" Link="ServiceSupervisor.cs" />
+  </ItemGroup>
+</Project>

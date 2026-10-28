@@ -87,6 +87,8 @@
     "ui.lock_seconds": "60",
     "browser.allow": "localhost,127.0.0.1,[::1]",
     "browser.headless": "1",
+    "browser.auto_recovery": "1",
+    "mcp.health_recovery": "1",
     "hint.minutes": "30",
     "ui.observe_mode.full": "all",
     "ui.observe_mode.restricted": "selected",

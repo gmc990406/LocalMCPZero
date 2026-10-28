@@ -139,6 +139,21 @@ HIST_ARG_MAX, HIST_RESULT_MAX = 2000, 4000
 SCHEMA_VERSION = 3
 SID_PREFIX = "zs-"          # ZERO 自己签发的会话标识前缀
 REQ_INFO = contextvars.ContextVar("REQ_INFO", default={})
+# 当前工具调用的取消信号（threading.Event）：客户端断开 / 请求被取消时置位，长等待（ui_wait、browser wait、Helper 调用）据此尽快停止并释放锁
+CALL_CANCEL = contextvars.ContextVar("ZERO_CALL_CANCEL", default=None)
+
+
+def call_cancelled() -> bool:
+    ev = CALL_CANCEL.get()
+    return bool(ev is not None and ev.is_set())
+
+
+def _disconnect_failure(name: str, t0: float, done: bool) -> dict:
+    """客户端在结果送达前断开：不能算完成（任务包 03：suspected_disconnected）"""
+    return _norm_failure({"ok": False, "code": "CLIENT_DISCONNECTED", "status": "suspected_disconnected",
+                          "message": "客户端连接在调用完成前断开（取消或隧道中断），结果未送达"
+                                     + ("；工具已执行完毕但不计为完成" if done else "；已通知工具尽快停止")
+                                     + "，状态记为 suspected_disconnected"}, name, t0)
 CLIENT_NAMES: dict = {}     # User-Agent -> 客户端名称（来自 initialize 的 clientInfo）
 SID_NAMES: dict = {}        # 会话标识 -> 客户端名称
 KIND_TEXT = {"chat": "按聊天", "session": "MCP 会话", "activity": "按时间推断", "explicit": "AI 新建", "manual": "手动拆分", "legacy": "旧版分组（推断）"}
@@ -638,12 +653,27 @@ def _governed(name: str, fn):
             log(f"已拦截 {name}：{info.get('code')} {info.get('message', '')[:120]}")
             await rec("已拦截：" + json.dumps(info, ensure_ascii=False), False)
             raise ToolError(json.dumps(info, ensure_ascii=False)) from None
+        req = REQ_INFO.get()
+        cancel_ev = threading.Event()
+        if isinstance(req, dict) and req.get("req_id"):
+            req["cancel_ev"] = cancel_ev        # with_auth 发现客户端断开时置位
+            if req.get("disconnected"):
+                cancel_ev.set()
+        cancel_tok = CALL_CANCEL.set(cancel_ev)
+        gone = lambda: isinstance(req, dict) and bool(req.get("disconnected"))
         try:
             r = await SCHED.run(name, fn, kw, ctx["actor"]["key"], is_async)
         except asyncio.CancelledError:
-            await rec("已取消（客户端断开或请求被取消）", False)
+            cancel_ev.set()                     # 通知仍在线程中运行的工具停止等待
+            await rec("已取消（客户端断开或请求被取消）：" + json.dumps(
+                {"ok": False, "code": "CANCELLED", "status": "cancelled", "tool": name}, ensure_ascii=False), False)
             raise
         except Exception as e:
+            if gone():
+                info = _disconnect_failure(name, t0, False)
+                log(f"{name} 客户端已断开：trace={info['trace_id']}（原错误 {type(e).__name__}）")
+                await rec("失联：" + json.dumps(info, ensure_ascii=False), False)
+                raise ToolError(json.dumps(info, ensure_ascii=False)) from None
             info = _error_info(e)
             if info is not None:            # 业务错误（GovError / UiError / 截图错误 / JSON ToolError）：统一字段，记失败，isError 返回
                 info = _norm_failure(info, name, t0)
@@ -652,6 +682,13 @@ def _governed(name: str, fn):
                 raise ToolError(json.dumps(info, ensure_ascii=False)) from None
             await rec(f"错误：{e}", False)
             raise
+        finally:
+            CALL_CANCEL.reset(cancel_tok)
+        if gone():
+            info = _disconnect_failure(name, t0, True)
+            log(f"{name} 完成时客户端已断开：trace={info['trace_id']}，不计为完成")
+            await rec("失联：" + json.dumps(info, ensure_ascii=False), False)
+            raise ToolError(json.dumps(info, ensure_ascii=False))
         fail = _failure_of(r) if name not in RAW_OUTPUT_TOOLS else None
         if fail is not None:
             # 兼容结果中以 JSON 文本表示的失败（ok=false）：内部一律标准化为失败并记失败审计（任务包 03 §5）
@@ -675,7 +712,7 @@ RAW_OUTPUT_TOOLS = {"read_file", "search_files", "list_files", "run_command", "j
 # 可以安全重试的错误码（不含有副作用的动作失败）
 RETRYABLE_CODES = {"TIMEOUT", "HELPER_TIMEOUT", "HELPER_CRASH", "HELPER_UNAVAILABLE", "CAPTURE_UNAVAILABLE", "CAPTURE_BLANK",
                    "CAPTURE_STALE", "DESKTOP_UNAVAILABLE", "ELEMENT_STALE", "RESOURCE_BUSY", "QUEUE_FULL", "RATE_LIMITED", "CDP_TIMEOUT",
-                   "BROWSER_CRASHED", "BROWSER_START_FAILED", "WAITING_FOR_FOREGROUND"}
+                   "BROWSER_CRASHED", "BROWSER_START_FAILED", "WAITING_FOR_FOREGROUND", "MCP_TRANSPORT_DISCONNECTED"}
 
 
 def _error_info(e: BaseException):
@@ -1847,6 +1884,7 @@ def with_auth(app):
         if method != "POST":
             _reqlog(method, scope, headers, info)
             return await app(scope, receive, send)
+        raw_receive = receive
         receive = await _sniff(receive, info)
         meta = info.get("meta")
         if not info["up"] and isinstance(meta, dict) and isinstance(meta.get("openai/session"), str) and meta["openai/session"]:
@@ -1855,7 +1893,8 @@ def with_auth(app):
             label = meta.get("zero/conversation_id")
             if isinstance(label, str) and label:
                 info["zero_conv"] = "zero:" + label[:200]
-        _reqlog(method, scope, headers, info)
+        if not (ua.startswith("ZERO-HealthProbe") and info.get("rpc") == ["ping"]):   # ZERO 自己的健康探针不占诊断记录
+            _reqlog(method, scope, headers, info)
         if info.get("init") and HISTORY_DB:    # 新会话：签发 ZERO 自己的会话标识，支持的客户端会在后续请求中回传
             info["sid"] = SID_PREFIX + uuid.uuid4().hex[:16]
             SID_NAMES[info["sid"]] = info["init"]
@@ -1865,7 +1904,14 @@ def with_auth(app):
             SID_NAMES[info["sid"]] = CLIENT_NAMES[ua]   # ZERO 重启后客户端继续使用旧会话
         resp = {"status": 0, "body": b""}
         t0 = time.time()
-        await app(scope, receive, _capture_http_response(send, resp))
+        # 工具调用期间监听客户端断开（取消 / 隧道中断）：标记本请求为失联并通知工具停止，结果不计为完成
+        watch = asyncio.create_task(_watch_disconnect(raw_receive, info, resp)) if info.get("call") and info.get("body_done") else None
+        try:
+            await app(scope, receive, _capture_http_response(send, resp))
+        finally:
+            resp["done"] = True
+            if watch:
+                watch.cancel()
         call = info.get("call")
         if call and not info["recorded"] and not call[0].startswith("history_"):
             await asyncio.to_thread(history_record, call[0], call[1],
@@ -1909,10 +1955,28 @@ def _capture_http_response(send, resp: dict):
     async def s(m):
         if m["type"] == "http.response.start":
             resp["status"] = m.get("status", 0)
-        elif m["type"] == "http.response.body" and len(resp["body"]) < 8192:
-            resp["body"] += m.get("body", b"")[:8192]
+        elif m["type"] == "http.response.body":
+            if len(resp["body"]) < 8192:
+                resp["body"] += m.get("body", b"")[:8192]
+            if not m.get("more_body"):
+                resp["done"] = True       # 响应已交给服务器发送：此后的 disconnect 是正常结束
         await send(m)
     return s
+
+
+async def _watch_disconnect(receive, info: dict, resp: dict):
+    """请求体读完后继续等待 http.disconnect：在响应发出之前断开，说明客户端取消或隧道中断"""
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        while True:
+            m = await receive()
+            if m.get("type") == "http.disconnect":
+                if not resp.get("done"):
+                    info["disconnected"] = time.time()
+                    ev = info.get("cancel_ev")
+                    if ev is not None:
+                        ev.set()
+                    log(f"客户端在 {(info.get('call') or ['?'])[0]} 完成前断开连接（取消或隧道中断）")
+                return
 
 
 def _error_text(resp: dict) -> str:
@@ -1938,6 +2002,7 @@ async def _sniff(receive, info: dict):
         body += m.get("body", b"")
         if not m.get("more_body") or len(body) > 262144:
             break
+    info["body_done"] = m.get("type") == "http.request" and not m.get("more_body")   # 请求体已读完，才可以监听断开
     if REQLOG or b'"initialize"' in body[:65536] or b'"tools/call"' in body[:65536]:
         try:
             data = json.loads(body)

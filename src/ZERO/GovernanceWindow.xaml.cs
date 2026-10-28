@@ -552,6 +552,8 @@ public partial class GovernanceWindow : UserControl, ISizeTierAware
             new("ui.lock_seconds", "窗口操作锁（秒）", "一个 AI 操作窗口后，其他 AI 在这段时间内不能操作同一窗口", "int"),
             new("browser.allow", "浏览器允许的主机", "逗号分隔，例如 localhost,127.0.0.1,*.example.com；其他地址的请求都会被拦截", "text"),
             new("browser.headless", "浏览器后台运行", "关闭后浏览器窗口会显示在桌面上（需要已登录的桌面）", "bool"),
+            new("browser.auto_recovery", "浏览器崩溃后受控恢复", "browser_open 可在新进程中恢复崩溃的浏览器会话（10 分钟内最多 3 次，不重放未完成的操作）；关闭后恢复为旧行为", "bool"),
+            new("mcp.health_recovery", "MCP 服务与隧道自愈", "MCP 服务或隧道意外退出 / 健康检查连续失败时，按退避自动重启（有次数上限）；关闭后意外退出只报错", "bool"),
         }),
     };
 

@@ -51,8 +51,8 @@ public partial class MainWindow : Window, IServiceHost
 
         _server.Output += OnServerLine;
         _tunnel.Output += OnTunnelLine;
-        _server.Exited += code => Dispatcher.BeginInvoke(() => OnUnexpectedExit("MCP 服务", code));
-        _tunnel.Exited += code => Dispatcher.BeginInvoke(() => OnUnexpectedExit("Cloudflare 隧道", code));
+        _server.Exited += code => Dispatcher.BeginInvoke(() => OnProcessExit(true, code));
+        _tunnel.Exited += code => Dispatcher.BeginInvoke(() => OnProcessExit(false, code));
 
         StateChanged += (_, _) =>
         {
@@ -351,6 +351,7 @@ public partial class MainWindow : Window, IServiceHost
             }
             if (_publicUrl == null) throw new Exception("等待隧道地址超时（60 秒）");
             SetState(State.Running);
+            StartSupervision();
         }
         catch (Exception ex)
         {
@@ -437,6 +438,7 @@ public partial class MainWindow : Window, IServiceHost
 
     void StopAll(string? reason)
     {
+        StopSupervision();
         _tunnel.Stop();
         _server.Stop();
         _publicUrl = null; _serverReady = false;
@@ -459,6 +461,115 @@ public partial class MainWindow : Window, IServiceHost
         AppLog.Write("运行", $"{name} 意外退出，代码 {code}");
         SetState(State.Error, $"{name} 意外退出（代码 {code}），请查看日志后重新启动");
         ShowBalloon($"{name} 意外退出，连接已断开");
+    }
+
+    // ====================== 自愈（mcp.health_recovery）：MCP 服务 / 隧道意外退出或健康检查失败时受控重启 ======================
+    ServiceSupervisor? _serverSup, _tunnelSup;
+
+    static bool HealEnabled()
+    {
+        try { return GovernanceStore.GetBool("mcp.health_recovery"); }
+        catch { return false; }            // 治理库不可用：保持旧行为（只报错）
+    }
+
+    void StartSupervision()
+    {
+        StopSupervision();
+        if (!HealEnabled()) return;
+        int port = _port;
+        string token = _settings.Token;
+        void Log(TextBox box, string msg) => Dispatcher.BeginInvoke(() =>
+        {
+            var m = MaskToken(msg);
+            AppLog.Write("自愈", m);
+            AppendLog(box, "■ " + m);
+        });
+        _serverSup = new ServiceSupervisor("MCP 服务", HealServerAsync, ct => McpProbe.PingAsync(port, token, ct), null, m => Log(ServerLog, m));
+        _tunnelSup = new ServiceSupervisor("Cloudflare 隧道", HealTunnelAsync, null, null, m => Log(TunnelLog, m));
+        foreach (var sup in new[] { _serverSup, _tunnelSup })
+        {
+            var name = sup.Name;
+            sup.GaveUp += why => Dispatcher.BeginInvoke(() =>
+            {
+                if (_exiting || _state != State.Running) return;
+                StopAll(null);
+                SetState(State.Error, why + "，请查看日志后重新启动");
+                ShowBalloon($"{name} 反复失败，已停止自动恢复");
+            });
+            sup.Restarting += (n, delay, why) => Dispatcher.BeginInvoke(() =>
+            {
+                if (ReferenceEquals(sup, _serverSup)) SetDot(ServerDot, ServerState, "Orange", $"恢复中（第 {n} 次）");
+                else SetDot(TunnelDot, TunnelState, "Orange", $"恢复中（第 {n} 次）");
+            });
+        }
+        _serverSup.StartProbing();
+    }
+
+    void StopSupervision()
+    {
+        _serverSup?.Dispose(); _serverSup = null;
+        _tunnelSup?.Dispose(); _tunnelSup = null;
+    }
+
+    /// <summary>MCP 服务 / 隧道进程意外退出：开启自愈时受控重启，否则保持旧行为（停止并报错）</summary>
+    void OnProcessExit(bool server, int code)
+    {
+        var name = server ? "MCP 服务" : "Cloudflare 隧道";
+        if (_exiting || _state is State.Stopped or State.Error or State.Starting) { OnUnexpectedExit(name, code); return; }
+        var sup = server ? _serverSup : _tunnelSup;
+        if (sup == null || !HealEnabled()) { OnUnexpectedExit(name, code); return; }
+        AppLog.Write("运行", $"{name} 意外退出，代码 {code}，开始自愈");
+        if (server) SetDot(ServerDot, ServerState, "Orange", "意外退出，正在恢复");
+        else SetDot(TunnelDot, TunnelState, "Orange", "意外退出，正在恢复");
+        _ = sup.NotifyExitAsync(code);
+    }
+
+    Task<bool> HealServerAsync(System.Threading.CancellationToken ct) =>
+        Dispatcher.InvokeAsync(() => HealServerCoreAsync(ct)).Task.Unwrap();
+
+    async Task<bool> HealServerCoreAsync(System.Threading.CancellationToken ct)
+    {
+        if (_exiting || _state != State.Running) return false;
+        _server.Stop();                                  // 健康检查失败时结束无响应的旧进程（主动停止，不会再触发退出事件）
+        if (!await McpProbe.WaitPortFreeAsync(_port, TimeSpan.FromSeconds(5), ct))
+            throw new Exception($"端口 {_port} 仍被占用，暂不重启");
+        _serverReady = false;
+        _server.Start(_env.PythonExe, $"-u \"{_env.ServerPy}\"", _env.RuntimeDir, BuildServerEnv(_runningFull, _settings.Workspace));
+        for (int i = 0; i < 60 && !_serverReady; i++)
+        {
+            await Task.Delay(250, ct);
+            if (!_server.IsRunning) return false;
+            if (IsPortOpen(_port)) _serverReady = true;
+        }
+        if (!_serverReady || !await McpProbe.PingAsync(_port, _settings.Token, ct)) return false;
+        SetDot(ServerDot, ServerState, "Green", $"运行中 · 127.0.0.1:{_port}");
+        return true;
+    }
+
+    Task<bool> HealTunnelAsync(System.Threading.CancellationToken ct) =>
+        Dispatcher.InvokeAsync(() => HealTunnelCoreAsync(ct)).Task.Unwrap();
+
+    async Task<bool> HealTunnelCoreAsync(System.Threading.CancellationToken ct)
+    {
+        if (_exiting || _state != State.Running) return false;
+        var old = _publicUrl;
+        _tunnel.Stop();
+        _publicUrl = null;
+        RefreshConnectionFields();
+        _tunnel.Start(_env.CloudflaredExe!, $"tunnel --no-autoupdate --url http://127.0.0.1:{_port}", _env.RuntimeDir);
+        for (int i = 0; i < 240 && _publicUrl == null; i++)
+        {
+            await Task.Delay(250, ct);
+            if (!_tunnel.IsRunning) return false;
+        }
+        if (_publicUrl == null) return false;
+        if (old != null && old != _publicUrl)
+        {
+            AppLog.Write("自愈", "隧道已恢复，但公网地址已变化");
+            AppendLog(TunnelLog, "■ 隧道已恢复，公网地址已变化：需要在 AI 客户端中更新连接地址");
+            ShowBalloon("隧道已恢复，但公网地址已变化，请在 AI 客户端中更新连接地址");
+        }
+        return true;
     }
 
     // ====================== 日志 ======================
