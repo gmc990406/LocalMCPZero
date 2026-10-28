@@ -1222,6 +1222,8 @@ class _TreeJob:
     （孙进程若继承了输出管道，会让读取一直等不到 EOF，命令池名额因此卡住不归零。）"""
     def __init__(self):
         self.h = None
+        self.error = ""          # 作业不可用（创建 / 加入失败）：进程树清理退化为只结束命令进程本身，调用方要写日志并如实提示
+        self.warning = ""        # 作业可用但没设上 KILL_ON_JOB_CLOSE：正常结束/超时/取消仍会清理，只是服务崩溃时不兜底
         if not IS_WIN:
             return
         import ctypes
@@ -1231,6 +1233,8 @@ class _TreeJob:
         k.OpenProcess.restype = wintypes.HANDLE
         self.h = k.CreateJobObjectW(None, None)
         self.kill_on_close = False
+        if not self.h:
+            self.error = f"CreateJobObject 失败（错误 {ctypes.get_last_error()}）"
         if self.h:
             # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE：即使 MCP 服务进程在命令执行中崩溃，作业句柄关闭时系统也会结束其中全部进程
             class _IO(ctypes.Structure):
@@ -1247,6 +1251,8 @@ class _TreeJob:
             info = _Ext()
             info.Basic.LimitFlags = 0x2000
             self.kill_on_close = bool(k.SetInformationJobObject(ctypes.c_void_p(self.h), 9, ctypes.byref(info), ctypes.sizeof(info)))
+            if not self.kill_on_close:
+                self.warning = f"SetInformationJobObject(KILL_ON_JOB_CLOSE) 失败（错误 {ctypes.get_last_error()}）"
 
     @staticmethod
     def popen(args: list, **kw):
@@ -1257,7 +1263,8 @@ class _TreeJob:
             return subprocess.Popen(args, start_new_session=not IS_WIN, **kw), job
         import ctypes
         p = subprocess.Popen(args, creationflags=0x00000004, **kw)          # CREATE_SUSPENDED
-        job.add(p.pid)
+        if not job.add(p.pid):
+            job.error = job.error or "AssignProcessToJobObject 失败"
         ntdll = ctypes.WinDLL("ntdll")
         if ntdll.NtResumeProcess(ctypes.c_void_p(int(p._handle))) != 0:      # 恢复失败：不能留下挂起的子进程
             with contextlib.suppress(Exception):
@@ -1272,9 +1279,13 @@ class _TreeJob:
         import ctypes
         hp = self.k.OpenProcess(0x0001 | 0x0100, False, pid)        # PROCESS_TERMINATE | PROCESS_SET_QUOTA
         if not hp:
+            self.error = f"OpenProcess({pid}) 失败（错误 {ctypes.get_last_error()}），无法放入作业"
             return False
         try:
-            return bool(self.k.AssignProcessToJobObject(ctypes.c_void_p(self.h), ctypes.c_void_p(hp)))
+            ok = bool(self.k.AssignProcessToJobObject(ctypes.c_void_p(self.h), ctypes.c_void_p(hp)))
+            if not ok:
+                self.error = f"AssignProcessToJobObject 失败（错误 {ctypes.get_last_error()}）"
+            return ok
         finally:
             self.k.CloseHandle(ctypes.c_void_p(hp))
 
@@ -1302,8 +1313,12 @@ class _TreeJob:
 
 
 def _run_tree(args: list, cwd: str, timeout: float, cancelled=lambda: False) -> tuple:
-    """运行命令并收集输出；结束（正常退出 / 超时 / 取消）后清理整个进程树。返回 (退出码或 None, 输出字节, 状态, 清理的残留进程数)"""
+    """运行命令并收集输出；结束（正常退出 / 超时 / 取消）后清理整个进程树。
+    返回 (退出码或 None, 输出字节, 状态, 清理的残留进程数, 作业问题说明（空串表示正常）)"""
     p, job = _TreeJob.popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    job_issue = (job.error or job.warning) if IS_WIN else ""
+    if job_issue:
+        log(f"run_command 进程树作业异常：{job_issue}（pid {p.pid}）")
     bufs = {"out": [], "err": []}
 
     def pump(f, key):
@@ -1327,7 +1342,11 @@ def _run_tree(args: list, cwd: str, timeout: float, cancelled=lambda: False) -> 
     for t in th:                    # 正常退出：给仍在写管道的子进程一点时间把输出写完
         t.join(0.3 if state == "exited" else 0)
     left = job.alive() if state == "exited" else 0
-    if IS_WIN:
+    if IS_WIN and job.error:
+        with contextlib.suppress(Exception):   # 作业不可用：只能结束命令进程本身（孙进程可能残留，结果里如实提示）
+            if p.poll() is None:
+                p.terminate()
+    elif IS_WIN:
         job.kill()                  # 结束作业中剩下的全部进程（含孙进程），管道随之关闭
     else:
         import signal
@@ -1341,7 +1360,7 @@ def _run_tree(args: list, cwd: str, timeout: float, cancelled=lambda: False) -> 
     for f in (p.stdout, p.stderr):
         with contextlib.suppress(Exception):
             f.close()
-    return p.returncode if state == "exited" else None, b"".join(bufs["out"]) + b"\n" + b"".join(bufs["err"]), state, left
+    return p.returncode if state == "exited" else None, b"".join(bufs["out"]) + b"\n" + b"".join(bufs["err"]), state, left, job_issue
 
 
 async def run_command(command: str, cwd: str = ".", timeout_seconds: int = 60) -> str:
@@ -1354,13 +1373,15 @@ async def run_command(command: str, cwd: str = ".", timeout_seconds: int = 60) -
     cancelled = (lambda: ev.is_set()) if ev is not None else (lambda: False)
 
     def _run():
-        code, raw, state, left = _run_tree(args, wd, timeout_seconds, cancelled)
+        code, raw, state, left, job_issue = _run_tree(args, wd, timeout_seconds, cancelled)
         out = raw.decode("utf-8", errors="replace").strip()
         note = f"\n（命令已结束，已清理它遗留的 {left} 个子进程；需要常驻的进程请用 start_job）" if left else ""
+        issue = f"\n（注意：进程树清理机制异常——{job_issue}；它启动的子进程可能没有被一并结束）" if job_issue else ""
+        note += issue
         if state == "timeout":
-            return f"超时（{timeout_seconds} 秒），已结束命令及其子进程。耗时任务请改用 start_job。" + (f"\n{clip(out)}" if out else "")
+            return f"超时（{timeout_seconds} 秒），已结束命令及其子进程。耗时任务请改用 start_job。" + (f"\n{clip(out)}" if out else "") + issue
         if state == "cancelled":
-            return "已取消（客户端断开），已结束命令及其子进程。" + (f"\n{clip(out)}" if out else "")
+            return "已取消（客户端断开），已结束命令及其子进程。" + (f"\n{clip(out)}" if out else "") + issue
         return f"[退出码 {code}]\n{clip(out)}{note}"
     return await asyncio.get_running_loop().run_in_executor(SCHED.pools["command"], _run)
 

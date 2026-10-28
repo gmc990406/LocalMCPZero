@@ -197,6 +197,23 @@ def test_o4_job_kill_on_close_catches_grandchild(tmp_path):
             p.wait(10)
 
 
+# ---------------- O2 ----------------
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object")
+def test_o2_job_failure_is_recorded_not_silent():
+    """作业加入失败不能悄悄吞掉：add() 返回 False 并写明原因；run_command 会写日志并在结果里提示"""
+    J = _tree_job_ns()["_TreeJob"]
+    job = J()
+    try:
+        assert job.h and job.error == "" and job.kill_on_close is True
+        assert job.add(4) is False                      # System 进程：OpenProcess 必然被拒
+        assert "失败" in job.error, job.error
+    finally:
+        job.close()
+    src = (RES / "server.py").read_text(encoding="utf-8")
+    assert "进程树作业异常" in src and "进程树清理机制异常" in src
+    Z.save_artifact("o2_job_failure.json", {"add_system_pid": False, "error": job.error})
+
+
 # ---------------- 前台变化策略开关 ----------------
 @pytest.fixture()
 def win():
