@@ -137,6 +137,28 @@ public partial class App : Application
             Shutdown();
             return;
         }
+        var maskArg = ArgOf("selftest-vision-mask");   // 复制诊断的网址打码 + 列表上限边界自检
+        if (maskArg != null)
+        {
+            var urlCases = new (string input, string want)[]
+            {
+                ("打开 https://user:pw@mail.example.com:8443/inbox?id=42#msg 看看", "打开 https://mail.example.com:8443/… 看看"),
+                ("浏览器 · http://intranet.local/a/b/c…", "浏览器 · http://intranet.local/…"),
+                ("目标 HTTPS://Example.org", "目标 https://Example.org"),
+                ("file:///C:/Users/x/secret.txt", "file:///…"),
+                ("没有网址的文本", "没有网址的文本"),
+            };
+            var cases = urlCases.Select(u => { var got = Services.VisualSessionStore.MaskUrls(u.input); return new { kind = "url", u.input, want = u.want, got, ok = got == u.want }; }).ToList<object>();
+            foreach (var (lim, want) in new[] { (1, 50), (49, 50), (50, 50), (500, 500), (5000, 5000), (9999, 5000) })
+            {
+                var got = Services.VisualSessionStore.ClampListLimit(lim);
+                cases.Add(new { kind = "list_limit", input = lim.ToString(), want = want.ToString(), got = got.ToString(), ok = got == want });
+            }
+            bool allOk = cases.All(x => (bool)x.GetType().GetProperty("ok")!.GetValue(x)!);
+            System.IO.File.WriteAllText(maskArg, System.Text.Json.JsonSerializer.Serialize(new { ok = allOk, cases }, JsonOut));
+            Shutdown();
+            return;
+        }
         var nsArg = ArgOf("selftest-vision-notifier");
         if (nsArg != null)
         {

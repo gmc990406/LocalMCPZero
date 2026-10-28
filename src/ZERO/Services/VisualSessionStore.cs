@@ -160,8 +160,10 @@ public static class VisualSessionStore
         return ("stale", "无新视觉活动，疑似失联/未确认");
     }
 
-    /// <summary>面板列表默认最多显示的条数（策略 visual.ui.list_limit 可改，50–5000）</summary>
+    /// <summary>面板列表默认最多显示的条数（策略 visual.ui.list_limit 可改，取值范围 50–5000，超出范围按边界处理）</summary>
     public const int DefaultListLimit = 500;
+    public const int MinListLimit = 50, MaxListLimit = 5000;
+    public static int ClampListLimit(int limit) => Math.Clamp(limit, MinListLimit, MaxListLimit);
 
     /// <summary>读取面板数据：未结束的会话 + 最近 24 小时结束的会话（最多 limit 条；limit ≤ 0 时取策略 visual.ui.list_limit），以及统计和服务运行心跳。
     /// 列表被截断时 Sessions.Count &lt; Stats.Total。</summary>
@@ -188,7 +190,7 @@ public static class VisualSessionStore
                               " ORDER BY CASE WHEN state IN ('completed','failed','cancelled','abandoned') THEN 1 ELSE 0 END, updated_at DESC LIMIT $lim";
             cmd.Parameters.AddWithValue("$m", mode);
             cmd.Parameters.AddWithValue("$since", Now - 24 * 3600);
-            cmd.Parameters.AddWithValue("$lim", Math.Clamp(limit, 1, 5000));
+            cmd.Parameters.AddWithValue("$lim", ClampListLimit(limit));
             using var r = cmd.ExecuteReader();
             while (r.Read()) { ct.ThrowIfCancellationRequested(); list.Add(Read(r)); }
         }
@@ -204,7 +206,7 @@ public static class VisualSessionStore
             stats = new VisualStats(G("created", "initializing", "acting", "verifying"), G("observing"), G("waiting_user", "paused"), G("recovering"),
                 G("suspected_disconnected"), G("completed"), G("failed", "cancelled", "abandoned"), by.Values.Sum());
         }
-        return new Snapshot(list, stats, health, enabled, stopped, act, idle, null) { Limit = Math.Clamp(limit, 1, 5000) };
+        return new Snapshot(list, stats, health, enabled, stopped, act, idle, null) { Limit = ClampListLimit(limit) };
     }
 
     static Dictionary<string, string> SafePolicy()
@@ -376,12 +378,13 @@ public static class VisualSessionStore
 
     /// <summary>
     /// 复制诊断：会话摘要 + 最近事件。包含 AI 填写的任务描述（goal）和原始状态码 / 事件码；
-    /// 目标窗口标题一律打码（标题可能含文件名、网页标题等隐私），不含截图内容、控件文字或任何凭据。
+    /// 目标窗口标题一律打码（标题可能含文件名、网页标题等隐私）；网址只保留「协议://主机」，路径、查询参数、
+    /// 片段和用户名/密码都去掉（MaskUrls）。不含截图内容、控件文字或任何凭据。
     /// </summary>
     public static string Diagnostics(VisualSession s, IEnumerable<VisualEvent> events, VisualObservation? obs)
     {
-        string Mask(string text) => s.TargetTitle.Length > 0 ? text.Replace(s.TargetTitle, MaskedTitle(s.TargetTitle), StringComparison.Ordinal)
-                                                              .Replace(Short(s.TargetTitle, 40), MaskedTitle(s.TargetTitle), StringComparison.Ordinal) : text;
+        string Mask(string text) => MaskUrls(s.TargetTitle.Length > 0 ? text.Replace(s.TargetTitle, MaskedTitle(s.TargetTitle), StringComparison.Ordinal)
+                                                              .Replace(Short(s.TargetTitle, 40), MaskedTitle(s.TargetTitle), StringComparison.Ordinal) : text);
         var target = s.TargetProcess.Length > 0 && s.TargetProcess != "browser"
             ? s.TargetProcess + (s.TargetTitle.Length > 0 ? "「" + MaskedTitle(s.TargetTitle) + "」" : "") : Mask(s.Target);
         var lines = new List<string>
@@ -401,6 +404,14 @@ public static class VisualSessionStore
         lines.AddRange(events.Take(50).Select(e => "  " + Mask(e.Line) + (e.TraceId.Length > 0 ? $" [trace {e.TraceId}]" : "")));
         return string.Join(Environment.NewLine, lines);
     }
+
+    static readonly System.Text.RegularExpressions.Regex UrlRx = new(
+        @"\b([A-Za-z][A-Za-z0-9+.\-]{1,15})://(?:[^\s/?#@「」<>""']*@)?([^\s/?#@「」<>""'…]*)([^\s「」<>""']*)",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>网址打码：只保留「协议://主机[:端口]」，后面的路径 / 查询 / 片段换成「/…」，用户名密码去掉</summary>
+    public static string MaskUrls(string text) => string.IsNullOrEmpty(text) ? text ?? "" :
+        UrlRx.Replace(text, m => m.Groups[1].Value.ToLowerInvariant() + "://" + m.Groups[2].Value + (m.Groups[3].Value.Length > 0 ? "/…" : ""));
 
     /// <summary>窗口标题打码：只保留长度信息</summary>
     public static string MaskedTitle(string title) => $"窗口标题已隐藏（{title.Length} 字）";

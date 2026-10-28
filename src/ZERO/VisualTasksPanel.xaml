@@ -71,9 +71,9 @@
                     <TextBlock Text="{Binding Title}" FontSize="{DynamicResource VtTitle}" FontWeight="SemiBold" Foreground="{Binding TextBrush}"
                                TextTrimming="CharacterEllipsis" ToolTip="{Binding Title}"/>
                     <TextBlock Text="{Binding Meta1}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0"
-                               TextWrapping="Wrap" MaxHeight="40" TextTrimming="CharacterEllipsis"/>
+                               TextWrapping="Wrap" MaxHeight="66" TextTrimming="CharacterEllipsis"/>
                     <TextBlock Text="{Binding Meta2}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0"
-                               TextWrapping="Wrap" MaxHeight="40" TextTrimming="CharacterEllipsis"/>
+                               TextWrapping="Wrap" MaxHeight="66" TextTrimming="CharacterEllipsis"/>
                     <StackPanel Orientation="Horizontal" Margin="0,3,0,0" Visibility="{Binding ErrorVisibility}">
                         <Viewbox Width="13" Height="13" Margin="0,1,4,0" VerticalAlignment="Top">
                             <Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Error}" Stroke="{StaticResource Red}"/>

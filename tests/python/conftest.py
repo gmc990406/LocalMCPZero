@@ -8,6 +8,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import zvfix_env as Z  # noqa: E402
 
+# 本机开着系统代理（如 127.0.0.1:7890）时，httpx 会从注册表读到代理、把发往隔离实例 127.0.0.1 的请求也转给代理（返回 502）。
+# 测试只连本机隔离实例，统一把回环地址排除在代理之外；不改系统代理设置。
+import os  # noqa: E402
+_np = [x for x in os.environ.get("NO_PROXY", "").split(",") if x]
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = ",".join(dict.fromkeys(_np + ["127.0.0.1", "localhost", "::1"]))
+
 
 def stub_helper_cmd(root: Path) -> str:
     """生成调用假 Helper 的 .cmd（ZERO 以 `<exe> --uia-helper` 启动它）"""

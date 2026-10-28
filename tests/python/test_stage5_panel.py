@@ -273,3 +273,17 @@ def test_stage5_screenshots(inst, sessions, width):
     d = snapshot(inst, f"stage5_vision_{width}", f"--select-session={sessions['obs']}", width=width, height=860)
     assert d["tier"] == ("size-m" if width < 1500 else "size-l")
     assert (ART / f"stage5_vision_{width}.png").stat().st_size > 20000
+
+
+# ---------------- UI 复审跟进：复制诊断网址打码 / 列表上限 50–5000 ----------------
+def test_ui_followup_url_mask_and_list_limit():
+    out = ART / "stage5_ui_mask.json"
+    out.unlink(missing_ok=True)
+    zero([f"--selftest-vision-mask={out}"], {})
+    r = json.loads(out.read_text(encoding="utf-8"))
+    bad = [c for c in r["cases"] if not c["ok"]]
+    assert r["ok"] and not bad, bad
+    # 自检里不能再出现路径 / 查询参数 / 用户名密码
+    blob = json.dumps([c["got"] for c in r["cases"]], ensure_ascii=False)
+    for secret in ("inbox", "id=42", "pw@", "secret.txt", "/a/b"):
+        assert secret not in blob, secret
