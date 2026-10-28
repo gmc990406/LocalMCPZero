@@ -116,18 +116,21 @@ class FakeTunnel:
         self.loop = asyncio.new_event_loop()
         self.ready = threading.Event()
         self.port = 0
+        self.call_seen = threading.Event()   # 客户端的 tools/call 请求已经转发给服务端
         threading.Thread(target=self._run, daemon=True).start()
         self.ready.wait(5)
 
     def _run(self):
         asyncio.set_event_loop(self.loop)
 
-        async def pipe(r, w):
+        async def pipe(r, w, upstream=False):
             with contextlib.suppress(Exception):
                 while True:
                     d = await r.read(65536)
                     if not d:
                         break
+                    if upstream and b'"tools/call"' in d:
+                        self.call_seen.set()
                     w.write(d)
                     await w.drain()
             with contextlib.suppress(Exception):
@@ -136,7 +139,7 @@ class FakeTunnel:
         async def handle(cr, cw):
             sr, sw = await asyncio.open_connection("127.0.0.1", self.target)
             self.conns += [cw, sw]
-            await asyncio.gather(pipe(cr, sw), pipe(sr, cw))
+            await asyncio.gather(pipe(cr, sw, True), pipe(sr, cw))
 
         async def main():
             self.server = await asyncio.start_server(handle, "127.0.0.1", 0)

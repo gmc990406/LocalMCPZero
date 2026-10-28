@@ -25,9 +25,15 @@ def site():
     s.close()
 
 
-def _drop_during(inst, tun, tool, args, after=1.5, headers=None):
+def _drop_during(inst, tun, tool, args, after=1.0, headers=None):
     async def go():
+        tun.call_seen.clear()
         t = asyncio.create_task(acall_url(tun.url, inst, tool, args, headers, timeout=60))
+        # 从工具调用真正到达服务端开始计时；否则连接初始化较慢时会在调用前就断开，调用改走新连接
+        for _ in range(300):
+            if tun.call_seen.is_set() or t.done():
+                break
+            await asyncio.sleep(0.1)
         await asyncio.sleep(after)
         tun.drop()
         try:
@@ -46,7 +52,10 @@ def test_t015_tunnel_drop_not_completed(cinst):
         r = _drop_during(cinst, tun, "run_command", {"command": "Start-Sleep -Seconds 4; 'zvfix-done'"})
         assert not (hasattr(r, "isError") and not r.isError), "客户端不应拿到成功结果"
         row = wait_history(cinst, "run_command", t0, lambda x: "suspected_disconnected" in str(x["result"]))
-        assert row["ok"] == 0 and "CLIENT_DISCONNECTED" in row["result"] and "不计为完成" in row["result"]
+        # 断开被检测到的时刻有竞争：命令已跑完 → “已执行完毕但不计为完成”；
+        # 尚未跑完 → X3 的取消路径提前结束命令树（tool_outcome=stopped_early，“未执行完毕”）。两者都不能算完成。
+        assert row["ok"] == 0 and "CLIENT_DISCONNECTED" in row["result"]
+        assert "不计为完成" in row["result"] or ('"tool_outcome": "stopped_early"' in row["result"] and "未执行完毕" in row["result"])
         assert not any(x["ok"] == 1 for x in cinst.history("run_command", t0))
         # (b) 等待中的工具：断开后尽快停止，记失败
         t1 = time.time()
