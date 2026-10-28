@@ -111,3 +111,59 @@
 - 正在使用的服务和不能中断的任务：ZERO 35740、MCP 31616（8766）、cloudflared 32396、http.server 8790/8765、redmine_mcp、python 10848/37644
 - 构建/隔离测试路径：构建 `--artifacts-path %TEMP%\zvfix_build`（harness 为 `%TEMP%\zvfix_build_harness`）；隔离实例 `tests\isolated\start_isolated.ps1 -Port 18766`；证据 `tests\artifacts`（已忽略）
 - 恢复到哪个阶段：阶段 2 已完成并提交，从阶段 3（P1）开始
+
+## 7. 追加（A1/A3，提交 aacb73c）
+
+范围：按 vision_fix_addendum_20261028 执行 A1（会话识别）与 A3（并入阶段 2 的运行状态与进程树清理）。A2（治理任务过期）属于第二批，本次未做。
+
+### 7.1 A1 会话识别：结论与改动
+- 发现：Cursor 隧道这类客户端每次工具调用都会重新 initialize，ZERO 签发的 zs- 会话标识每次都不同，没有可用的稳定标识；旧版仍把它当作“已识别”，任务归属和续期因此不可靠。
+- 改动（server.py）：
+  - 新增 `_SessionTracker`（上限 4096）记录每个 zs- 会话承载的调用次数；DELETE 时结束会话。
+  - `_actor()` 按优先级取标识：上游会话（x-openai-session / _meta openai/session）→ 客户端提供的 `x-zero-conversation-id` 或 `_meta.zero/conversation_id` → zs- 会话（同一会话承载第 2 次调用起才算已识别）→ 无（`unbound:<请求id>`，标记未识别）。
+  - `zero_runtime_status`、`task_create` 如实返回 `session_identified` / `session_source`；未识别时附带说明和续期提示（定期 task_update），绝不显示为已识别。
+  - 会话标签只显示哈希（如 `zero:#eebc23497d89`），不回显原值。
+- 未改：历史记录的分组方式保持原样。
+
+### 7.2 A3 运行状态与进程树
+- `waiting` 只统计排队阶段：拿到执行槽或失败就立即减 1，单独的 inflight 计数负责清理会话信号量。
+- `zero_runtime_status` 新增：每个执行中调用的工具名、会话、已运行毫秒数、排队毫秒数；各池的 queue_wait_ms（count/avg/max/last）、resource_busy、queue_full。状态查询本身不进调度器。
+- `run_command`：Windows 上用 Job Object 包住命令（POSIX 上用进程组）。命令正常结束、超时、客户端断开时都会结束整棵进程树，并在输出中注明清理了多少个遗留子进程。
+- 测试清理（zvfix_env.stop）：停止前先记下实例的后代进程，先等 8 秒让它们自行退出，只有仍存活时才按确切 PID + 创建时间结束；结果写入 artifacts/cleanup_<name>.json。
+
+### 7.3 自测证据（tests/artifacts，已被 git 忽略）
+- X1（test_addendum_x1.py，4 项通过）：
+  - 同一 MCP 会话连续 20 次调用：zs- 标识不变，session_calls 2→20，任务 activity_calls=20，lease 自动延长。
+  - 每次重新 initialize 但带 x-zero-conversation-id：标识为 `zero:#…`，source=conversation，identified=true，activity_calls=20，原值不回显。
+  - 每次重新 initialize 且无标识：5 个不同的 zs-，session_identified=false，activity_calls=0，task_create 返回 session_notice 和续期提示。
+  - 完全没有会话头：source=none，identified=false。
+- X3（test_addendum_x3.py，6 项通过）：
+  - 恰好 1 个调用执行中时 waiting=0。
+  - 排队场景只计排队数，RESOURCE_BUSY 计数正确。
+  - run_command 启动孙进程后约 4.0 秒返回，孙进程已不在。
+  - 超时用例约 6 秒结束，子进程已不在。
+  - 结束后各池 active=0、waiting=0。
+  - 测试实例停止后没有残留后代：所有 cleanup_*.json 中 stopped_by_pid=[]、still_alive=[]，进程全部自行退出。
+- 全量回归（tests/python，独立实例，端口 18767 起）：35 passed，用时 279 秒（artifacts/pytest_addendum2.txt）。
+  - 首轮有 1 项失败：test_t004_http_recording_unknown_tool。原因是“未执行调用”的历史在响应发出后才异步写入，负载高时晚于测试查询。单独重跑 3/3 通过。
+  - 修复：测试改为最多轮询 5 秒，产品逻辑未改。
+
+### 7.4 与测试工程师实例的隔离
+- 开始时发现 QA 实例在 18766（数据 %TEMP%\zvfix_qa，构建 %TEMP%\zvfix_build_harness）。本次未停止、未重启、未覆盖它。
+- QA 后来在 10:54 用 env3\qa_manual 重新启动了 18766，最后活动时间是 10:54:11。11:09 检查时 18766 已无监听，原 QA 进程也已不在。
+- 我的清理只作用于自己实例的后代快照（stopped_by_pid 全部为空），不会涉及 QA 进程。
+- 我的数据在 %TEMP%\zvfix_a_env，构建在 %TEMP%\zvfix_build_a 和 %TEMP%\zvfix_build_harness_a。
+- 运行中的 ZERO 35740、MCP 31616、cloudflared 32396、http.server 30232/36816 均未触碰，仍在运行。旧 stub 2836/14560/17504/37000 未处理。
+
+### 7.5 测试工程师如何验证
+- 手动实例：`$env:ZVFIX_TOKEN='<自备 24 位以上>'; powershell -File tests\isolated\start_isolated.ps1 -Port 18767 -Name a`。之后调用 zero_runtime_status 查看 session_identified、pools 和 active_calls。
+- 自动测试：
+  - 先设置环境变量：`$env:ZVFIX_ENV_ROOT="$env:TEMP\zvfix_qa_a"; $env:ZVFIX_PORT_START='18767'; $env:ZVFIX_HARNESS_OUT="$env:TEMP\zvfix_build_harness_qa_a"`
+  - 再运行：`%TEMP%\zvfix_venv\Scripts\python.exe -m pytest tests/python -v -p no:cacheprovider`（只跑追加项：`tests/python/test_addendum_x1.py tests/python/test_addendum_x3.py`）
+
+### 7.6 风险 / 待办
+- 现在运行的 ZERO（35740）仍是旧版本，需要重新部署才能生效（本次未部署）。
+- 对每次都重新 initialize、且不带 x-zero-conversation-id 的客户端，任务不会自动续期，只能如实标为未识别，靠 task_update 续期。要彻底解决，需要客户端或隧道传入会话标识。
+- 历史分组未改。A2 未做（第二批）。
+- Job Object 依赖 ctypes。如果作业创建或加入失败，目前不会写日志，孙进程也不会被清理，但调用仍会在约 2 秒内返回。
+- 进程启动后到加入作业之间有极短的窗口，这期间派生的子进程不在作业内。
