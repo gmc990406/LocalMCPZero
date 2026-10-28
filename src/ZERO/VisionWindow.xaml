@@ -37,7 +37,7 @@
                             VerticalAlignment="Center" AutomationProperties.Name="紧急停止"
                             ToolTip="立即暂停所有 AI 视觉任务，拒绝所有界面和网页操作，撤销全部窗口授权并拒绝待处理的请求">
                         <StackPanel Orientation="Horizontal">
-                            <Path Style="{StaticResource ZeroIconFill}" Width="12" Height="12" Fill="White" Margin="0,0,8,0"
+                            <Path x:Name="StopIcon" Style="{StaticResource ZeroIconFill}" Width="12" Height="12" Fill="White" Margin="0,0,8,0"
                                   VerticalAlignment="Center" Data="{StaticResource Icon.Stop}"/>
                             <TextBlock x:Name="StopText" Text="紧急停止" Foreground="White" FontWeight="SemiBold" FontSize="13.5"/>
                         </StackPanel>
@@ -164,7 +164,7 @@
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
                         <!-- 可观测进程范围：不再逐窗口授权。全部观测为用户主动可选；受保护系统进程始终排除。 -->
-                        <Border Background="#EFF3FA" CornerRadius="8" Padding="12,9" Margin="0,0,0,10">
+                        <Border Background="{StaticResource InfoTintBg}" CornerRadius="8" Padding="12,9" Margin="0,0,0,10">
                             <WrapPanel VerticalAlignment="Center">
                                 <TextBlock x:Name="ScopeText" FontSize="12" VerticalAlignment="Center" Margin="0,0,12,0" Foreground="{StaticResource TextPrimary}"/>
                                 <Button Content="全部观测" Style="{StaticResource SecondaryButton}" Padding="11,5" Margin="0,0,6,0" Click="ScopeAll_Click"/>

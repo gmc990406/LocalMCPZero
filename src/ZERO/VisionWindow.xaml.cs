@@ -124,8 +124,17 @@ public partial class VisionWindow : UserControl, ISizeTierAware
         try
         {
             bool stop = GovernanceStore.GetBool("ui.stop");
+            // 红色只给「紧急停止」；「解除紧急停止」用次要按钮（浅灰底 + 深色字 + 播放图标），不再白字绿底（对比度只有约 2.2:1）
             StopText.Text = stop ? "解除紧急停止" : "紧急停止";
-            BtnStop.Background = (Brush)FindResource(stop ? "Green" : "Red");
+            BtnStop.Style = (Style)FindResource(stop ? "SecondaryButton" : "PrimaryButton");
+            BtnStop.Background = (Brush)FindResource(stop ? "ChipBg" : "Red");
+            BtnStop.Padding = new Thickness(16, 8, 16, 8);
+            var stopFg = stop ? (Brush)FindResource("TextPrimary") : Brushes.White;
+            StopText.Foreground = stopFg;
+            StopIcon.Fill = stopFg;
+            StopIcon.Data = VisualTasksPanel.IconOf(stop ? "Icon.Play" : "Icon.Stop");
+            System.Windows.Automation.AutomationProperties.SetName(BtnStop, stop ? "解除紧急停止" : "紧急停止");
+            StopButtonState = stop ? "secondary" : "danger";
             var desk = Win32.DesktopUnavailable();
             StatusIcon.Visibility = stop ? Visibility.Visible : Visibility.Collapsed;
             StatusText.Text = (stop ? "已紧急停止：AI 的所有界面和网页操作都会被拒绝。 " : "") +
@@ -448,13 +457,31 @@ public partial class VisionWindow : UserControl, ISizeTierAware
         if (w != null) WinList.SelectedItem = w;
     }
 
+    /// <summary>测试导出：页头紧急停止按钮当前样式（danger = 红底白字；secondary = 解除用的次要按钮）</summary>
+    public string StopButtonState { get; private set; } = "danger";
+
     public void SaveSnapshot(string path)
     {
         var root = (FrameworkElement)Content;
         int w = (int)(root.ActualWidth + root.Margin.Left + root.Margin.Right);
         int h = (int)(root.ActualHeight + root.Margin.Top + root.Margin.Bottom);
+        SaveOpaquePng(root, w, h, (Brush)FindResource("WindowBg"), path);
+    }
+
+    /// <summary>快照：先铺窗口底色再画界面，PNG 四周不留透明区域（2 倍分辨率）</summary>
+    public static void SaveOpaquePng(Visual root, int w, int h, Brush background, string path)
+    {
+        w = Math.Max(1, w); h = Math.Max(1, h);
+        var ui = new System.Windows.Media.Imaging.RenderTargetBitmap(w * 2, h * 2, 192, 192, PixelFormats.Pbgra32);
+        ui.Render(root);
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            dc.DrawRectangle(background, null, new Rect(0, 0, w, h));
+            dc.DrawImage(ui, new Rect(0, 0, w, h));
+        }
         var bmp = new System.Windows.Media.Imaging.RenderTargetBitmap(w * 2, h * 2, 192, 192, PixelFormats.Pbgra32);
-        bmp.Render(root);
+        bmp.Render(dv);
         var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
         enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bmp));
         using var fs = System.IO.File.Create(path);

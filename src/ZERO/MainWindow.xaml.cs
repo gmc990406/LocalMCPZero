@@ -1348,6 +1348,9 @@ public partial class MainWindow : Window, IServiceHost
     // ====================== 视觉操作紧急停止（托盘 + 侧栏指示） ======================
     Forms.ToolStripMenuItem? _trayStop;
     bool _estopOn;
+    bool _trayStopOn;
+    /// <summary>测试导出：托盘「紧急停止」菜单项当前图标（托盘未创建时为空）</summary>
+    public string TrayStopIconKey { get; private set; } = "";
 
     /// <summary>托盘「紧急停止视觉操作」：立即生效，不弹窗、不打开主窗口；已生效时改为打开主窗口确认解除</summary>
     void TrayEmergencyStop()
@@ -1388,7 +1391,7 @@ public partial class MainWindow : Window, IServiceHost
         if (_vision != null) _vision.RefreshAfterEmergencyStop();
     }
 
-    void EStopIndicator_Click(object s, System.Windows.Input.MouseButtonEventArgs e)
+    void EStopIndicator_Click(object s, RoutedEventArgs e)
     {
         if (_estopOn) ReleaseEmergencyStop();
         else Navigate("vision");
@@ -1407,7 +1410,16 @@ public partial class MainWindow : Window, IServiceHost
         EStopText.FontWeight = on ? FontWeights.SemiBold : FontWeights.Normal;
         EStopIndicator.ToolTip = on ? "AI 的所有界面和网页操作都会被拒绝。点击后确认即可解除"
                                     : "视觉操作正常。紧急停止可在托盘菜单或「视觉工作台」页头触发";
-        if (_trayStop != null) _trayStop.Text = on ? "解除紧急停止…" : "紧急停止视觉操作";
+        if (_trayStop != null && _trayStopOn != on)
+        {
+            // 托盘菜单项的文字和图标一起切换：生效时为「解除」（播放图标），解除后恢复为停止图标
+            _trayStopOn = on;
+            _trayStop.Text = on ? "解除紧急停止…" : "紧急停止视觉操作";
+            var oldImg = _trayStop.Image;
+            _trayStop.Image = TrayGlyph(on ? "Icon.Play" : "Icon.Stop");
+            oldImg?.Dispose();
+        }
+        TrayStopIconKey = _trayStop == null ? "" : _trayStopOn ? "Icon.Play" : "Icon.Stop";
     }
 
     void OpenVisionTarget(string target)
@@ -1471,15 +1483,8 @@ public partial class MainWindow : Window, IServiceHost
 
     public void SaveSnapshot(string path)
     {
-        // 截整个圆角壳（含阴影外边距）
+        // 截整个圆角壳（含阴影外边距）；先铺窗口底色，四周不留透明区域
         var root = (FrameworkElement)Content;
-        int w = Math.Max(1, (int)ActualWidth);
-        int h = Math.Max(1, (int)ActualHeight);
-        var bmp = new System.Windows.Media.Imaging.RenderTargetBitmap(w * 2, h * 2, 192, 192, PixelFormats.Pbgra32);
-        bmp.Render(root);
-        var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
-        enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bmp));
-        using var fs = System.IO.File.Create(path);
-        enc.Save(fs);
+        VisionWindow.SaveOpaquePng(root, (int)ActualWidth, (int)ActualHeight, (Brush)FindResource("WindowBg"), path);
     }
 }

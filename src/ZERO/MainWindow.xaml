@@ -132,17 +132,34 @@
                 </RadioButton>
                     </StackPanel>
                     <StackPanel Grid.Row="1" Margin="0,8,0,2">
-                        <!-- 视觉操作紧急停止指示：正常为浅灰；生效时变红，点击确认后解除 -->
-                        <Border x:Name="EStopIndicator" CornerRadius="8" Padding="10,7" Background="{StaticResource ChipBg}" Cursor="Hand"
-                                MouseLeftButtonUp="EStopIndicator_Click" AutomationProperties.Name="视觉操作紧急停止状态"
+                        <!-- 视觉操作紧急停止指示：正常为浅灰；生效时变红，点击确认后解除。
+                             用按钮实现：可 Tab 聚焦、Enter / 空格触发，悬停 / 按下有明暗变化，键盘焦点显示描边 -->
+                        <Button x:Name="EStopIndicator" Padding="10,7" Background="{StaticResource ChipBg}" Cursor="Hand"
+                                HorizontalContentAlignment="Stretch" Click="EStopIndicator_Click" AutomationProperties.Name="视觉操作紧急停止状态"
                                 ToolTip="视觉操作正常。紧急停止可在托盘菜单或「视觉工作台」页头触发">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Grid>
+                                        <Border x:Name="b" CornerRadius="8" Background="{TemplateBinding Background}"/>
+                                        <Border x:Name="shade" CornerRadius="8" Background="#000000" Opacity="0"/>
+                                        <Border x:Name="ring" CornerRadius="8" BorderBrush="{StaticResource Accent}" BorderThickness="0"/>
+                                        <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                          VerticalAlignment="Center"/>
+                                    </Grid>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="shade" Property="Opacity" Value="0.06"/></Trigger>
+                                        <Trigger Property="IsPressed" Value="True"><Setter TargetName="shade" Property="Opacity" Value="0.12"/></Trigger>
+                                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="ring" Property="BorderThickness" Value="2"/></Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
                             <DockPanel>
                                 <Path x:Name="EStopIcon" Style="{StaticResource ZeroIconFill}" Width="9" Height="9" Fill="{StaticResource Green}"
                                       Data="{StaticResource Icon.Circle}" Margin="0,0,8,0" VerticalAlignment="Center"/>
                                 <TextBlock x:Name="EStopText" FontSize="11.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"
                                            VerticalAlignment="Center" Text="视觉操作正常"/>
                             </DockPanel>
-                        </Border>
+                        </Button>
                         <TextBlock FontSize="11" Foreground="{StaticResource TextTertiary}"
                                    Text="关闭将隐藏到托盘" Margin="0,8,0,0"
                                    ToolTip="红灯关闭 = 隐藏到托盘；页面状态保留；托盘可直达各页"/>

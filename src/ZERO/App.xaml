@@ -38,7 +38,6 @@
         <SolidColorBrush x:Key="RedStrong" Color="#D70015"/>
         <SolidColorBrush x:Key="Gray" Color="#C7C7CC"/>
         <!-- 文字用的橙色（白底对比度 ≥ 4.5:1）；图标仍用 Orange -->
-        <SolidColorBrush x:Key="OrangeText" Color="#B25000"/>
         <!-- 浅底色：统计胶囊 / 分段轨道 / 提示条 / 紧急停止 -->
         <SolidColorBrush x:Key="ChipBg" Color="#F2F3F7"/>
         <SolidColorBrush x:Key="SegmentTrack" Color="#E9E9EE"/>
