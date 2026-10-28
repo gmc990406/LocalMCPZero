@@ -327,6 +327,61 @@ p95 门限放宽到 1500ms，超过 500ms 只发 warning，并注明不稳定原
   - 无丢失更新：3 个 worktree 计数器等于成功编辑次数，共享文件 1087 行等于成功追加次数，冲突检出 44 次。
 - **基线**（打包清单修复前，写线程模块未复制，实际走直接写入）：调用 28063，history 逐个会话相等；但 code-2 客户端角色因旁路直读 PermissionError 崩溃，未通过两项（no_lost_updates、no_script_crash），因此不作为验收证据。
 - **pytest**：全量回归 tests/python：**99 passed**，0 failed（11 分 21 秒，输出 %TEMP%\zvfix_ui\rw_full.txt），其中 stage8 单写线程 9 项全部通过。
+  - **更正（第三批返工核实）**：这次运行确实包含 T036 并通过（rw_full.txt 第 89 行）。但当时 T036 存在约 40% 的偶发失败（keep-alive 竞争，见 §19），单次通过不能作为稳定性证据，这里的「全部通过」结论不成立。修复后的结果以 §19.4 为准。
+
+## 19. 第三批返工：T036 偶发失败（验收对象 8d9dfe9）
+
+### 19.1 提交
+| 提交 | 内容 |
+|---|---|
+| e1fdfca | server.py：uvicorn `timeout_keep_alive` 从默认 5 秒改为 75 秒（常量 `KEEP_ALIVE_SECONDS`，注释说明须大于任何 retry_after） |
+
+测试和 sim_client 均未修改。
+
+### 19.2 现象
+QA 日志 `pytest_8d_t036_rerun.txt`：`test_t036_overload_predictable_and_fair` 单跑 30.64 秒失败。会话关闭时抛 `CancelledError: Cancelled via cancel scope …`，断言没有执行到；服务端日志有「客户端在 run_command 完成前断开连接」。本地在 8d9dfe9 上复现：单跑 6 次失败 3 次，报错堆栈与 QA 一致。
+
+### 19.3 根因：keep-alive 空闲超时与 retry_after 撞车（不是 07d7b54 引入的）
+1. uvicorn 0.54 默认 `timeout_keep_alive=5`，而过载拒绝 `RESOURCE_BUSY` 的 `retry_after` 恰好也是 5。
+2. T036 的客户端收到 RESOURCE_BUSY 后精确等待 5 秒，再复用同一条 keep-alive 连接发 POST。服务端此时正好到点关闭这条空闲连接，FIN 与请求同时在路上。httpx 不会重试 POST，于是抛出 `httpx.ReadError`（响应头之前）。
+3. mcp streamable_http 客户端的 `post_writer` → `_handle_post_request` 不捕获 httpx 异常，异常导致该会话的 anyio 任务组被取消。T036 的 Pack 在同一个 asyncio 任务里依次进入 30 个会话，任务组的 cancel scope 互相嵌套，取消会波及宿主任务，造成以下连锁反应：
+   - 正在进行的 run_command 被取消，即服务端看到的「完成前断开」；
+   - 会话关闭的 DELETE 被取消；
+   - sim_client 检测到 `task.cancelling()` 后重新抛出 CancelledError。
+4. 证据：用 `t036_diag.py`（T036 的同构脚本，独立实例名，包装了传输层并记录异常）采集，每个带空闲数据的失败样本都满足：连接空闲 **5.002～5.012 秒**，请求发出后 **12～15ms** 即 ReadError。共 5 个样本，基线 1 个、HEAD 4 个。
+5. **二分式对比**（只替换 server.py，其余为 HEAD；同一机器、同一隔离环境）：
+
+   | 版本 | 失败/运行次数 |
+   |---|---|
+   | 5a4073b 的 server.py | 诊断 1/5 |
+   | 8d9dfe9 | 诊断 3/8，pytest 单跑 3/6 |
+
+   基线同样失败，说明这是一个早就存在、受时序影响的竞争。QA 在 5a4073b 通过属于抽样恰好命中，07d7b54（单写线程）不是根因。样本量太小，不能下结论说 HEAD 的失败率更高。
+
+### 19.4 修复与验证
+- **修复**：keep-alive 空闲超时设为 75 秒，明显大于所有 retry_after（QUEUE_FULL 2、RESOURCE_BUSY 5、浏览器上限 10）。退避后复用连接时，服务端不会再同时关闭这条连接。
+  - 只影响空闲连接的保持时长，服务只监听 127.0.0.1。
+  - 关闭服务时 uvicorn 的优雅退出会主动关闭空闲连接，不受这个时长影响。
+- **e1fdfca 验证结果**：
+  - 诊断脚本 **10/10** 通过；
+  - T036 单跑 **8/8** 通过（每次约 36 秒）；
+  - 全量 pytest **99 passed，0 failed**（11 分 34 秒，`%TEMP%\zvfix_ui\rw_full_e1f.txt`），其中 T036 PASSED。日志中唯一的 CancelledError 警告来自 T016 有意取消的线程，与本问题无关。
+- 短压测结果见 §19.6。
+
+### 19.5 §18.5「99 passed」核实与更正
+- 核实结果：§18.5 那次全量运行（`rw_full.txt`，HEAD 为 f26121d，18:09 结束）**确实包含 T036**，第 89 行为 PASSED，99 passed 的记录本身属实。
+- 但当时 T036 是概率性失败的（本地约 40%），一次通过不能说明它稳定，我没有做重复验证就写进了自检结论，这是不当的。QA 复验失败是同一个问题在另一次抽样中暴露出来。§18.5 已加注说明。
+
+### 19.6 短压测（e1fdfca）
+- 命令：`run_load.ps1 -Minutes 5`，e1fdfca，Debug build_b，隔离实例 load3223_1793188022，输出在 `%TEMP%\zvfix_ui\load_e1f_5m`。
+- 客户端调用 **5264** 次，history **5264** 条，10 个会话逐个精确相等：
+  - gis 519/436/435；
+  - memory 573/605；
+  - window 280/287；
+  - code 696/718/715。
+- **12 项检查全部通过**。
+- server.log 中「写入历史失败」、「单写线程」退回提示、WinError、「异常：」、Traceback 均为 0。回补文件不存在。raw_calls 中 UNPARSED 为 0。
+- 读请求 p95 154ms，排队峰值 0。
 
 deployed=NO：仍只在 `feature/vision-fix` 本地提交，未推送。
 
