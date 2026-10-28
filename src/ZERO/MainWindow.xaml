@@ -131,9 +131,22 @@
                     </Grid>
                 </RadioButton>
                     </StackPanel>
-                    <TextBlock Grid.Row="1" FontSize="11" Foreground="{StaticResource TextTertiary}"
-                               Text="关闭将隐藏到托盘" Margin="0,8,0,2"
-                               ToolTip="红灯关闭 = 隐藏到托盘；页面状态保留；托盘可直达各页"/>
+                    <StackPanel Grid.Row="1" Margin="0,8,0,2">
+                        <!-- 视觉操作紧急停止指示：正常为浅灰；生效时变红，点击确认后解除 -->
+                        <Border x:Name="EStopIndicator" CornerRadius="8" Padding="10,7" Background="{StaticResource ChipBg}" Cursor="Hand"
+                                MouseLeftButtonUp="EStopIndicator_Click" AutomationProperties.Name="视觉操作紧急停止状态"
+                                ToolTip="视觉操作正常。紧急停止可在托盘菜单或「视觉工作台」页头触发">
+                            <DockPanel>
+                                <Path x:Name="EStopIcon" Style="{StaticResource ZeroIconFill}" Width="9" Height="9" Fill="{StaticResource Green}"
+                                      Data="{StaticResource Icon.Circle}" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="EStopText" FontSize="11.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"
+                                           VerticalAlignment="Center" Text="视觉操作正常"/>
+                            </DockPanel>
+                        </Border>
+                        <TextBlock FontSize="11" Foreground="{StaticResource TextTertiary}"
+                                   Text="关闭将隐藏到托盘" Margin="0,8,0,0"
+                                   ToolTip="红灯关闭 = 隐藏到托盘；页面状态保留；托盘可直达各页"/>
+                    </StackPanel>
                 </Grid>
             </Border>
 

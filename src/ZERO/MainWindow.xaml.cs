@@ -61,8 +61,13 @@ public partial class MainWindow : Window, IServiceHost
         };
         Loaded += async (_, _) =>
         {
+            if (IsSnapshotProcess())
+            {
+                // 快照 / 调试进程：不建托盘、不跑历史与日志清理；只有指定了隔离治理库（ZERO_GOV_DB）才读治理数据
+                if (Environment.GetEnvironmentVariable("ZERO_GOV_DB") is { Length: > 0 }) InitGovernance();
+                StartSnapshotIfRequested(); ApplySizeTier(); return;
+            }
             InitTray(); StartMaintenanceTimers(); InitGovernance(); StartSnapshotIfRequested();
-            if (IsSnapshotProcess()) { ApplySizeTier(); return; }
             await RunSetupAsync();
         };
     }
@@ -807,6 +812,8 @@ public partial class MainWindow : Window, IServiceHost
         {
             GovernanceStore.EnsureReady();
             _govReady = true;
+            VisionWindow.EmergencyStopChanged += () => Dispatcher.BeginInvoke(RefreshEStop);
+            RefreshEStop();
         }
         catch (Exception ex)
         {
@@ -824,6 +831,7 @@ public partial class MainWindow : Window, IServiceHost
         if (!_govReady) return;
         try
         {
+            RefreshEStop();
             _ = NotifyVisionAsync();
             int reqs = GovernanceStore.Requests().Count;
             var o = GovernanceStore.Overview();
@@ -1315,6 +1323,9 @@ public partial class MainWindow : Window, IServiceHost
         menu.Items.Add(TrayItem("视觉工作台", "Icon.Vision", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("vision"); })));
         menu.Items.Add(TrayItem("历史记录", "Icon.History", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("history"); })));
         menu.Items.Add(new Forms.ToolStripSeparator());
+        _trayStop = TrayItem("紧急停止视觉操作", "Icon.Stop", (_, _) => Dispatcher.Invoke(TrayEmergencyStop));
+        menu.Items.Add(_trayStop);
+        menu.Items.Add(new Forms.ToolStripSeparator());
         _trayToggle = TrayItem("启动", "Icon.Play", (_, _) => Dispatcher.Invoke(() => BtnToggle_Click(this, new RoutedEventArgs())));
         menu.Items.Add(_trayToggle);
         menu.Items.Add(TrayItem("复制 MCP 地址", "Icon.Copy", (_, _) => Dispatcher.Invoke(() => Copy(McpUrl))));
@@ -1332,6 +1343,71 @@ public partial class MainWindow : Window, IServiceHost
             _visionToastTarget = null;
             Dispatcher.BeginInvoke(() => OpenVisionTarget(target));
         };
+    }
+
+    // ====================== 视觉操作紧急停止（托盘 + 侧栏指示） ======================
+    Forms.ToolStripMenuItem? _trayStop;
+    bool _estopOn;
+
+    /// <summary>托盘「紧急停止视觉操作」：立即生效，不弹窗、不打开主窗口；已生效时改为打开主窗口确认解除</summary>
+    void TrayEmergencyStop()
+    {
+        if (!_govReady)
+        {
+            _tray?.ShowBalloonTip(4000, "紧急停止不可用", "治理数据库未就绪，无法记录紧急停止。请打开 ZERO 查看日志。", Forms.ToolTipIcon.Warning);
+            return;
+        }
+        bool on;
+        try { on = GovernanceStore.GetBool("ui.stop"); } catch (Exception ex) { AppLog.Error("视觉", ex); on = false; }
+        if (on) { ShowFromTray(); ReleaseEmergencyStop(); return; }
+        try
+        {
+            GovernanceStore.EmergencyStop(true);
+            AppLog.Write("视觉", "托盘：紧急停止视觉操作");
+            _tray?.ShowBalloonTip(4000, "已紧急停止视觉操作", "AI 的所有界面和网页操作都会被拒绝，窗口授权已撤销。在 ZERO 侧栏底部可解除。", Forms.ToolTipIcon.Warning);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("视觉", ex);
+            _tray?.ShowBalloonTip(5000, "紧急停止失败", ex.Message, Forms.ToolTipIcon.Error);
+        }
+        RefreshEStop();
+        if (_vision != null) _vision.RefreshAfterEmergencyStop();
+    }
+
+    void ReleaseEmergencyStop()
+    {
+        if (!VisionWindow.ConfirmRelease(this)) return;
+        try { GovernanceStore.EmergencyStop(false); AppLog.Write("视觉", "侧栏：解除紧急停止"); }
+        catch (Exception ex)
+        {
+            AppLog.Error("视觉", ex);
+            ZeroDialog.Show(this, new DialogSpec("解除紧急停止失败", ex.Message, DialogKind.Error, "好", null));
+        }
+        RefreshEStop();
+        if (_vision != null) _vision.RefreshAfterEmergencyStop();
+    }
+
+    void EStopIndicator_Click(object s, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (_estopOn) ReleaseEmergencyStop();
+        else Navigate("vision");
+    }
+
+    void RefreshEStop()
+    {
+        bool on = false;
+        try { on = _govReady && GovernanceStore.GetBool("ui.stop"); } catch (Exception ex) { AppLog.Error("视觉", ex); }
+        _estopOn = on;
+        EStopIndicator.Background = (Brush)FindResource(on ? "RedStrong" : "ChipBg");
+        EStopIcon.Data = (Geometry)FindResource(on ? "Icon.Stop" : "Icon.Circle");
+        EStopIcon.Fill = on ? Brushes.White : (Brush)FindResource(_govReady ? "Green" : "Gray");
+        EStopText.Text = on ? "紧急停止生效中 · 点击解除" : (_govReady ? "视觉操作正常" : "视觉操作状态未知");
+        EStopText.Foreground = on ? Brushes.White : (Brush)FindResource("TextSecondary");
+        EStopText.FontWeight = on ? FontWeights.SemiBold : FontWeights.Normal;
+        EStopIndicator.ToolTip = on ? "AI 的所有界面和网页操作都会被拒绝。点击后确认即可解除"
+                                    : "视觉操作正常。紧急停止可在托盘菜单或「视觉工作台」页头触发";
+        if (_trayStop != null) _trayStop.Text = on ? "解除紧急停止…" : "紧急停止视觉操作";
     }
 
     void OpenVisionTarget(string target)
