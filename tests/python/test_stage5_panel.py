@@ -27,13 +27,36 @@ def fg() -> int:
     return ctypes.windll.user32.GetForegroundWindow() if os.name == "nt" else 0
 
 
-def zero(args, env_extra, timeout=90):
-    """运行隔离构建的 ZERO.exe 的测试 / 快照模式（单实例锁之前处理，不影响正在运行的 ZERO）"""
+def fg_pid() -> int:
+    if os.name != "nt":
+        return 0
+    pid = ctypes.c_ulong(0)
+    ctypes.windll.user32.GetWindowThreadProcessId(fg(), ctypes.byref(pid))
+    return int(pid.value)
+
+
+def zero(args, env_extra, timeout=90, fg_stats=None):
+    """运行隔离构建的 ZERO.exe 的测试 / 快照模式（单实例锁之前处理，不影响正在运行的 ZERO）。
+    运行期间每 30ms 采样一次前台窗口所属进程：用户自己在操作电脑时前台本来就会变化，
+    只有前台落到这个子进程上才算「快照抢了焦点」（fg_stats 里返回 samples / owned）。"""
     env = {k: v_ for k, v_ in os.environ.items()}
     env.update(env_extra)
-    r = subprocess.run([real_helper(), *args], env=env, timeout=timeout, capture_output=True,
-                       creationflags=0x08000000 if os.name == "nt" else 0)
-    return r.returncode
+    p = subprocess.Popen([real_helper(), *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=0x08000000 if os.name == "nt" else 0)
+    samples = owned = 0
+    deadline = time.time() + timeout
+    while p.poll() is None:
+        if time.time() > deadline:
+            p.terminate()  # 只结束本测试自己启动的隔离快照进程
+            p.wait(10)
+            raise TimeoutError(f"ZERO 快照/控制进程超时 {args[:1]}")
+        samples += 1
+        if fg_pid() == p.pid:
+            owned += 1
+        time.sleep(0.03)
+    if fg_stats is not None:
+        fg_stats.update(samples=samples, owned=owned)
+    return p.returncode
 
 
 @pytest.fixture(scope="module")
@@ -59,12 +82,16 @@ def snapshot(inst, name, *extra, db=None, width=1280, height=800):
     for p in (png, dump):
         p.unlink(missing_ok=True)
     before = fg()
+    st = {}
     rc = zero([f"--snapshot-vision={png}", f"--width={width}", f"--height={height}", "--vision-mode=full", f"--dump-vision={dump}", *extra],
-              panel_env(inst, db))
+              panel_env(inst, db), fg_stats=st)
     after = fg()
     assert rc == 0 and dump.exists() and png.exists(), f"快照失败 rc={rc}"
     d = json.loads(dump.read_text(encoding="utf-8"))
-    d["_fg_same"] = before == after
+    # 前台没有一次落到快照进程上才算没抢焦点；前后前台是否相同只作参考（用户自己切窗口也会变）
+    d["_fg_before_after_same"] = before == after
+    d["_fg_samples"], d["_fg_owned"] = st.get("samples", 0), st.get("owned", 0)
+    d["_fg_same"] = st.get("owned", 0) == 0
     return d
 
 
