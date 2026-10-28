@@ -1,0 +1,265 @@
+"""ZERO 视觉修复：隔离测试环境（只在 %TEMP% 下工作，绝不触碰运行中的 ZERO 实例）
+
+- 端口：默认 18766 起（永不使用 8766）；
+- Token：每次运行在内存中随机生成，只通过环境变量传给子进程，不写文件、不打印；
+- 数据：用 SQLite 在线备份 API 把 %LOCALAPPDATA%\\ZERO 的 governance/memory/history 库复制到 %TEMP%\\zvfix_env\\<name>\\data
+  （源库以只读 URI 打开，不修改生产库）；
+- 运行目录：把 Resources 下的 server.py / zero_*.py / zero_schema.json 复制到隔离 runtime 目录后启动（与 EnvironmentSetup 一致）。
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import secrets
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+RESOURCES = REPO / "src" / "ZERO" / "Resources"
+ARTIFACTS = REPO / "tests" / "artifacts"
+LIVE_PORT = 8766
+SCRIPTS = ("server.py", "zero_gov.py", "zero_ui.py", "zero_schema.json")
+ALL_PERMS = ("file_read,file_write,system,screenshot,command,jobs,history,memory_read,memory_write,tasks,governance,"
+             "ui_read,ui_capture,ui_control,browser_read,browser_control")
+TEST_POLICY = {"browser.headless": "1", "ui.stop": "0", "ui.observe_mode.full": "all",
+               "browser.allow": "localhost,127.0.0.1,[::1]", "ui.max_captures_per_min": "200", "ui.max_actions_per_min": "200"}
+
+
+def env_root() -> Path:
+    return Path(os.environ.get("ZVFIX_ENV_ROOT") or (Path(tempfile.gettempdir()) / "zvfix_env"))
+
+
+def live_data_dir() -> Path:
+    return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ZERO"
+
+
+def free_port(start: int = 18766) -> int:
+    for p in range(start, start + 200):
+        if p == LIVE_PORT:
+            continue
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", p))
+                return p
+            except OSError:
+                continue
+    raise RuntimeError("没有可用端口")
+
+
+def _backup(src: Path, dst: Path):
+    """SQLite 在线备份：源库只读打开，生产库不会被修改"""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not src.exists():
+        return False
+    s = sqlite3.connect(f"file:{src.as_posix()}?mode=ro", uri=True, timeout=10)
+    d = sqlite3.connect(str(dst))
+    try:
+        s.backup(d)
+    finally:
+        d.close()
+        s.close()
+    return True
+
+
+class Isolated:
+    """一个隔离的 MCP 服务实例"""
+
+    def __init__(self, name: str, resources: Path = RESOURCES, zero_exe: str = "", copy_live: bool = True,
+                 policy: dict | None = None, port: int = 0, extra_env: dict | None = None, token: str = ""):
+        self.name = name
+        self.root = env_root() / name
+        self.data = self.root / "data"
+        self.runtime = self.root / "runtime"
+        self.jobs = self.root / "jobs"
+        self.resources = Path(resources)
+        self.zero_exe = zero_exe
+        self.copy_live = copy_live
+        self.policy = dict(TEST_POLICY, **(policy or {}))
+        self.port = port or free_port()
+        assert self.port != LIVE_PORT, "隔离实例不能使用生产端口 8766"
+        self.token = token or secrets.token_hex(24)          # 仅保存在内存中，不写文件、不打印
+        assert len(self.token) >= 24, "Token 至少 24 个字符"
+        self.extra_env = extra_env or {}
+        self.proc: subprocess.Popen | None = None
+        self.log_path = self.root / "server.log"
+
+    # ---------- 准备 ----------
+    def prepare(self):
+        if self.root.exists():
+            shutil.rmtree(self.root, ignore_errors=True)
+        for d in (self.data, self.runtime, self.jobs, self.root / "workspace"):
+            d.mkdir(parents=True, exist_ok=True)
+        for f in SCRIPTS:
+            shutil.copy2(self.resources / f, self.runtime / f)
+        if self.copy_live:
+            for db in ("governance.db", "memory.db", "history.db"):
+                _backup(live_data_dir() / db, self.data / db)
+        # 迁移 + 写测试策略（只写隔离副本）
+        sys.path.insert(0, str(self.runtime))
+        try:
+            import importlib
+            G = importlib.import_module("zero_gov")
+            G = importlib.reload(G)
+            for which in ("governance",):
+                with contextlib.suppress(Exception):
+                    G.migrate(str(self.data / "governance.db"), which)
+            for k, v in self.policy.items():
+                G.set_policy(str(self.data / "governance.db"), k, v)
+        finally:
+            sys.path.remove(str(self.runtime))
+        return self
+
+    def env(self) -> dict:
+        e = {k: v for k, v in os.environ.items() if not k.startswith("MCP_")}
+        e.update({
+            "MCP_TOKEN": self.token, "MCP_MODE": "full", "MCP_TRUST": "0", "MCP_PORT": str(self.port),
+            "MCP_WORKSPACE": str(self.root / "workspace"), "MCP_JOBDIR": str(self.jobs), "MCP_PROTECT": str(self.data),
+            "MCP_HISTORY_DB": str(self.data / "history.db"), "MCP_HISTORY_SHARE": "1",
+            "MCP_MEMORY_DB": str(self.data / "memory.db"), "MCP_MEMORY_WRITE": "1",
+            "MCP_PERMS": ALL_PERMS, "MCP_GOV_DB": str(self.data / "governance.db"),
+            "MCP_ZERO_EXE": self.zero_exe, "MCP_HOST_PID": str(os.getpid()),
+            "MCP_REQLOG": str(self.root / "diagnostics" / "requests.jsonl"),
+            "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1",
+        })
+        e.update(self.extra_env)
+        return e
+
+    # ---------- 启停 ----------
+    def start(self, timeout: float = 30):
+        self.prepare()
+        log = open(self.log_path, "wb")
+        flags = 0x00000200 if os.name == "nt" else 0          # CREATE_NEW_PROCESS_GROUP：可用 CTRL_BREAK 优雅停止
+        flags |= 0x08000000 if os.name == "nt" else 0         # CREATE_NO_WINDOW：不弹窗、不抢焦点
+        self.proc = subprocess.Popen([sys.executable, "-u", str(self.runtime / "server.py")], cwd=str(self.runtime),
+                                     env=self.env(), stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
+        end = time.time() + timeout
+        while time.time() < end:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"隔离服务启动失败（exit {self.proc.returncode}），日志：{self.log_path}")
+            with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", self.port), timeout=0.3):
+                return self
+            time.sleep(0.2)
+        self.stop()
+        raise RuntimeError("隔离服务启动超时")
+
+    def stop(self):
+        """只停止本实例自己启动的进程（按 PID）：先用 CDP Browser.close 优雅关闭本实例的无头浏览器，再停止隔离 Python 服务"""
+        close_browsers(self.jobs)
+        p = self.proc
+        if not p or p.poll() is not None:
+            return
+        # 隔离服务以 CREATE_NO_WINDOW 启动、没有控制台，无法接收 CTRL_BREAK；
+        # 浏览器已经优雅关闭，这里只按 PID 结束本测试自己启动的隔离 Python 进程（与 ZERO 用 Job Object 停止子进程一致）。
+        p.terminate()
+        try:
+            p.wait(10)
+        except subprocess.TimeoutExpired:
+            pass
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/mcp"
+
+    def headers(self, extra: dict | None = None) -> dict:
+        return {"Authorization": f"Bearer {self.token}", **(extra or {})}
+
+    def log_text(self) -> str:
+        with contextlib.suppress(Exception):
+            return redact(self.log_path.read_text(encoding="utf-8", errors="replace"), self.token)
+        return ""
+
+    # ---------- MCP 客户端 ----------
+    async def acall(self, tool: str, args: dict | None = None, headers: dict | None = None, timeout: float = 120):
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+        async with streamablehttp_client(self.url, headers=self.headers(headers)) as (r, w, _):
+            async with ClientSession(r, w) as s:
+                await s.initialize()
+                return await asyncio.wait_for(s.call_tool(tool, args or {}), timeout)
+
+    def call(self, tool: str, args: dict | None = None, headers: dict | None = None, timeout: float = 120):
+        return asyncio.run(self.acall(tool, args, headers, timeout))
+
+    async def alist_tools(self):
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+        async with streamablehttp_client(self.url, headers=self.headers()) as (r, w, _):
+            async with ClientSession(r, w) as s:
+                await s.initialize()
+                return [t.name for t in (await s.list_tools()).tools]
+
+    # ---------- 读取隔离库 ----------
+    def history(self, tool: str, since: float = 0) -> list:
+        c = sqlite3.connect(str(self.data / "history.db"))
+        try:
+            return [dict(zip(("ts", "tool", "ok", "result"), r)) for r in
+                    c.execute("SELECT ts, tool, ok, result FROM calls WHERE tool=? AND ts>=? ORDER BY id", (tool, since))]
+        finally:
+            c.close()
+
+    def ui_audit(self, tool: str, since: float = 0) -> list:
+        c = sqlite3.connect(str(self.data / "governance.db"))
+        try:
+            return [dict(zip(("ts", "tool", "action", "ok", "detail"), r)) for r in
+                    c.execute("SELECT ts, tool, action, ok, detail FROM ui_actions WHERE tool=? AND ts>=? ORDER BY id", (tool, since))]
+        finally:
+            c.close()
+
+
+def close_browsers(root: Path) -> list:
+    """对 root 下各 profile 中的 DevToolsActivePort 发送 CDP Browser.close（优雅关闭，仅限隔离实例自己的浏览器）"""
+    import urllib.request
+    closed = []
+    for pf in Path(root).glob("**/DevToolsActivePort"):
+        with contextlib.suppress(Exception):
+            port = int(pf.read_text().split()[0])
+            info = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=3).read())
+            sys.path.insert(0, str(RESOURCES))
+            try:
+                from zero_ui import WS
+            finally:
+                sys.path.remove(str(RESOURCES))
+            ws = WS(info["webSocketDebuggerUrl"])
+            ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
+            with contextlib.suppress(Exception):
+                ws.recv()
+            ws.close()
+            closed.append(port)
+    if closed:
+        time.sleep(1.5)
+    return closed
+
+
+def redact(s: str, *secrets_: str) -> str:
+    for x in secrets_:
+        if x:
+            s = s.replace(x, "***")
+    return s
+
+
+def text_of(result) -> str:
+    return "\n".join(getattr(c, "text", "") for c in result.content if getattr(c, "type", "") == "text")
+
+
+def images_of(result) -> list:
+    import base64
+    return [base64.b64decode(c.data) for c in result.content if getattr(c, "type", "") == "image"]
+
+
+def save_artifact(name: str, obj) -> Path:
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    p = ARTIFACTS / name
+    if isinstance(obj, (bytes, bytearray)):
+        p.write_bytes(obj)
+    else:
+        p.write_text(json.dumps(obj, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    return p

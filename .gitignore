@@ -26,3 +26,6 @@ __pycache__/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# 视觉修复测试产物（截图、基线 JSON）
+tests/artifacts/
