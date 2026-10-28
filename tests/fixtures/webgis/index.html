@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ZVFIX Web GIS 测试页</title>
+<link rel="stylesheet" href="vendor/leaflet.css">
+<style>
+  html, body { margin: 0; height: 100%; font: 14px "Microsoft YaHei", sans-serif; }
+  #bar { height: 40px; display: flex; gap: 6px; align-items: center; padding: 0 8px; background: #f3f4f6; border-bottom: 1px solid #ddd; }
+  #bar button { height: 28px; }
+  #bar button.on { background: #2563eb; color: #fff; }
+  #wrap { position: absolute; top: 41px; left: 0; right: 0; bottom: 28px; perspective: 900px; }
+  #map { width: 100%; height: 100%; background: #e8eef5; transition: transform .15s; }
+  #map.view3d { transform: rotateX(35deg); transform-origin: 50% 100%; }
+  #status { position: absolute; left: 0; right: 0; bottom: 0; height: 28px; line-height: 28px; padding: 0 8px; background: #111827; color: #e5e7eb; font: 12px monospace; overflow: hidden; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="mode-pan" class="on">平移</button>
+  <button id="mode-marker">标点</button>
+  <button id="mode-draw">绘制面</button>
+  <button id="undo">撤销</button>
+  <button id="toggle-3d">三维视图</button>
+  <span id="features">要素：0</span>
+</div>
+<div id="wrap"><div id="map"></div></div>
+<div id="status"></div>
+<script src="vendor/leaflet.js"></script>
+<script>
+// 离线 Leaflet 夹具：CRS.Simple + 本地画布网格（无网络瓦片）。所有业务状态通过 window.__gis.state() 暴露给测试做后置断言。
+(function () {
+  const map = L.map('map', { crs: L.CRS.Simple, minZoom: -2, maxZoom: 4, zoomAnimation: false, fadeAnimation: false,
+                             markerZoomAnimation: false, doubleClickZoom: false, wheelDebounceTime: 20, inertia: false });
+  map.setView([0, 0], 0);
+  const Grid = L.GridLayer.extend({
+    createTile: function (c) {
+      const t = document.createElement('canvas'), s = this.getTileSize();
+      t.width = s.x; t.height = s.y;
+      const g = t.getContext('2d');
+      g.fillStyle = (c.x + c.y) % 2 ? '#dbe4ee' : '#eef3f8'; g.fillRect(0, 0, s.x, s.y);
+      g.strokeStyle = '#9fb3c8'; g.strokeRect(0, 0, s.x, s.y);
+      g.fillStyle = '#64748b'; g.font = '12px monospace'; g.fillText(c.x + ',' + c.y + ' z' + c.z, 6, 16);
+      return t;
+    }
+  });
+  new Grid().addTo(map);
+  const layer = L.featureGroup().addTo(map);
+  const S = { mode: 'pan', view3d: false, features: [], drawing: [], inputs: 0, trusted: 0, untrusted: 0, last: '' };
+  let sketch = null;
+  const $ = id => document.getElementById(id);
+
+  function render() {
+    $('features').textContent = '要素：' + S.features.length;
+    ['pan', 'marker', 'draw'].forEach(m => $('mode-' + m).classList.toggle('on', S.mode === m));
+    $('toggle-3d').classList.toggle('on', S.view3d);
+    $('map').classList.toggle('view3d', S.view3d);
+    const c = map.getCenter();
+    $('status').textContent = `mode=${S.mode} zoom=${map.getZoom()} center=${c.lat.toFixed(1)},${c.lng.toFixed(1)} features=${S.features.length} drawing=${S.drawing.length} 3d=${S.view3d} last=${S.last}`;
+  }
+  function track(e) {
+    S.inputs++;
+    if (e.isTrusted) S.trusted++; else S.untrusted++;
+  }
+  ['mousedown', 'mouseup', 'click', 'dblclick', 'wheel'].forEach(t => $('map').addEventListener(t, track, true));
+  function setMode(m) { S.mode = m; if (m !== 'draw') clearSketch(); S.last = 'mode:' + m; render(); }
+  function clearSketch() { S.drawing = []; if (sketch) { layer.removeLayer(sketch); sketch = null; } }
+  $('mode-pan').onclick = () => setMode('pan');
+  $('mode-marker').onclick = () => setMode('marker');
+  $('mode-draw').onclick = () => setMode('draw');
+  $('undo').onclick = () => {
+    if (S.drawing.length) { S.drawing.pop(); if (sketch) sketch.setLatLngs(S.drawing); S.last = 'undo:vertex'; }
+    else { const f = S.features.pop(); if (f) { layer.removeLayer(f.layer); S.last = 'undo:' + f.type; } else S.last = 'undo:none'; }
+    render();
+  };
+  $('toggle-3d').onclick = () => { S.view3d = !S.view3d; S.last = '3d:' + S.view3d; render(); };
+
+  map.on('click', e => {
+    if (S.mode === 'marker') {
+      const m = L.circleMarker(e.latlng, { radius: 7, color: '#dc2626' }).addTo(layer);
+      S.features.push({ type: 'point', latlng: [e.latlng.lat, e.latlng.lng], layer: m });
+      S.last = 'add:point';
+    } else if (S.mode === 'draw') {
+      S.drawing.push(e.latlng);
+      if (!sketch) sketch = L.polyline(S.drawing, { color: '#2563eb', dashArray: '4' }).addTo(layer);
+      else sketch.setLatLngs(S.drawing);
+      S.last = 'vertex:' + S.drawing.length;
+    }
+    render();
+  });
+  map.on('dblclick', () => {
+    if (S.mode !== 'draw') return;
+    // 双击的两次 click 会各加一个重复顶点：去掉末尾与前一点重合的顶点
+    const pts = S.drawing.filter((p, i, a) => i === 0 || !p.equals(a[i - 1]));
+    if (pts.length >= 3) {
+      const poly = L.polygon(pts, { color: '#16a34a' }).addTo(layer);
+      S.features.push({ type: 'polygon', vertices: pts.length, layer: poly });
+      S.last = 'add:polygon';
+    } else S.last = 'polygon:too_few';
+    clearSketch();
+    render();
+  });
+  map.on('moveend zoomend', () => { S.last = S.last.startsWith('add') ? S.last : 'view'; render(); });
+
+  window.__gis = {
+    map: map,
+    state: () => {
+      const c = map.getCenter();
+      return { features: S.features.length, points: S.features.filter(f => f.type === 'point').length,
+               polygons: S.features.filter(f => f.type === 'polygon').length, drawing: S.drawing.length,
+               zoom: map.getZoom(), center: [Math.round(c.lat * 10) / 10, Math.round(c.lng * 10) / 10], mode: S.mode,
+               view3d: S.view3d, inputs: S.inputs, trusted_inputs: S.trusted, untrusted_inputs: S.untrusted, last: S.last };
+    }
+  };
+  render();
+})();
+</script>
+</body>
+</html>

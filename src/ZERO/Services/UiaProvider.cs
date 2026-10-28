@@ -210,6 +210,50 @@ public static class Win32
     }
 
     public static bool IsForeground(long hwnd) => GetForegroundWindow() == new IntPtr(hwnd);
+    public static long Foreground() => GetForegroundWindow().ToInt64();
+
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr h);
+    [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")]
+    static extern IntPtr SendMessageTimeoutStr(IntPtr h, uint msg, IntPtr wp, string lp, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+    static extern IntPtr SendMessageTimeoutPtr(IntPtr h, uint msg, IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
+
+    /// <summary>
+    /// 后台窗口里的标准 Win32 控件：直接发控件消息，不经过 UIA 代理。
+    /// Win32 按钮 / 编辑框的 UIA 客户端代理在 Invoke / SetValue 时会把焦点移到控件上，进而把目标窗口切到前台（实测 T007/T022）。
+    /// 这里只处理语义完全确定的两种：普通按钮（父窗口收到 WM_COMMAND/BN_CLICKED，与用户点击相同）和非只读单行/多行编辑框（WM_SETTEXT）。
+    /// 返回 false 表示不适用，调用方继续走 UIA 模式。
+    /// </summary>
+    public static bool TryBackgroundNative(long ctrl, string action, string? text)
+    {
+        if (ctrl == 0) return false;
+        var h = new IntPtr(ctrl);
+        if (!IsWindow(h)) return false;
+        var cls = new StringBuilder(64);
+        GetClassName(h, cls, cls.Capacity);
+        int style = GetWindowLong(h, -16);
+        const uint SMTO_ABORTIFHUNG = 0x0002;
+        if (action == "invoke" && string.Equals(cls.ToString(), "Button", StringComparison.OrdinalIgnoreCase) && (style & 0xF) is 0 or 1)
+        {
+            var parent = GetParent(h);
+            int id = GetDlgCtrlID(h);
+            if (parent == IntPtr.Zero || id == 0) return false;
+            const uint WM_COMMAND = 0x0111;       // HIWORD = BN_CLICKED(0)
+            if (SendMessageTimeoutPtr(parent, WM_COMMAND, new IntPtr(id & 0xFFFF), h, SMTO_ABORTIFHUNG, 5000, out _) == IntPtr.Zero)
+                throw new UiaError("TARGET_HUNG", "目标窗口没有响应（5 秒内未处理按钮消息）");
+            return true;
+        }
+        if (action == "set_value" && string.Equals(cls.ToString(), "Edit", StringComparison.OrdinalIgnoreCase))
+        {
+            if ((style & 0x0800) != 0 || (style & 0x0020) != 0) return false;   // ES_READONLY / ES_PASSWORD 交给原有检查
+            const uint WM_SETTEXT = 0x000C;
+            if (SendMessageTimeoutStr(h, WM_SETTEXT, IntPtr.Zero, text ?? "", SMTO_ABORTIFHUNG, 5000, out _) == IntPtr.Zero)
+                throw new UiaError("TARGET_HUNG", "目标窗口没有响应（5 秒内未处理写入消息）");
+            return true;
+        }
+        return false;
+    }
 
     const uint MOVE = 0x0001, LDOWN = 0x0002, LUP = 0x0004, RDOWN = 0x0008, RUP = 0x0010, ABS = 0x8000, VDESK = 0x4000, WHEEL = 0x0800;
 
@@ -525,6 +569,19 @@ public static class UiaProvider
             throw new UiaError("SENSITIVE_FIELD", "这是密码框：ZERO 不允许 AI 输入或读取密码，请让用户自己输入");
         if (P(e, AutomationElement.IsEnabledProperty) is false && action != "focus")
             throw new UiaError("ELEMENT_DISABLED", "元素当前不可用（灰色）");
+        // 后台窗口：标准 Win32 按钮 / 编辑框直接发控件消息（UIA 代理会抢焦点）；其余控件仍用 UIA 模式
+        long fgBefore = Win32.Foreground();
+        string method = "uia";
+        if (fgBefore != hwnd && action is "invoke" or "set_value" or "type" or "click")
+        {
+            long ctrl = 0;
+            try { ctrl = e.Current.NativeWindowHandle; } catch { }   // 缓存请求里没有这个属性，直接取当前值
+            string? text = action == "type" && e.TryGetCurrentPattern(ValuePattern.Pattern, out var cvp) ? ((ValuePattern)cvp).Current.Value + (value ?? "") : value;
+            if (!(action == "type" && text == null) &&
+                Win32.TryBackgroundNative(ctrl, action is "invoke" or "click" ? "invoke" : "set_value", text))
+                method = "native_message";
+        }
+        if (method == "uia")
         switch (action)
         {
             case "invoke":
@@ -603,7 +660,9 @@ public static class UiaProvider
         Thread.Sleep(150);
         JsonObject? after = null;
         try { after = Describe(Refresh(e), selector, 0, hwnd); } catch { }
-        return new JsonObject { ["ok"] = true, ["action"] = action, ["element"] = after };
+        long fgAfter = Win32.Foreground();
+        return new JsonObject { ["ok"] = true, ["action"] = action, ["element"] = after, ["method"] = method,
+                                ["foreground_changed"] = fgBefore != hwnd && fgAfter == hwnd };
     }
 
     static (int, int) ParsePoint(long hwnd, string? value)
