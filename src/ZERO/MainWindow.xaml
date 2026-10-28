@@ -134,7 +134,7 @@
                     <StackPanel Grid.Row="1" Margin="0,8,0,2">
                         <!-- 视觉操作紧急停止指示：正常为浅灰；生效时变红，点击确认后解除。
                              用按钮实现：可 Tab 聚焦、Enter / 空格触发，悬停 / 按下有明暗变化，键盘焦点显示描边 -->
-                        <Button x:Name="EStopIndicator" Padding="10,7" Background="{StaticResource ChipBg}" Cursor="Hand"
+                        <Button x:Name="EStopIndicator" Padding="10,7" Background="{StaticResource ChipBg}" Cursor="Hand" FocusVisualStyle="{x:Null}"
                                 HorizontalContentAlignment="Stretch" Click="EStopIndicator_Click" AutomationProperties.Name="视觉操作紧急停止状态"
                                 ToolTip="视觉操作正常。紧急停止可在托盘菜单或「视觉工作台」页头触发">
                             <Button.Template>

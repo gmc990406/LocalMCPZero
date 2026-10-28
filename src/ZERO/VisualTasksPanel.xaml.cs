@@ -151,6 +151,10 @@ public partial class VisualTasksPanel : UserControl
     bool _sTier, _compactDetail;
     /// <summary>详情卡片高度低于这个值时收起截图列（窗口高 800 时时间线不被挤出卡片）</summary>
     public const double CompactDetailHeight = 420;
+    /// <summary>详情卡片低于这个值（窗口最小高 720）：两块最小高度压到 40 / 66，元信息单行省略，保证时间线行真正露出来</summary>
+    public const double TinyDetailHeight = 400;   // 实测：有状态横幅时 1120x800 卡片约 352，按 330 判定时间线会被卡片底裁掉约 21
+    bool _tinyDetail;
+    TextBlock? _agoField, _shotHint;
 
     void DetailCard_SizeChanged(object s, SizeChangedEventArgs e) { if (e.HeightChanged) UpdateDetailLayout(); }
 
@@ -166,6 +170,30 @@ public partial class VisualTasksPanel : UserControl
         ThumbPanel.MaxWidth = compact ? 360 : double.PositiveInfinity;
         ThumbPanel.HorizontalAlignment = compact ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
         Fields.Margin = compact ? new Thickness(0) : new Thickness(0, 0, 14, 0);
+        if (_shotHint != null) _shotHint.Visibility = compact ? Visibility.Visible : Visibility.Collapsed;
+        bool tiny = DetailCard.ActualHeight > 0 && DetailCard.ActualHeight < TinyDetailHeight;
+        _tinyDetail = tiny;
+        RowBody.MinHeight = tiny ? 40 : 90;
+        RowTimeline.MinHeight = tiny ? 66 : 112;
+        // 紧凑档字段区与时间线 1:1 分剩余高度（字段区自带滚动，时间线优先露出行）；常规 3:2
+        var wantBody = new GridLength(tiny ? 1 : 3, GridUnitType.Star);
+        if (RowBody.Height != wantBody) RowBody.Height = wantBody;
+        var wantTl = new GridLength(tiny ? 1 : 2, GridUnitType.Star);
+        if (RowTimeline.Height != wantTl) RowTimeline.Height = wantTl;
+        DetailMeta.TextWrapping = tiny ? TextWrapping.NoWrap : TextWrapping.Wrap;          // 悬停看全文
+        DetailMeta.TextTrimming = tiny ? TextTrimming.CharacterEllipsis : TextTrimming.None;
+        TimelineTitle.Margin = tiny ? new Thickness(0, 6, 0, 4) : new Thickness(0, 10, 0, 6);
+    }
+
+    /// <summary>时间线列表真正露在详情卡片内容区（以及面板）里的高度：max(0, min(内容区底, 面板底, 列表底) − 列表顶)。
+    /// Timeline.ActualHeight 是布局高度，被卡片裁掉的部分也算在内，不能用来判断「看得见」</summary>
+    public double TimelineVisibleHeight()
+    {
+        if (!Timeline.IsVisible || Timeline.ActualHeight <= 0 || DetailCard.ActualHeight <= 0) return 0;
+        double top = Timeline.TranslatePoint(new Point(0, 0), this).Y;
+        double contentBottom = DetailCard.TranslatePoint(new Point(0, DetailCard.ActualHeight - DetailCard.Padding.Bottom - DetailCard.BorderThickness.Bottom), this).Y;
+        double bottom = Math.Min(Math.Min(contentBottom, ActualHeight), top + Timeline.ActualHeight);
+        return Math.Max(0, bottom - top);
     }
 
     internal static Geometry? IconOf(string key) => Application.Current?.TryFindResource(key) as Geometry ?? Application.Current?.TryFindResource("Icon.Info") as Geometry;
@@ -486,21 +514,27 @@ public partial class VisualTasksPanel : UserControl
     string _fieldsKey = "";
     public int FieldsRebuilds { get; private set; }
 
-    /// <summary>字段区只在会话 revision、事件或最后活动（含「几秒前」文字、是否未知）变化时重建，定时刷新时其余情况不动</summary>
+    /// <summary>字段区只在会话 revision、事件或最后活动时间（是否未知）变化时重建；「几秒前」文字不参与判断，
+    /// 定时刷新只改「最后活动」那一个 TextBlock 的 Text</summary>
     void RebuildFields()
     {
         var r = _detailRow;
-        var key = r == null ? "" : $"{r.Id}|{r.S.Revision}|{_events.Count}|{_maxSeq}|{r.S.LastContact}|{Ago(r.S.LastContact)}|{r.Unknown}";
-        if (key == _fieldsKey && (r == null || Fields.Children.Count > 0)) return;
+        var key = r == null ? "" : $"{r.Id}|{r.S.Revision}|{_events.Count}|{_maxSeq}|{r.S.LastContact}|{r.Unknown}";
+        if (key == _fieldsKey && (r == null || Fields.Children.Count > 0))
+        {
+            if (r != null && _agoField != null) { var a = LastActivityText(r); if (_agoField.Text != a) _agoField.Text = a; }
+            return;
+        }
         _fieldsKey = key;
         FieldsRebuilds++;
         Fields.Children.Clear(); Fields.RowDefinitions.Clear();
+        _agoField = null;
         if (r == null) return;
         var s = r.S;
         Field("任务", s.Goal.Length > 0 ? s.Goal : "—");
         Field("目标", s.Target.Length > 0 ? s.Target : "—");
         Field("当前阶段", s.Phase.Length > 0 ? s.Phase : "—");
-        Field("最后活动", $"{VS.Fmt(s.LastContact)}（{Ago(s.LastContact)}）" + (r.Unknown ? " · 当前状态未知" : ""));
+        _agoField = Field("最后活动", LastActivityText(r));
         Field("开始 / 结束", $"{VS.Fmt(s.StartedAt > 0 ? s.StartedAt : s.CreatedAt)} → {(s.FinishedAt > 0 ? VS.Fmt(s.FinishedAt) : "未结束")}");
         if (s.WaitReason.Length > 0) Field("等待原因", WaitText(s.WaitReason));
         Field("排队等待", s.QueueSeconds > 0 ? $"{s.QueueSeconds:0.#} 秒" : "无");
@@ -514,7 +548,21 @@ public partial class VisualTasksPanel : UserControl
         if (lastVerify != null) Field("最近验证", VerifyText(lastVerify, out var ok), ok ? "Icon.Check" : "Icon.Error");
         var recov = _events.Where(e => e.To == "recovering" || e.Event.Contains("recover", StringComparison.OrdinalIgnoreCase)).Take(3).ToList();
         if (recov.Count > 0) Field("恢复记录", string.Join("\n", recov.Select(e => $"{VS.Fmt(e.Ts)} {CleanReason(e.Reason)}（{VS.SourceText(e.Source)}）")));
+        // 紧凑布局（截图移到字段下方）：第一行右侧提示「截图↓」，点击滚到截图
+        if (_shotHint == null)
+        {
+            _shotHint = new TextBlock { Text = "截图↓", Margin = new Thickness(12, 3, 0, 3), VerticalAlignment = VerticalAlignment.Top,
+                                        Cursor = System.Windows.Input.Cursors.Hand, ToolTip = "截图在字段下方，点击跳到截图" };
+            _shotHint.SetResourceReference(TextBlock.FontSizeProperty, "VtSmall");
+            _shotHint.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            _shotHint.MouseLeftButtonUp += (_, _) => ThumbPanel.BringIntoView();
+        }
+        _shotHint.Visibility = _compactDetail ? Visibility.Visible : Visibility.Collapsed;
+        Grid.SetRow(_shotHint, 0); Grid.SetColumn(_shotHint, 2);
+        Fields.Children.Add(_shotHint);
     }
+
+    static string LastActivityText(Row r) => $"{VS.Fmt(r.S.LastContact)}（{Ago(r.S.LastContact)}）" + (r.Unknown ? " · 当前状态未知" : "");
 
     static string Code(string c) => c switch { "" => "—", "OK" => "OK（已验证）", _ => c };
     static string WaitText(string w) => w switch
@@ -524,7 +572,7 @@ public partial class VisualTasksPanel : UserControl
     };
 
     /// <summary>字段一行；iconKey 不为空时值前加一个小图标（错误 / 验证结果），文字保持深色</summary>
-    void Field(string label, string value, string? iconKey = null)
+    TextBlock Field(string label, string value, string? iconKey = null)
     {
         int row = Fields.RowDefinitions.Count;
         Fields.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -543,6 +591,7 @@ public partial class VisualTasksPanel : UserControl
         }
         Grid.SetRow(l, row); Grid.SetRow(cell, row); Grid.SetColumn(cell, 1);
         Fields.Children.Add(l); Fields.Children.Add(cell);
+        return v;
     }
 
     async Task LoadDetailAsync(VS.VisualSession s, bool full, int gen)
@@ -832,6 +881,9 @@ public partial class VisualTasksPanel : UserControl
             detail = new { state = DetailState.Text, title = DetailTitle.Text, meta = DetailMeta.Text, thumb = Thumb.Source != null, thumb_meta = ThumbMeta.Text,
                            timeline = Timeline.Items.Count, timeline_title = TimelineTitle.Text,
                            timeline_height = Math.Round(Timeline.ActualHeight, 1), card_height = Math.Round(DetailCard.ActualHeight, 1),
+                           timeline_visible_height = Math.Round(TimelineVisibleHeight(), 1), tiny = _tinyDetail,
+                           meta_single_line = DetailMeta.TextWrapping == TextWrapping.NoWrap,
+                           shot_hint = _shotHint != null && _shotHint.Parent == Fields && _shotHint.Visibility == Visibility.Visible,
                            compact = _compactDetail, thumb_col = ThumbCol.ActualWidth,
                            field_labels = Fields.Children.OfType<TextBlock>().Where(f => Grid.GetColumn(f) == 0).Select(f => f.Text).ToList(),
                            fields_rebuilds = FieldsRebuilds, stats_stale = StatsStale.Visibility == Visibility.Visible,

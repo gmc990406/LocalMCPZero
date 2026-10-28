@@ -98,7 +98,7 @@
         </Grid.RowDefinitions>
 
         <!-- 顶部统计 -->
-        <WrapPanel x:Name="StatsHost" Margin="0,0,0,4">
+        <WrapPanel x:Name="StatsHost" Margin="0,0,0,4" AutomationProperties.Name="上次已知统计">
             <!-- MCP 没有心跳时：统计是上一次读到的数，前面加「上次已知」，图标全部变灰 -->
             <TextBlock x:Name="StatsStale" Text="上次已知：" FontSize="{DynamicResource VtBody}" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"
                        VerticalAlignment="Center" Margin="0,0,8,8" Visibility="Collapsed"/>
@@ -174,10 +174,11 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <!-- 窗口高 800 时卡片只有约 420–520：两块的最小高度合计不能超过卡片，否则时间线被挤出卡片。
-                             时间线行 = 列标题（约 22）+ 列表，最小 112 保证列表本身至少 90 -->
-                        <RowDefinition Height="3*" MinHeight="90"/>
+                             时间线行 = 列标题（约 22）+ 列表，最小 112 保证列表本身至少 90。
+                             卡片 < 400（窗口最小高 720 / 有状态横幅）时 UpdateDetailLayout 改成 40 / 66 且两行 1:1，时间线列表至少露出约 2 行 -->
+                        <RowDefinition x:Name="RowBody" Height="3*" MinHeight="90"/>
                         <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="2*" MinHeight="112"/>
+                        <RowDefinition x:Name="RowTimeline" Height="2*" MinHeight="112"/>
                     </Grid.RowDefinitions>
                     <StackPanel>
                         <StackPanel Orientation="Horizontal">
@@ -193,7 +194,8 @@
                             <TextBlock x:Name="DetailTitle" FontSize="{DynamicResource VtHead}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
                                        Foreground="{StaticResource TextPrimary}" Text="选择左侧的视觉任务"/>
                         </StackPanel>
-                        <TextBlock x:Name="DetailMeta" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" Margin="0,5,0,0" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="DetailMeta" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" Margin="0,5,0,0" TextWrapping="Wrap"
+                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
                     </StackPanel>
                     <WrapPanel x:Name="Buttons" Grid.Row="1" Margin="0,10,0,4">
                         <Button x:Name="BtnPause" Style="{StaticResource SecondaryButton}" Padding="10,5,12,5" Margin="0,0,8,6" Click="Pause_Click"
@@ -218,7 +220,7 @@
                             </StackPanel>
                         </Button>
                         <Button x:Name="BtnCopy" Style="{StaticResource SecondaryButton}" Padding="10,5,12,5" Margin="0,0,8,6" Click="Copy_Click"
-                                ToolTip="复制会话状态、最近事件和错误码（含 AI 填写的任务描述；窗口标题打码，不含截图内容和任何凭据）">
+                                ToolTip="窗口标题和网址参数已隐藏，不含截图内容">
                             <StackPanel Orientation="Horizontal">
                                 <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource BtnIcon}" Data="{StaticResource Icon.Copy}"/></Viewbox>
                                 <TextBlock Text="复制诊断信息" VerticalAlignment="Center"/>
@@ -242,6 +244,8 @@
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="*"/>
+                                    <!-- 紧凑布局时第一行右侧的「截图↓」提示（RebuildFields 放入） -->
+                                    <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                             </Grid>
                             <StackPanel x:Name="ThumbPanel" Grid.Column="1">

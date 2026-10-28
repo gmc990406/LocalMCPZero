@@ -286,22 +286,36 @@ def test_ui_followup_url_mask_and_list_limit():
     assert r["ok"] and not bad, bad
     # 自检里不能再出现路径 / 查询参数 / 用户名密码
     blob = json.dumps([c["got"] for c in r["cases"]], ensure_ascii=False)
-    for secret in ("inbox", "id=42", "pw@", "secret.txt", "/a/b", "8443", "token=", "/secret", "q=1", "/x?"):
+    for secret in ("inbox", "id=42", "pw@", "secret.txt", "/a/b", "8443", "token=", "/secret", "q=1", "/x?",
+                   "code=", "/reset", "9443", "#frag", "/admin", "key=1", "alice", "subject=", "q=2", "9000"):
         assert secret not in blob, secret
     kinds = {c["kind"] for c in r["cases"]}
-    assert {"url", "browser_target", "diagnostics", "list_limit"} <= kinds, kinds
+    assert {"url", "browser_target", "diagnostics", "list_limit", "url_keep"} <= kinds, kinds
+    # 第 3 轮：不带协议 / mailto / IPv6 都覆盖；普通中文和文件名不误伤
+    inputs = " ".join(c["input"] for c in r["cases"] if c["kind"] == "url")
+    for form in ("www.x.com/", "x.com/a?", "mailto:", "[2001:db8::1]", "192.168.1.5:"):
+        assert form in inputs, form
+    assert sum(1 for c in r["cases"] if c["kind"] == "url_keep") >= 5
 
 
-# ---------------- UI 复审第 2 轮：窗口高 800 时时间线留在详情卡片内；字段顺序 ----------------
-@pytest.mark.parametrize("width", [1120, 1280])
-def test_ui_round2_timeline_visible_at_height_800(inst, sessions, width):
-    # 选「失败」会话：字段最多（含错误行），最容易把时间线挤出去
-    d = snapshot(inst, f"stage5_round2_{width}x800", f"--select-session={sessions['fail']}", width=width, height=800)
+# ---------------- UI 复审第 2/3 轮：窗口高 800 / 最小高 720 时时间线真正露在详情卡片内；字段顺序 ----------------
+@pytest.mark.parametrize("width,height,min_visible", [(1120, 800, 90), (1280, 800, 90), (1120, 720, 44), (1120, 640, 44)])
+def test_ui_round2_timeline_visible_at_height_800(inst, sessions, width, height, min_visible):
+    # 选「失败」会话：字段最多（含错误行），最容易把时间线挤出去。用「可见高度」（卡片内容区底 − 时间线顶），不用布局高度
+    d = snapshot(inst, f"stage5_round2_{width}x{height}", f"--select-session={sessions['fail']}", width=width, height=height)
     det = d["detail"]
-    assert det["timeline_height"] >= 90, {k: det[k] for k in ("timeline_height", "card_height", "compact", "thumb_col")}
+    info = {k: det.get(k) for k in ("timeline_visible_height", "timeline_height", "card_height", "compact", "tiny", "thumb_col", "shot_hint")}
+    assert det["timeline_visible_height"] >= min_visible, info
+    assert det["shot_hint"] == det["compact"], info
+    # 卡片高 < 400（TinyDetailHeight）进紧凑档：行最小高 40/66、字段区:时间线 1:1、元信息单行省略。
+    # 1120x640 模拟主窗口 720 再加横幅（MCP 未知 / 紧急停止）后卡片更矮的情况
+    if det["card_height"] < 400:
+        assert det["tiny"] and det["meta_single_line"], info
+    else:
+        assert not det["tiny"], info
     if width < 1280:
         assert det["compact"] and det["thumb_col"] == 0, det       # size-s：截图列收起，字段占满整行
     labels = det["field_labels"]
     assert labels.index("开始 / 结束") == labels.index("最后活动") + 1, labels
     assert d["_fg_same"], "快照抢了焦点"
-    Z.save_artifact(f"stage5_round2_{width}x800_dump.json", d)
+    Z.save_artifact(f"stage5_round2_{width}x{height}_dump.json", d)
