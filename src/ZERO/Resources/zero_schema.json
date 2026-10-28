@@ -112,6 +112,7 @@
     "ui.allowed_processes.restricted": "",
     "visual_sessions.enabled": "1",
     "visual.ui_panel": "1",
+    "visual.ui.list_limit": "500",
     "visual.freshness.active_seconds": "30",
     "visual.freshness.idle_seconds": "120",
     "visual.heartbeat_min_seconds": "5",

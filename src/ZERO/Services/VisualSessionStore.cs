@@ -42,12 +42,13 @@ public static class VisualSessionStore
         "completed" => "已完成", "failed" => "失败", "cancelled" => "已取消", "abandoned" => "已超时/疑似遗弃", _ => s,
     };
 
-    /// <summary>状态图标（形状 + 文字，不只靠颜色）</summary>
-    public static string StateGlyph(string s) => s switch
+    /// <summary>状态图标的资源键（Themes/ZeroIcons.xaml 的矢量图标；形状 + 文字，不只靠颜色，不依赖系统字体里的 Unicode 符号）</summary>
+    public static string StateIconKey(string s) => s switch
     {
-        "created" or "initializing" => "◌", "observing" => "◉", "acting" => "▶", "verifying" => "✓?", "recovering" => "↻",
-        "waiting_user" => "⏸?", "paused" => "⏸", "suspected_disconnected" => "⚠", "completed" => "✔", "failed" => "✖",
-        "cancelled" => "⊘", "abandoned" => "⌛", _ => "•",
+        "created" => "Icon.Circle", "initializing" => "Icon.Ring", "observing" => "Icon.Eye", "acting" => "Icon.Play",
+        "verifying" or "completed" => "Icon.Check", "recovering" => "Icon.Refresh", "waiting_user" => "Icon.Hand", "paused" => "Icon.Pause",
+        "suspected_disconnected" => "Icon.Warning", "failed" => "Icon.Error", "cancelled" => "Icon.Close", "abandoned" => "Icon.Clock",
+        _ => "Icon.Info",
     };
 
     public sealed record VisualSession(
@@ -62,6 +63,8 @@ public static class VisualSessionStore
         public bool IsTerminal => Terminal.Contains(State);
         public double LastContact => Math.Max(Math.Max(HeartbeatAt, ActivityAt), CreatedAt);
         public double QueueSeconds => QueuedAt > 0 && StartedAt >= QueuedAt ? StartedAt - QueuedAt : 0;
+        /// <summary>目标窗口标题（原文，仅界面显示用；复制诊断时打码）</summary>
+        public string TargetTitle { get; init; } = "";
     }
 
     public sealed record VisualEvent(long Seq, double Ts, string Event, string From, string To, string Reason, string Trigger, string Source,
@@ -86,7 +89,13 @@ public static class VisualSessionStore
     public sealed record VisualStats(int Running, int Observing, int Waiting, int Recovering, int Disconnected, int Completed, int Failed, int Total);
 
     public sealed record Snapshot(List<VisualSession> Sessions, VisualStats Stats, RuntimeHealth? Health, bool Enabled, bool Stopped,
-                                  double ActiveSeconds, double IdleSeconds, string? Error);
+                                  double ActiveSeconds, double IdleSeconds, string? Error)
+    {
+        /// <summary>本次读取使用的条数上限</summary>
+        public int Limit { get; init; } = DefaultListLimit;
+        /// <summary>列表被上限截断（24 小时内的会话比显示的多）</summary>
+        public bool Truncated => Sessions.Count >= Limit && Stats.Total > Sessions.Count;
+    }
 
     public static string SourceText(string s) => s switch { "user" => "用户", "ai" => "AI", "system" => "系统", _ => s };
     static string Short(string s, int n) => s.Length <= n ? s : s[..n] + "…";
@@ -119,7 +128,7 @@ public static class VisualSessionStore
 
     static VisualSession Read(SqliteDataReader r)
     {
-        string target = "", proc = "";
+        string target = "", proc = "", title = "";
         try
         {
             using var doc = JsonDocument.Parse(S(r, "target_json") is { Length: > 0 } t ? t : "{}");
@@ -127,6 +136,7 @@ public static class VisualSessionStore
             string P(string k) => o.ValueKind == JsonValueKind.Object && o.TryGetProperty(k, out var v) ? (v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : v.ToString()) : "";
             proc = P("process");
             var url = P("url");
+            title = P("title");
             target = proc.Length > 0 ? $"{proc}{(P("title") is { Length: > 0 } ti ? "「" + Short(ti, 40) + "」" : "")}"
                    : url.Length > 0 ? "浏览器 · " + Short(url, 60) : "";
             if (proc.Length == 0 && url.Length > 0) proc = "browser";
@@ -136,7 +146,7 @@ public static class VisualSessionStore
             S(r, "client_display"), S(r, "session_label"), target, proc, L(r, "op_count"), L(r, "retry_count"), S(r, "last_action"),
             S(r, "last_result_code"), S(r, "last_error_code"), S(r, "last_error"), S(r, "wait_reason"), D(r, "queued_at"), D(r, "created_at"),
             D(r, "started_at"), D(r, "updated_at"), D(r, "finished_at"), D(r, "activity_at"), D(r, "heartbeat_at"), S(r, "summary"),
-            S(r, "outcome"), S(r, "recovery_strategy"), S(r, "last_observation_id"));
+            S(r, "outcome"), S(r, "recovery_strategy"), S(r, "last_observation_id")) { TargetTitle = title };
     }
 
     /// <summary>新鲜度：与 zero_visual.freshness 相同的口径</summary>
@@ -150,7 +160,11 @@ public static class VisualSessionStore
         return ("stale", "无新视觉活动，疑似失联/未确认");
     }
 
-    /// <summary>读取面板数据：未结束的会话 + 最近 24 小时结束的会话（最多 limit 条），以及统计和服务运行心跳</summary>
+    /// <summary>面板列表默认最多显示的条数（策略 visual.ui.list_limit 可改，50–5000）</summary>
+    public const int DefaultListLimit = 500;
+
+    /// <summary>读取面板数据：未结束的会话 + 最近 24 小时结束的会话（最多 limit 条；limit ≤ 0 时取策略 visual.ui.list_limit），以及统计和服务运行心跳。
+    /// 列表被截断时 Sessions.Count &lt; Stats.Total。</summary>
     public static Task<Snapshot> LoadAsync(string mode, int limit, CancellationToken ct) => Task.Run(() => Load(mode, limit, ct), ct);
 
     public static Snapshot Load(string mode, int limit, CancellationToken ct)
@@ -161,6 +175,7 @@ public static class VisualSessionStore
         bool enabled = pol.GetValueOrDefault("visual_sessions.enabled", "1") is "1" or "true";
         bool stopped = pol.GetValueOrDefault("ui.stop") is "1" or "true";
         RuntimeHealth? health = ParseHealth(pol.GetValueOrDefault("runtime.visual_health." + mode));
+        if (limit <= 0) limit = int.TryParse(pol.GetValueOrDefault("visual.ui.list_limit"), out var lim) ? lim : DefaultListLimit;
         var list = new List<VisualSession>();
         var stats = new VisualStats(0, 0, 0, 0, 0, 0, 0, 0);
         if (!File.Exists(GovernanceStore.DbPath)) return new Snapshot(list, stats, health, enabled, stopped, act, idle, "治理数据库不存在");
@@ -173,7 +188,7 @@ public static class VisualSessionStore
                               " ORDER BY CASE WHEN state IN ('completed','failed','cancelled','abandoned') THEN 1 ELSE 0 END, updated_at DESC LIMIT $lim";
             cmd.Parameters.AddWithValue("$m", mode);
             cmd.Parameters.AddWithValue("$since", Now - 24 * 3600);
-            cmd.Parameters.AddWithValue("$lim", Math.Clamp(limit, 1, 1000));
+            cmd.Parameters.AddWithValue("$lim", Math.Clamp(limit, 1, 5000));
             using var r = cmd.ExecuteReader();
             while (r.Read()) { ct.ThrowIfCancellationRequested(); list.Add(Read(r)); }
         }
@@ -189,7 +204,7 @@ public static class VisualSessionStore
             stats = new VisualStats(G("created", "initializing", "acting", "verifying"), G("observing"), G("waiting_user", "paused"), G("recovering"),
                 G("suspected_disconnected"), G("completed"), G("failed", "cancelled", "abandoned"), by.Values.Sum());
         }
-        return new Snapshot(list, stats, health, enabled, stopped, act, idle, null);
+        return new Snapshot(list, stats, health, enabled, stopped, act, idle, null) { Limit = Math.Clamp(limit, 1, 5000) };
     }
 
     static Dictionary<string, string> SafePolicy()
@@ -212,14 +227,30 @@ public static class VisualSessionStore
         catch (Exception) { return null; }
     }
 
-    public static Task<List<VisualEvent>> EventsAsync(string sid, int limit, CancellationToken ct) => Task.Run(() =>
+    /// <summary>按 ID 读取单个会话（托盘通知点击的会话不在当前列表里时用；不限时间范围）</summary>
+    public static Task<VisualSession?> GetAsync(string sid, CancellationToken ct) => Task.Run(() =>
+    {
+        if (!File.Exists(GovernanceStore.DbPath)) return null;
+        using var c = Open(false);
+        if (!HasTable(c, "visual_sessions")) return null;
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT * FROM visual_sessions WHERE id=$s";
+        cmd.Parameters.AddWithValue("$s", sid);
+        using var r = cmd.ExecuteReader();
+        ct.ThrowIfCancellationRequested();
+        return r.Read() ? Read(r) : null;
+    }, ct);
+
+    /// <summary>会话事件（最新在前）；afterSeq &gt; 0 时只读 seq 更大的新事件（详情增量追加）</summary>
+    public static Task<List<VisualEvent>> EventsAsync(string sid, int limit, CancellationToken ct, long afterSeq = 0) => Task.Run(() =>
     {
         var list = new List<VisualEvent>();
         using var c = Open(false);
         using var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT seq, ts, event, from_state, to_state, reason, trigger, source, actor, revision, detail_json, trace_id FROM visual_events" +
-                          " WHERE session_id=$s ORDER BY seq DESC LIMIT $lim";
+                          " WHERE session_id=$s AND seq>$after ORDER BY seq DESC LIMIT $lim";
         cmd.Parameters.AddWithValue("$s", sid);
+        cmd.Parameters.AddWithValue("$after", afterSeq);
         cmd.Parameters.AddWithValue("$lim", Math.Clamp(limit, 1, 5000));
         using var r = cmd.ExecuteReader();
         while (r.Read())
@@ -343,26 +374,36 @@ public static class VisualSessionStore
         return rev + 1;
     }
 
-    /// <summary>复制诊断：会话摘要 + 最近事件（不含截图内容、窗口文字或任何凭据）</summary>
+    /// <summary>
+    /// 复制诊断：会话摘要 + 最近事件。包含 AI 填写的任务描述（goal）和原始状态码 / 事件码；
+    /// 目标窗口标题一律打码（标题可能含文件名、网页标题等隐私），不含截图内容、控件文字或任何凭据。
+    /// </summary>
     public static string Diagnostics(VisualSession s, IEnumerable<VisualEvent> events, VisualObservation? obs)
     {
+        string Mask(string text) => s.TargetTitle.Length > 0 ? text.Replace(s.TargetTitle, MaskedTitle(s.TargetTitle), StringComparison.Ordinal)
+                                                              .Replace(Short(s.TargetTitle, 40), MaskedTitle(s.TargetTitle), StringComparison.Ordinal) : text;
+        var target = s.TargetProcess.Length > 0 && s.TargetProcess != "browser"
+            ? s.TargetProcess + (s.TargetTitle.Length > 0 ? "「" + MaskedTitle(s.TargetTitle) + "」" : "") : Mask(s.Target);
         var lines = new List<string>
         {
             $"视觉会话 {s.Label}（{s.Id}）· 模式 {s.Mode} · 类型 {s.Kind}",
-            $"状态：{StateText(s.State)}（{s.State}）· revision {s.Revision} · 阶段 {s.Phase}",
-            $"目标：{s.Target} · 任务：{s.Goal}",
+            $"状态：{StateText(s.State)}（{s.State}）· revision {s.Revision} · 阶段 {Mask(s.Phase)}",
+            $"目标：{target} · 任务：{Mask(s.Goal)}",
             $"AI：{s.Who} · 关联治理任务：{(s.TaskId.Length > 0 ? s.TaskId : "无")}",
             $"操作 {s.OpCount} 次 · 重试 {s.RetryCount} · 最后动作 {s.LastAction} → {s.LastResultCode}",
-            $"错误：{s.LastErrorCode} {s.LastError}".TrimEnd(),
+            Mask($"错误：{s.LastErrorCode} {s.LastError}".TrimEnd()),
             $"等待原因：{s.WaitReason} · 恢复策略：{s.RecoveryStrategy}",
             $"创建 {Fmt(s.CreatedAt)} · 开始 {Fmt(s.StartedAt)} · 最后活动 {Fmt(s.LastContact)} · 结束 {Fmt(s.FinishedAt)}",
         };
         if (obs != null)
             lines.Add($"最近观察：{obs.Id} · {Fmt(obs.Ts)} · 来源 {obs.Source} · 可信度 {obs.Confidence:0.00} · 窗口 revision {obs.WindowRevision} · {obs.Freshness}");
         lines.Add("事件（最新在前）：");
-        lines.AddRange(events.Take(50).Select(e => "  " + e.Line + (e.TraceId.Length > 0 ? $" [trace {e.TraceId}]" : "")));
+        lines.AddRange(events.Take(50).Select(e => "  " + Mask(e.Line) + (e.TraceId.Length > 0 ? $" [trace {e.TraceId}]" : "")));
         return string.Join(Environment.NewLine, lines);
     }
+
+    /// <summary>窗口标题打码：只保留长度信息</summary>
+    public static string MaskedTitle(string title) => $"窗口标题已隐藏（{title.Length} 字）";
 
     public static string Fmt(double ts) => ts > 0 ? Local(ts).ToString("MM-dd HH:mm:ss") : "—";
 }
