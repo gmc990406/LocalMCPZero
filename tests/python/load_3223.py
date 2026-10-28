@@ -242,8 +242,8 @@ class Load:
                 from s2util import crash_browser, devtools_ports
                 ports = devtools_ports(self.inst)
                 if ports:
+                    self.crash_at = time.time()  # 先置位：崩溃调用返回前已可能有调用拿到 BROWSER_CRASHED
                     m = await asyncio.to_thread(crash_browser, next(iter(ports.values())))
-                    self.crash_at = time.time()
                     self.ev("gis-0 浏览器崩溃（CDP）", method=m)
                 else:
                     self.ev("没有找到浏览器 DevTools 端口，跳过崩溃注入")

@@ -469,10 +469,30 @@ def history_record(tool: str, kwargs: dict, result: str, ok: bool, ms: int) -> b
     info = REQ_INFO.get()
     if isinstance(info, dict) and info:
         info["recorded"] = True
-    try:
-        args = {k: (redact(v, HIST_ARG_MAX) if isinstance(v, str) else v) for k, v in (kwargs or {}).items()}
+    import sqlite3
+    args = {k: (redact(v, HIST_ARG_MAX) if isinstance(v, str) else v) for k, v in (kwargs or {}).items()}
+    for attempt in range(4):
+        try:
+            return _history_insert(tool, args, result, ok, ms, info)
+        except sqlite3.OperationalError as e:
+            # 并发写入时偶发 database is locked：短暂退避后重试，避免丢失历史记录
+            if attempt < 3 and ("locked" in str(e) or "busy" in str(e)):
+                time.sleep(0.1 * (attempt + 1))
+                continue
+            log(f"写入历史失败：{e}")
+            return False
+        except Exception as e:
+            log(f"写入历史失败：{e}")
+            return False
+    return False
+
+
+def _history_insert(tool: str, args: dict, result: str, ok: bool, ms: int, info) -> bool:
+    if True:
         now = time.time()
         with _db() as c:
+            # 立即取得写锁：避免“先读后写”的延迟事务在 WAL 下升级写锁时不等待直接报 locked
+            c.execute("BEGIN IMMEDIATE")
             cid = _conversation(c, now)
             c.execute("INSERT INTO calls(conv_id, ts, tool, args, result, ok, ms, session_id) VALUES(?,?,?,?,?,?,?,?)",
                       (cid, now, tool, json.dumps(args, ensure_ascii=False, default=str), redact(result, HIST_RESULT_MAX),
@@ -480,9 +500,6 @@ def history_record(tool: str, kwargs: dict, result: str, ok: bool, ms: int) -> b
             c.execute("UPDATE conversations SET updated=?, calls=calls+1 WHERE id=?", (now, cid))
             _auto_fill(c, cid)
             return c.execute("SELECT calls FROM conversations WHERE id=?", (cid,)).fetchone()[0] == 1
-    except Exception as e:
-        log(f"写入历史失败：{e}")
-    return False
 
 
 def _append_text(r, extra: str):
