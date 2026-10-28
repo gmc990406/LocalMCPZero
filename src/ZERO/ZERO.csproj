@@ -36,6 +36,7 @@
     <EmbeddedResource Include="Resources\zero_gov.py" LogicalName="zero_gov.py" />
     <EmbeddedResource Include="Resources\zero_ui.py" LogicalName="zero_ui.py" />
     <EmbeddedResource Include="Resources\zero_visual.py" LogicalName="zero_visual.py" />
+    <EmbeddedResource Include="Resources\zero_histq.py" LogicalName="zero_histq.py" />
     <EmbeddedResource Include="Resources\zero_schema.json" LogicalName="zero_schema.json" />
     <Resource Include="Resources\app.ico" />
     <None Include="Properties\PublishProfiles\*.pubxml" />

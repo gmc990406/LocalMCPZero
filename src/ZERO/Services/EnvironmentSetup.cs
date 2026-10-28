@@ -76,7 +76,7 @@ public sealed class EnvironmentSetup
     /// <summary>每次启动都用内置的最新脚本覆盖（server.py 及其模块：治理、视觉工作台、数据库结构）。</summary>
     public void WriteServerScript() => WriteScripts();
 
-    public static readonly string[] Scripts = { "server.py", "zero_gov.py", "zero_ui.py", "zero_visual.py", "zero_schema.json" };
+    public static readonly string[] Scripts = { "server.py", "zero_gov.py", "zero_ui.py", "zero_visual.py", "zero_histq.py", "zero_schema.json" };
 
     public void WriteScripts()
     {

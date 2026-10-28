@@ -305,11 +305,54 @@ def history_init() -> bool:
             _migrate(c)
             for (cid,) in c.execute("SELECT id FROM conversations WHERE (title='' OR summary='') AND calls>0").fetchall():
                 _auto_fill(c, cid)      # 补齐以前没有标题的分组
-        return True
     except Exception as e:
         log(f"历史记录不可用：{e}")
         HISTORY_DB = ""
         return False
+    _start_hist_writer()
+    return True
+
+
+# ---------------- 历史库单写线程：所有写入排队到同一个连接串行执行，最终失败落盘回补（见 zero_histq.py） ----------------
+HW = None
+HIST_WAIT = 10.0            # 记录调用时最多等写线程多久（只影响“第一条记录”提示；超时写入仍会继续完成）
+HIST_INFO_KEYS = ("ua", "sid", "up", "zero_conv", "sid_calls")
+
+
+def _start_hist_writer():
+    global HW
+    try:
+        import zero_histq
+        HW = zero_histq.HistWriter(HISTORY_DB, log=log, busy_ms=30000)
+        HW.replayer = _replay_record
+        HW.request_replay()     # 上次未能写入的记录（回补文件）在写线程里补写
+        import atexit
+        atexit.register(HW.close)
+    except Exception as e:
+        HW = None
+        log(f"历史单写线程不可用，改为直接写入：{e}")
+
+
+def _hist_write(fn, timeout: float = 60):
+    """执行一个历史库写事务 fn(c)：有写线程时排队串行执行（同一连接），否则直接写"""
+    if HW is not None:
+        return HW.submit(fn).result(timeout)
+    with _db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        return fn(c)
+
+
+def _replay_record(c, rec: dict):
+    """回放一条回补记录：恢复当时的请求信息后按原时间写入"""
+    info = dict(rec.get("info") or {})
+    ctx = contextvars.Context()
+    return ctx.run(_replay_in_ctx, c, rec, info)
+
+
+def _replay_in_ctx(c, rec, info):
+    REQ_INFO.set(info)
+    return _history_insert_c(c, rec["tool"], rec.get("args") or {}, rec.get("result", ""), bool(rec.get("ok")),
+                             int(rec.get("ms") or 0), info, float(rec.get("ts") or time.time()))
 
 
 def _client() -> tuple:
@@ -469,37 +512,35 @@ def history_record(tool: str, kwargs: dict, result: str, ok: bool, ms: int) -> b
     info = REQ_INFO.get()
     if isinstance(info, dict) and info:
         info["recorded"] = True
-    import sqlite3
     args = {k: (redact(v, HIST_ARG_MAX) if isinstance(v, str) else v) for k, v in (kwargs or {}).items()}
-    for attempt in range(4):
+    res = redact(result, HIST_RESULT_MAX)
+    now = time.time()
+    if HW is None:
         try:
-            return _history_insert(tool, args, result, ok, ms, info)
-        except sqlite3.OperationalError as e:
-            # 并发写入时偶发 database is locked：短暂退避后重试，避免丢失历史记录
-            if attempt < 3 and ("locked" in str(e) or "busy" in str(e)):
-                time.sleep(0.1 * (attempt + 1))
-                continue
-            log(f"写入历史失败：{e}")
-            return False
+            return _hist_write(lambda c: _history_insert_c(c, tool, args, res, ok, ms, info, now))
         except Exception as e:
             log(f"写入历史失败：{e}")
             return False
-    return False
+    # 落盘兜底记录：只含已脱敏的参数/结果和归组所需的请求信息（不含令牌）
+    rec = {"v": 1, "tool": tool, "args": json.loads(json.dumps(args, ensure_ascii=False, default=str)), "result": res,
+           "ok": bool(ok), "ms": int(ms), "ts": now,
+           "info": {k: info.get(k) for k in HIST_INFO_KEYS if isinstance(info, dict) and info.get(k) not in (None, "")}}
+    fut = HW.submit(lambda c: _history_insert_c(c, tool, args, res, ok, ms, info, now), spool_rec=rec)
+    try:
+        return bool(fut.result(HIST_WAIT))
+    except Exception:
+        return False        # 超时：写入仍在队列中；失败：写线程已落盘并记日志
 
 
-def _history_insert(tool: str, args: dict, result: str, ok: bool, ms: int, info) -> bool:
-    if True:
-        now = time.time()
-        with _db() as c:
-            # 立即取得写锁：避免“先读后写”的延迟事务在 WAL 下升级写锁时不等待直接报 locked
-            c.execute("BEGIN IMMEDIATE")
-            cid = _conversation(c, now)
-            c.execute("INSERT INTO calls(conv_id, ts, tool, args, result, ok, ms, session_id) VALUES(?,?,?,?,?,?,?,?)",
-                      (cid, now, tool, json.dumps(args, ensure_ascii=False, default=str), redact(result, HIST_RESULT_MAX),
-                       int(ok), ms, info.get("sid", "") if isinstance(info, dict) else ""))
-            c.execute("UPDATE conversations SET updated=?, calls=calls+1 WHERE id=?", (now, cid))
-            _auto_fill(c, cid)
-            return c.execute("SELECT calls FROM conversations WHERE id=?", (cid,)).fetchone()[0] == 1
+def _history_insert_c(c, tool: str, args: dict, result: str, ok: bool, ms: int, info, now: float) -> bool:
+    """在已开启的写事务中插入一条调用记录（result 已脱敏）"""
+    cid = _conversation(c, now)
+    c.execute("INSERT INTO calls(conv_id, ts, tool, args, result, ok, ms, session_id) VALUES(?,?,?,?,?,?,?,?)",
+              (cid, now, tool, json.dumps(args, ensure_ascii=False, default=str), result,
+               int(ok), ms, info.get("sid", "") if isinstance(info, dict) else ""))
+    c.execute("UPDATE conversations SET updated=?, calls=calls+1 WHERE id=?", (now, cid))
+    _auto_fill(c, cid)
+    return c.execute("SELECT calls FROM conversations WHERE id=?", (cid,)).fetchone()[0] == 1
 
 
 def _append_text(r, extra: str):
@@ -1862,8 +1903,7 @@ def memory_save(content: str, tags: str = "") -> str:
     conv = 0
     if HISTORY_DB:
         try:
-            with _db() as h:
-                conv = _conversation(h, time.time())
+            conv = _hist_write(lambda h: _conversation(h, time.time()))
         except Exception:
             pass
     mid, new = G.mem_add(MEMORY_DB, MODE, content, tags, actor["display"], conv, actor)
@@ -2033,13 +2073,14 @@ def history_note(title: str = "", summary: str = "", memories: str = "", new_con
     _, key, _, sid = _client()
     up = _hist_chat()
     now = time.time()
-    with _db() as c:
+
+    def _write(c):
         if up:
             cid = _conversation(c, now)
         elif conversation_id:
             row = c.execute("SELECT id FROM conversations WHERE id=? AND mode=?", (int(conversation_id), MODE)).fetchone()
             if not row:
-                return f"没有找到分组 #{conversation_id}（只能接回同一访问模式下已有的分组）"
+                return None, f"没有找到分组 #{conversation_id}（只能接回同一访问模式下已有的分组）"
             cid = row[0]
             if sid:     # 把本会话已记录的操作挪到目标组，空出来的自动组删除
                 for (old,) in c.execute("SELECT id FROM conversations WHERE session_id=? AND id!=?", (sid, cid)).fetchall():
@@ -2063,7 +2104,10 @@ def history_note(title: str = "", summary: str = "", memories: str = "", new_con
         if clear:
             sets.append(f"auto=auto & {~clear & 3}")
         c.execute(f"UPDATE conversations SET {', '.join(sets)} WHERE id=?", ps + [cid])
-        kind = c.execute("SELECT kind FROM conversations WHERE id=?", (cid,)).fetchone()[0]
+        return cid, c.execute("SELECT kind FROM conversations WHERE id=?", (cid,)).fetchone()[0]
+    cid, kind = _hist_write(_write)
+    if cid is None:
+        return kind
     mem = ""
     lines = [ln.strip().lstrip("-*•·0123456789.、) ").strip() for ln in (memories or "").splitlines()]
     lines = [ln for ln in lines if len(ln) >= 4][:10]
@@ -2128,8 +2172,7 @@ def task_create(title: str, plan: str = "", kind: str = "manual_plan", phase: st
         conv = 0
         if HISTORY_DB:
             with contextlib.suppress(Exception):
-                with _db() as h:
-                    conv = _conversation(h, time.time())
+                conv = _hist_write(lambda h: _conversation(h, time.time()))
         r, _ = G.task_create(GOV_DB, kind, redact(title.strip(), 200), _actor(), MODE, plan=steps, self_claim=True,
                              approval="pending" if need else "none", lease_minutes=G.pint(pol, "task.lease_minutes"),
                              level=pol.get("task.level", "standard"), related_conv=conv)
