@@ -241,3 +241,12 @@ def test_atomic_write_busy_gives_structured_error(tmp_path):
     assert ei.value.code == "FILE_BUSY"
     assert p.read_text(encoding="utf-8") == "old\n"
     assert not list(tmp_path.glob(".zero-write-*.tmp"))
+
+
+def test_writer_module_is_shipped_everywhere():
+    """zero_histq.py 必须随 server.py 一起释放：内嵌资源、EnvironmentSetup.Scripts、测试环境复制清单"""
+    root = RES.parents[2]
+    assert 'LogicalName="zero_histq.py"' in (root / "src" / "ZERO" / "ZERO.csproj").read_text(encoding="utf-8")
+    assert '"zero_histq.py"' in (root / "src" / "ZERO" / "Services" / "EnvironmentSetup.cs").read_text(encoding="utf-8")
+    import zvfix_env
+    assert "zero_histq.py" in zvfix_env.SCRIPTS
