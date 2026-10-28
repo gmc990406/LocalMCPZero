@@ -2434,6 +2434,11 @@ def _send_json(send, status: int, obj: dict):
 
 
 _UVI: list = []         # 运行中的 uvicorn.Server（供测试关闭端点设置 should_exit）
+# HTTP keep-alive 空闲超时（秒）。uvicorn 默认 5 秒，恰好等于 RESOURCE_BUSY 的 retry_after=5：
+# 客户端按 retry_after 精确等待 5 秒后复用同一条 keep-alive 连接发 POST，与服务端到点关闭连接竞争，
+# httpx 对 POST 不重试 → ReadError → MCP 客户端会话任务组被取消（T036 偶发 CancelledError 的根因）。
+# 必须明显大于任何 retry_after（当前最大 10）及客户端常见退避间隔。
+KEEP_ALIVE_SECONDS = 75
 
 
 def with_auth(app):
@@ -2649,6 +2654,7 @@ if __name__ == "__main__":
     threading.Thread(target=_sweeper, name="zero-sweeper", daemon=True).start()
     log(f"监听 http://127.0.0.1:{PORT}/<token>/mcp")
     _UVI.append(uvicorn.Server(uvicorn.Config(with_auth(mcp.streamable_http_app()), host="127.0.0.1", port=PORT,
-                                              log_level="warning", access_log=False)))
+                                              log_level="warning", access_log=False,
+                                              timeout_keep_alive=KEEP_ALIVE_SECONDS)))
     _UVI[0].run()
     log("服务已停止")
