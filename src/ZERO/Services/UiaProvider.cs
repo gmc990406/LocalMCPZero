@@ -702,8 +702,9 @@ public static class UiaProvider
                 JsonObject res;
                 try { res = Handle(JsonNode.Parse(line)!.AsObject()); }
                 catch (UiaError ex) { res = new JsonObject { ["ok"] = false, ["code"] = ex.Code, ["message"] = ex.Message }; }
-                catch (ElementNotAvailableException) { res = new JsonObject { ["ok"] = false, ["code"] = "ELEMENT_GONE", ["message"] = "元素已不存在（界面已变化）" }; }
-                catch (Exception ex) { res = new JsonObject { ["ok"] = false, ["code"] = "HELPER_ERROR", ["message"] = ex.GetType().Name + ": " + ex.Message }; }
+                // 错误码与任务包 03 统一：元素失效 = ELEMENT_STALE，未预期的 UIA 异常 = UIA_ERROR（Python 侧据此判定失败并记审计）
+                catch (ElementNotAvailableException) { res = new JsonObject { ["ok"] = false, ["code"] = "ELEMENT_STALE", ["message"] = "元素已不存在（界面已变化），请重新 ui_inspect", ["retryable"] = true }; }
+                catch (Exception ex) { res = new JsonObject { ["ok"] = false, ["code"] = "UIA_ERROR", ["message"] = ex.GetType().Name + ": " + ex.Message }; }
                 stdout.WriteLine(res.ToJsonString());
             }
         });

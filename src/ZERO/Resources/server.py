@@ -169,8 +169,9 @@ MIGRATE_V2 = [
     "ALTER TABLE conversations ADD COLUMN auto INTEGER NOT NULL DEFAULT 0",
 ]
 _SECRET_RX = [
-    (re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|authorization)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)"), r"\1\2***"),
+    # 先处理 Bearer：否则 "Authorization: Bearer xxx" 会只把 Bearer 一词替换掉而漏掉后面的 Token
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer ***"),
+    (re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|authorization)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)"), r"\1\2***"),
     (re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abp]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"), "***"),
     (re.compile(r"[A-Za-z0-9+/=]{400,}"), lambda m: f"[编码数据 {len(m.group(0))} 字]"),
 ]
@@ -643,15 +644,81 @@ def _governed(name: str, fn):
             await rec("已取消（客户端断开或请求被取消）", False)
             raise
         except Exception as e:
-            if G and isinstance(e, G.GovError):
-                await rec("失败：" + json.dumps(e.to_dict(), ensure_ascii=False), False)
-                raise ToolError(json.dumps(e.to_dict(), ensure_ascii=False)) from None
+            info = _error_info(e)
+            if info is not None:            # 业务错误（GovError / UiError / 截图错误 / JSON ToolError）：统一字段，记失败，isError 返回
+                info = _norm_failure(info, name, t0)
+                log(f"{name} 失败：{info.get('code')} trace={info['trace_id']} {str(info.get('message', ''))[:160]}")
+                await rec("失败：" + json.dumps(info, ensure_ascii=False), False)
+                raise ToolError(json.dumps(info, ensure_ascii=False)) from None
             await rec(f"错误：{e}", False)
             raise
+        fail = _failure_of(r) if name not in RAW_OUTPUT_TOOLS else None
+        if fail is not None:
+            # 兼容结果中以 JSON 文本表示的失败（ok=false）：内部一律标准化为失败并记失败审计（任务包 03 §5）
+            fail = _norm_failure(fail, name, t0)
+            await rec("失败：" + json.dumps(fail, ensure_ascii=False), False)
+            if name in STRICT_ERROR_TOOLS:   # 视觉/浏览器/截图：以 MCP isError 告知模型
+                log(f"{name} 失败：{fail.get('code')} trace={fail['trace_id']}")
+                raise ToolError(json.dumps(fail, ensure_ascii=False))
+            return r                          # 其他旧工具保持原返回格式（向后兼容），但历史记失败
         first = await rec(_fmt_result(r), True)
         hint = await asyncio.to_thread(gov_after, name, ctx, True)
         return _append_text(r, (NOTE_HINT if first else "") + hint)
     return w
+
+
+# 失败必须以 isError 返回给模型的工具（视觉 / 浏览器 / 截图）
+STRICT_ERROR_TOOLS = {"screenshot", "ui_list_windows", "ui_inspect", "ui_wait", "ui_compare", "ui_request_access", "ui_screenshot",
+                      "ui_record", "ui_action", "browser_open", "browser_inspect", "browser_action", "browser_close"}
+# 原样输出外部内容的工具：结果中的 {"ok": false} 可能只是文件/命令输出，不据此判定失败
+RAW_OUTPUT_TOOLS = {"read_file", "search_files", "list_files", "run_command", "job_status", "list_jobs", "system_info", "list_processes"}
+# 可以安全重试的错误码（不含有副作用的动作失败）
+RETRYABLE_CODES = {"TIMEOUT", "HELPER_TIMEOUT", "HELPER_CRASH", "HELPER_UNAVAILABLE", "CAPTURE_UNAVAILABLE", "CAPTURE_BLANK",
+                   "CAPTURE_STALE", "DESKTOP_UNAVAILABLE", "ELEMENT_STALE", "RESOURCE_BUSY", "QUEUE_FULL", "RATE_LIMITED", "CDP_TIMEOUT",
+                   "BROWSER_CRASHED", "BROWSER_START_FAILED", "WAITING_FOR_FOREGROUND"}
+
+
+def _error_info(e: BaseException):
+    """把带错误码的异常转成 dict；普通异常返回 None"""
+    if hasattr(e, "to_dict") and hasattr(e, "code"):
+        with contextlib.suppress(Exception):
+            d = e.to_dict()
+            if isinstance(d, dict):
+                return d
+    if isinstance(e, ToolError):
+        with contextlib.suppress(Exception):
+            d = json.loads(str(e))
+            if isinstance(d, dict) and d.get("ok") is False:
+                return d
+    return None
+
+
+def _failure_of(r):
+    """识别以 JSON 文本返回的失败结果（{"ok": false, ...}）；列表结果检查其中的文本项"""
+    items = r if isinstance(r, list) else [r]
+    for x in items:
+        if isinstance(x, str) and x.lstrip().startswith("{") and '"ok"' in x:
+            with contextlib.suppress(Exception):
+                d = json.loads(x)
+                if isinstance(d, dict) and d.get("ok") is False:
+                    return d
+    return None
+
+
+def _norm_failure(d: dict, name: str, t0: float) -> dict:
+    """统一失败字段：ok / code / message / trace_id / retryable / elapsed_ms / tool（不含 Token 等敏感信息）"""
+    d = dict(d)
+    d["ok"] = False
+    d.setdefault("code", "ERROR")
+    d["message"] = scrub(str(d.get("message", "")))
+    if d.get("data") is not None:     # data 中可能带 stderr 尾部等诊断文本：整体脱敏
+        with contextlib.suppress(Exception):
+            d["data"] = json.loads(scrub(json.dumps(d["data"], ensure_ascii=False, default=str)))
+    d.setdefault("trace_id", uuid.uuid4().hex[:16])
+    d.setdefault("retryable", d["code"] in RETRYABLE_CODES)
+    d["elapsed_ms"] = int((time.time() - t0) * 1000)
+    d["tool"] = name
+    return d
 
 
 def _j(obj) -> str:
@@ -898,8 +965,10 @@ def stop_job(job_id: str) -> str:
     log(f"stop_job {job_id}")
     return f"已停止 {job_id}"
 
-def _capture(monitor: int, max_width: int) -> tuple:
-    """用 Windows GDI 截屏（纯 Python ctypes，不依赖第三方库），返回 (png_bytes, 说明)。"""
+def _capture_screen(monitor: int, max_width: int) -> tuple:
+    """用 Windows GDI 截屏（纯 Python ctypes，不依赖第三方库），返回 (png_bytes, 说明)。
+    注意：本模块中所有顶层函数必须唯一命名（tests/python/test_t001_no_duplicate_toplevel.py 会检查），
+    曾因与 HTTP 响应记录函数同名 _capture 被覆盖，导致截图永远失败却被记为成功。"""
     import ctypes, struct, zlib
     from ctypes import wintypes as wt
     u32, g32 = ctypes.windll.user32, ctypes.windll.gdi32
@@ -922,9 +991,9 @@ def _capture(monitor: int, max_width: int) -> tuple:
     elif monitor <= len(mons):
         x, y, w, h = mons[monitor - 1]
     else:
-        raise ValueError(f"只有 {len(mons)} 个显示器")
+        raise _ScreenError("BAD_ARGUMENT", f"monitor={monitor} 超出范围：当前只有 {len(mons)} 个显示器（0 = 全部显示器）")
     if w <= 0 or h <= 0:
-        raise RuntimeError("没有可用的桌面画面")
+        raise _ScreenError("DESKTOP_UNAVAILABLE", "没有可用的桌面画面", retryable=True)
     ow = min(max_width, w); oh = max(1, round(h * ow / w))
     for f, res, args in ((g32.CreateCompatibleDC, wt.HDC, [wt.HDC]), (g32.CreateCompatibleBitmap, wt.HBITMAP, [wt.HDC, ctypes.c_int, ctypes.c_int]),
                          (g32.SelectObject, wt.HGDIOBJ, [wt.HDC, wt.HGDIOBJ]), (u32.GetDC, wt.HDC, [wt.HWND]),
@@ -935,21 +1004,24 @@ def _capture(monitor: int, max_width: int) -> tuple:
         f.restype, f.argtypes = res, args
     sdc = u32.GetDC(None)
     if not sdc:
-        raise RuntimeError("无法获取桌面（可能已锁屏、远程桌面已断开或未登录）")
+        raise _ScreenError("DESKTOP_UNAVAILABLE", "无法获取桌面（可能已锁屏、远程桌面已断开或未登录）", retryable=True)
     mdc = g32.CreateCompatibleDC(sdc); bmp = g32.CreateCompatibleBitmap(sdc, ow, oh); old = g32.SelectObject(mdc, bmp)
     try:
         g32.SetStretchBltMode(mdc, 4)  # HALFTONE，缩放更清晰
         ok = g32.StretchBlt(mdc, 0, 0, ow, oh, sdc, x, y, w, h, 0x00CC0020 | 0x40000000)  # SRCCOPY | CAPTUREBLT
         if not ok:
-            raise RuntimeError("截屏失败（可能已锁屏、远程桌面已断开或未登录）")
+            raise _ScreenError("CAPTURE_UNAVAILABLE", "截屏失败（可能已锁屏、远程桌面已断开或未登录）", retryable=True)
         hdr = struct.pack("<IiiHHIIiiII", 40, ow, -oh, 1, 32, 0, 0, 0, 0, 0, 0)
         bi = ctypes.create_string_buffer(hdr + b"\0" * 16)
         buf = ctypes.create_string_buffer(ow * oh * 4)
         if g32.GetDIBits(mdc, bmp, 0, oh, buf, bi, 0) != oh:
-            raise RuntimeError("读取截图像素失败")
+            raise _ScreenError("CAPTURE_UNAVAILABLE", "读取截图像素失败", retryable=True)
     finally:
         g32.SelectObject(mdc, old); g32.DeleteObject(bmp); g32.DeleteDC(mdc); u32.ReleaseDC(None, sdc)
     src = buf.raw
+    if _all_black(src):
+        raise _ScreenError("CAPTURE_BLANK", "截图全黑：桌面可能已锁屏、处于安全桌面（UAC）或远程桌面已断开/最小化", retryable=True,
+                           next_actions=["请用户解锁电脑或保持远程桌面连接后重试", "可以改用 ui_inspect 读取控件结构"])
     rgb = bytearray(ow * oh * 3)
     rgb[0::3], rgb[1::3], rgb[2::3] = src[2::4], src[1::4], src[0::4]
     stride = ow * 3
@@ -957,26 +1029,87 @@ def _capture(monitor: int, max_width: int) -> tuple:
     chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
     png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", ow, oh, 8, 2, 0, 0, 0))
            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
-    return png, f"{w}x{h} -> {ow}x{oh}，显示器数 {len(mons)}"
+    meta = {"monitor": monitor, "monitors": len(mons), "source_rect": [x, y, w, h], "image_size": [ow, oh], "scale": round(ow / w, 6)}
+    return png, meta
+
+
+class _ScreenError(Exception):
+    """截图业务错误：带稳定错误码（见任务包 03 §5），由 screenshot 转为 MCP ToolError（isError=true）"""
+    def __init__(self, code: str, message: str, retryable: bool = False, next_actions=None):
+        super().__init__(message)
+        self.code, self.message, self.retryable, self.next_actions = code, message, retryable, list(next_actions or [])
+
+    def to_dict(self):
+        d = {"ok": False, "code": self.code, "message": self.message, "retryable": self.retryable}
+        if self.next_actions:
+            d["next_actions"] = self.next_actions
+        return d
+
+
+def _all_black(bgra: bytes) -> bool:
+    """抽样检查像素是否全为 0（锁屏/安全桌面/断开的远程桌面上 GDI 返回全黑）"""
+    n = len(bgra) // 4
+    if not n:
+        return True
+    step = max(1, n // 4096)
+    return not any(bgra[i * 4] | bgra[i * 4 + 1] | bgra[i * 4 + 2] for i in range(0, n, step))
+
+
+def validate_png(png: bytes, expect_size=None) -> tuple:
+    """校验 PNG：签名、IHDR、宽高 > 0、IDAT/IEND 存在、CRC 正确，可选核对尺寸。返回 (宽, 高)，不合格抛 _ScreenError"""
+    import struct, zlib
+    if not isinstance(png, (bytes, bytearray)) or len(png) < 57 or png[:8] != b"\x89PNG\r\n\x1a\n":
+        raise _ScreenError("CAPTURE_UNAVAILABLE", "截图不是有效的 PNG（签名错误或数据过短）")
+    pos, chunks, size = 8, [], None
+    while pos + 12 <= len(png):
+        ln = struct.unpack(">I", png[pos:pos + 4])[0]
+        typ = png[pos + 4:pos + 8]
+        data = png[pos + 8:pos + 8 + ln]
+        crc = struct.unpack(">I", png[pos + 8 + ln:pos + 12 + ln])[0] if pos + 12 + ln <= len(png) else -1
+        if len(data) != ln or (zlib.crc32(typ + data) & 0xFFFFFFFF) != crc:
+            raise _ScreenError("CAPTURE_UNAVAILABLE", f"截图 PNG 块 {typ!r} 损坏")
+        if typ == b"IHDR":
+            size = struct.unpack(">II", data[:8])
+        chunks.append(typ)
+        pos += 12 + ln
+    if not chunks or chunks[0] != b"IHDR" or b"IDAT" not in chunks or chunks[-1] != b"IEND" or not size or 0 in size:
+        raise _ScreenError("CAPTURE_UNAVAILABLE", "截图 PNG 结构不完整")
+    if expect_size and tuple(size) != tuple(expect_size):
+        raise _ScreenError("CAPTURE_UNAVAILABLE", f"截图尺寸 {size} 与预期 {tuple(expect_size)} 不一致")
+    return size
 
 
 async def screenshot(monitor: int = 0, max_width: int = 1600):
     """截取桌面画面并返回图片（PNG）。monitor=0 截全部显示器，1/2… 截指定显示器；max_width 为缩放后的最大宽度。
     需要电脑处于已登录且未锁屏、未断开的桌面会话。"""
     if not IS_WIN:
-        return "截屏目前只支持 Windows"
+        raise _ScreenError("CAPTURE_UNAVAILABLE", "截屏目前只支持 Windows")
+    try:
+        monitor = int(monitor)
+    except (TypeError, ValueError):
+        raise _ScreenError("BAD_ARGUMENT", "monitor 必须是整数（0 = 全部显示器，1/2… = 指定显示器）") from None
+    if monitor < 0:
+        raise _ScreenError("BAD_ARGUMENT", "monitor 不能为负数（0 = 全部显示器，1/2… = 指定显示器）")
     log(f"screenshot monitor={monitor}")
     try:
-        png, info = await asyncio.to_thread(_capture, int(monitor), max(320, min(int(max_width), 3840)))
-    except Exception as e:
-        return f"截屏失败：{e}"
+        png, meta = await asyncio.to_thread(_capture_screen, monitor, max(320, min(int(max_width), 3840)))
+    except _ScreenError:
+        raise
+    except Exception as e:      # 未预期的底层错误：仍按失败返回，绝不当作成功
+        raise _ScreenError("CAPTURE_UNAVAILABLE", f"截屏失败：{type(e).__name__}: {e}", retryable=True) from None
+    validate_png(png, meta["image_size"])
+    w, h = meta["source_rect"][2:]
+    info = f"{w}x{h} -> {meta['image_size'][0]}x{meta['image_size'][1]}，显示器数 {meta['monitors']}"
     shot_dir = JOB_DIR / "screenshots"
     shot_dir.mkdir(parents=True, exist_ok=True)
     path = shot_dir / time.strftime("shot_%Y%m%d_%H%M%S.png")
     path.write_bytes(png)
     for old in sorted(shot_dir.glob("shot_*.png"))[:-20]:   # 只保留最近 20 张
         old.unlink(missing_ok=True)
-    return [Image(data=png, format="png"), f"截图已保存：{path}（{info}，{len(png) // 1024} KB）"]
+    return [Image(data=png, format="png"),
+            f"截图已保存：{path}（{info}，{len(png) // 1024} KB）\n"
+            + json.dumps({"ok": True, **meta, "bytes": len(png),
+                          "coordinates": "图片坐标 × (1/scale) + source_rect 左上角 = 屏幕物理坐标"}, ensure_ascii=False)]
 
 
 
@@ -1732,7 +1865,7 @@ def with_auth(app):
             SID_NAMES[info["sid"]] = CLIENT_NAMES[ua]   # ZERO 重启后客户端继续使用旧会话
         resp = {"status": 0, "body": b""}
         t0 = time.time()
-        await app(scope, receive, _capture(send, resp))
+        await app(scope, receive, _capture_http_response(send, resp))
         call = info.get("call")
         if call and not info["recorded"] and not call[0].startswith("history_"):
             await asyncio.to_thread(history_record, call[0], call[1],
@@ -1771,8 +1904,8 @@ def _with_session_header(send, sid: str):
     return s
 
 
-def _capture(send, resp: dict):
-    """记下响应状态和响应体前 8KB（用于记录没有真正执行的工具调用）"""
+def _capture_http_response(send, resp: dict):
+    """记下响应状态和响应体前 8KB（用于记录没有真正执行的工具调用）。不要与桌面截图 _capture_screen 混名。"""
     async def s(m):
         if m["type"] == "http.response.start":
             resp["status"] = m.get("status", 0)
