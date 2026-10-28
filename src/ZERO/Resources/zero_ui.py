@@ -3,7 +3,7 @@
 能力分级（对应 ZERO「权限」中的开关）：
   ui_read        ui_list_windows · ui_inspect · ui_wait · ui_compare · ui_request_access   观察窗口、控件树（只读）
   ui_capture     ui_screenshot · ui_record                                                窗口截图 / 短时录制
-  ui_control     ui_action                                                                操作控件（默认关闭，且每个窗口需要用户授权）
+  ui_control     ui_action                                                                操作观测范围内的控件（默认关闭；不再逐窗口授权，受紧急停止约束）
   browser_read   browser_open · browser_inspect · browser_close                           隔离浏览器（URL 允许列表）
   browser_control browser_action                                                          操作网页（默认关闭）
 
@@ -523,7 +523,7 @@ def _short(i: dict) -> str:
 
 # ====================== MCP 工具：观察 ======================
 def ui_list_windows(filter: str = "", include_untitled: bool = False) -> str:
-    """列出桌面上的顶层窗口（hwnd、进程、标题、位置、是否最小化/前台、是否已获得操作授权）。filter 按标题或进程名筛选。
+    """列出桌面上的顶层窗口（hwnd、进程、标题、位置、是否最小化/前台、是否在观测范围 observable、能否操作 control_granted）。filter 按标题或进程名筛选。
     之后用 ui_inspect 读取控件树、ui_screenshot 截取窗口画面。"""
     def go():
         if not IS_WIN:

@@ -29,7 +29,7 @@ public static class Permissions
         new("governance", "治理", "处理记忆维护任务", "AI 可以领取记忆库的维护候选（重复、冲突、过期等），提交处理建议；高风险建议需要你在「治理中心」批准", "governance_status · governance_claim · governance_heartbeat · governance_submit · governance_release", false, false, true),
         new("ui_read", "视觉工作台", "查看窗口和控件", "列出桌面上的窗口，读取窗口的控件结构（密码框内容不会读取），等待界面变化", "ui_list_windows · ui_inspect · ui_wait · ui_compare · ui_request_access", false, false, false),
         new("ui_capture", "视觉工作台", "窗口截图和录制", "截取指定窗口的画面，或录制几秒钟的画面帧序列，AI 能看到窗口里显示的内容", "ui_screenshot · ui_record", true, false, false),
-        new("ui_control", "视觉工作台", "操作窗口控件", "点击、输入、选择窗口里的控件。每个窗口还需要你在「视觉工作台」单独授权，可随时紧急停止", "ui_action", true, false, false, true),
+        new("ui_control", "视觉工作台", "操作窗口控件", "点击、输入、选择窗口里的控件。只能操作「视觉工作台」观测范围内的进程（不需要逐个窗口授权），可随时紧急停止", "ui_action", true, false, false, true),
         new("browser_read", "视觉工作台", "打开和查看网页", "用独立的浏览器配置打开允许列表中的网址（默认只允许本机），查看页面结构和截图", "browser_open · browser_inspect · browser_close", false, false, false),
         new("browser_control", "视觉工作台", "操作网页", "在 AI 打开的网页里点击、输入、执行脚本", "browser_action", true, false, false, true),
     };
