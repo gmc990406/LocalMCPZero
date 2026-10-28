@@ -111,23 +111,42 @@ public partial class App : Application
             t.Start();
             return;
         }
-        // 调试用：ZERO.exe --snapshot-vision=路径.png [--select=标题关键字]
-        var visArg = Array.Find(e.Args, a => a.StartsWith("--snapshot-vision="));
+        // 调试 / 测试用（都在单实例互斥之前处理，不影响正在运行的 ZERO；数据库可用 ZERO_GOV_DB 指向测试库）：
+        //   ZERO.exe --snapshot-vision=路径.png [--select=标题关键字] [--width=1280 --height=800]
+        //            [--vision-section=tasks|windows|log|grants|health] [--select-session=会话ID] [--vision-mode=restricted|full]
+        //            [--dump-vision=状态.json] [--vision-stress=1]
+        //   ZERO.exe --vision-ctl=pause|resume|cancel --sid=会话ID --rev=revision --out=结果.json
+        //   ZERO.exe --selftest-vision-notifier=结果.json
+        string? ArgOf(string k) => Array.Find(e.Args, a => a.StartsWith("--" + k + "="))?[(k.Length + 3)..].Trim('"');
+        var ctlArg = ArgOf("vision-ctl");
+        if (ctlArg != null)
+        {
+            var outPath = ArgOf("out");
+            object result;
+            try
+            {
+                long rev = long.TryParse(ArgOf("rev"), out var rv) ? rv : 0;
+                var newRev = Services.VisualSessionStore.Control(ArgOf("sid") ?? "", ctlArg, rev);
+                result = new { ok = true, action = ctlArg, revision = newRev };
+            }
+            catch (Services.VisualSessionStore.ControlException ex) { result = new { ok = false, code = ex.Code, message = ex.Message }; }
+            catch (Exception ex) { result = new { ok = false, code = "INTERNAL", message = ex.GetType().Name + ": " + ex.Message }; }
+            if (outPath != null) System.IO.File.WriteAllText(outPath, System.Text.Json.JsonSerializer.Serialize(result, JsonOut));
+            Shutdown();
+            return;
+        }
+        var nsArg = ArgOf("selftest-vision-notifier");
+        if (nsArg != null)
+        {
+            System.IO.File.WriteAllText(nsArg, System.Text.Json.JsonSerializer.Serialize(VisionNotifierSelfTest(), JsonOut));
+            Shutdown();
+            return;
+        }
+        var visArg = ArgOf("snapshot-vision");
         if (visArg != null)
         {
             System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
-            var path = visArg["--snapshot-vision=".Length..].Trim('"');
-            var sel = Array.Find(e.Args, a => a.StartsWith("--select="))?["--select=".Length..].Trim('"');
-            var page = new VisionWindow(Services.AppSettings.Load(), null);
-            var w = HostPageSnapshot(page, 1200, 800);
-            var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
-            int step = 0;
-            t.Tick += (_, _) =>
-            {
-                if (step++ == 0) { page.SelectFirstForPreview(sel); return; }
-                t.Stop(); page.SaveSnapshot(path); Shutdown();
-            };
-            t.Start();
+            _ = RunVisionSnapshot(visArg, ArgOf);
             return;
         }
 
@@ -188,6 +207,119 @@ public partial class App : Application
             System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
         base.OnStartup(e);
         new MainWindow().Show();
+    }
+
+    static readonly System.Text.Json.JsonSerializerOptions JsonOut = new()
+    {
+        WriteIndented = true,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    /// <summary>
+    /// 视觉工作台离屏快照：按窗口宽度套用与主窗口相同的尺寸档（&lt;1280 小 / &lt;1500 中 / 其余大），
+    /// 页面宽度 = 窗口宽 − 侧栏 − 左右内边距 − 24（阴影与外边距）。窗口在屏幕外、不激活、不进任务栏，不抢焦点。
+    /// </summary>
+    async System.Threading.Tasks.Task RunVisionSnapshot(string path, Func<string, string?> arg)
+    {
+        double W = double.TryParse(arg("width"), out var ww) ? ww : 0, H = double.TryParse(arg("height"), out var hh) ? hh : 0;
+        string tier = "size-l"; double side = 240, padX = 28, padY = 22, listCol = 340, visionList = 300, shotMin = 440, gap = 18;
+        if (W > 0 && W < 1280) { tier = "size-s"; side = 200; padX = 18; padY = 16; listCol = 260; visionList = 240; shotMin = 280; gap = 14; }
+        else if (W > 0 && W < 1500) { tier = "size-m"; side = 220; padX = 24; padY = 20; listCol = 300; visionList = 280; shotMin = 360; gap = 16; }
+        double pw = W > 0 ? W - side - 2 * padX - 24 : 1200, ph = H > 0 ? H - 2 * padY - 64 : 800;
+        var page = new VisionWindow(Services.AppSettings.Load(), null);
+        var mode = arg("vision-mode");
+        if (mode is "full" or "restricted") page.ModeOverride = mode;
+        var w = HostPageSnapshot(page, pw, ph);
+        if (W > 0) page.ApplySizeTier(tier, listCol, visionList, shotMin, gap);
+        var tasks = page.TasksPanel;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (tasks.RefreshCount < 1 && sw.ElapsedMilliseconds < 15000) await System.Threading.Tasks.Task.Delay(100);
+
+        double maxGap = 0; int switches = 0;
+        if (arg("vision-stress") == "1")
+        {
+            // 测量界面线程最长停顿：50ms 定时器两次触发的间隔减去 50ms
+            var gapWatch = System.Diagnostics.Stopwatch.StartNew(); long lastTick = 0;
+            var probe = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Normal) { Interval = TimeSpan.FromMilliseconds(50) };
+            probe.Tick += (_, _) => { long now = gapWatch.ElapsedMilliseconds; if (lastTick > 0) maxGap = Math.Max(maxGap, now - lastTick - 50); lastTick = now; };
+            probe.Start();
+            var sel = arg("select");
+            var order = new[] { "windows", "log", "grants", "health", "tasks" };
+            for (int i = 0; i < 4; i++)
+                foreach (var sec in order)
+                {
+                    if (sec == "windows") page.SelectFirstForPreview(sel ?? "__zvfix_no_match__");   // 只会选中测试夹具窗口
+                    else page.ShowSection(sec);
+                    switches++;
+                    _ = tasks.RefreshAsync();
+                    await System.Threading.Tasks.Task.Delay(250);
+                }
+            probe.Stop();
+        }
+        page.ShowSection(arg("vision-section") ?? "tasks");
+        var sid = arg("select-session");
+        if (!string.IsNullOrEmpty(sid)) page.SelectVisualSession(sid);
+        await tasks.RefreshAsync();
+        await System.Threading.Tasks.Task.Delay(1500);   // 详情（事件、缩略图）异步加载
+        var dump = arg("dump-vision");
+        if (dump != null)
+        {
+            var o = System.Text.Json.JsonSerializer.SerializeToNode(tasks.DumpState(), JsonOut)!.AsObject();
+            o["tier"] = tier; o["page_width"] = pw; o["page_height"] = ph;
+            o["stress_switches"] = switches; o["max_dispatcher_gap_ms"] = maxGap;
+            System.IO.File.WriteAllText(dump, o.ToJsonString(JsonOut));
+        }
+        page.SaveSnapshot(path);
+        Shutdown();
+    }
+
+    /// <summary>托盘通知去重的进程内自测（纯逻辑，不弹任何气泡）</summary>
+    static object VisionNotifierSelfTest()
+    {
+        var n = new Services.VisionNotifier();
+        var t0 = new DateTime(2026, 1, 1, 10, 0, 0);
+        var res = new System.Collections.Generic.List<object>();
+        bool all = true;
+        void Check(string name, bool ok, object detail) { all &= ok; res.Add(new { name, ok, detail }); }
+        static Services.VisionNotifier.Proc P(int pid, string name, DateTime st) => new(pid, name, st);
+        var a = P(100, "notepad", t0); var b = P(200, "calc", t0.AddMinutes(1));
+        var r = n.UpdateProcesses(new[] { a }, t0);
+        Check("首轮只建立基线", r.Count == 0, r.Select(x => x.Name));
+        r = n.UpdateProcesses(new[] { a, b }, t0.AddMinutes(1));
+        Check("新进程提醒一次", r.Count == 1 && r[0].Name == "calc", r.Select(x => x.Name));
+        r = n.UpdateProcesses(new[] { a, b }, t0.AddMinutes(2));
+        Check("同一进程不重复提醒", r.Count == 0, r.Select(x => x.Name));
+        r = n.UpdateProcesses(new[] { a }, t0.AddMinutes(3));
+        Check("进程退出后从已知集合移除", r.Count == 0 && n.KnownCount == 1, new { known = n.KnownCount });
+        var b2 = P(200, "calc", t0.AddMinutes(4));
+        r = n.UpdateProcesses(new[] { a, b2 }, t0.AddMinutes(4));
+        Check("PID 退出后再出现：识别为新进程，但同名 10 分钟内不重复弹", r.Count == 0 && n.KnownCount == 2, new { notified = r.Select(x => x.Name), known = n.KnownCount });
+        r = n.UpdateProcesses(new[] { a }, t0.AddMinutes(20));
+        var b3 = P(200, "calc", t0.AddMinutes(21));
+        r = n.UpdateProcesses(new[] { a, b3 }, t0.AddMinutes(21));
+        Check("去重窗口过后再出现会再次提醒", r.Count == 1 && r[0].Name == "calc", r.Select(x => x.Name));
+        var reuse = P(100, "mspaint", t0.AddMinutes(22));
+        r = n.UpdateProcesses(new[] { reuse, b3 }, t0.AddMinutes(22));
+        Check("PID 被其他进程复用：按新进程提醒", r.Count == 1 && r[0].Name == "mspaint", r.Select(x => x.Name));
+        r = n.UpdateProcesses(new[] { reuse, b3, P(300, "chrome", t0.AddMinutes(23)), P(301, "chrome", t0.AddMinutes(23)), P(302, "Code", t0.AddMinutes(23)) }, t0.AddMinutes(23));
+        var pn = Services.VisionNotifier.ProcessNotice(r, false);
+        Check("同轮多个新进程合并为一条、同名只算一次", r.Count == 2 && pn != null, new { notified = r.Select(x => x.Name), text = pn?.Text });
+
+        var s = new Services.VisionNotifier();
+        var x0 = s.UpdateSessions(new[] { ("s1", "会话 1", "running", "导出图层"), ("s9", "会话 9", "waiting_user", "旧任务") });
+        Check("会话首轮只建立基线（已有的等待不补弹）", x0 == null, x0);
+        var x1 = s.UpdateSessions(new[] { ("s1", "会话 1", "waiting_user", "导出图层"), ("s9", "会话 9", "waiting_user", "旧任务") });
+        Check("进入等待用户时提醒，并记住会话 ID", x1?.SessionId == "s1" && x1.Kind == "session", x1);
+        var x2 = s.UpdateSessions(new[] { ("s1", "会话 1", "waiting_user", "导出图层") });
+        Check("状态不变不重复提醒", x2 == null, x2);
+        var x3 = s.UpdateSessions(new[] { ("s1", "会话 1", "waiting_user", "导出图层"), ("s2", "会话 2", "failed", "B"), ("s3", "会话 3", "suspected_disconnected", "C") });
+        Check("多个会话同时需要关注时合并为一条，点击定位到第一条", x3?.SessionId == "s2" && x3.Text.Contains("另有 1 个"), x3);
+        s.UpdateSessions(new[] { ("s1", "会话 1", "running", "导出图层") });
+        var x4 = s.UpdateSessions(new[] { ("s1", "会话 1", "waiting_user", "导出图层") });
+        Check("恢复后再次进入等待会再次提醒", x4?.SessionId == "s1", x4);
+        var x5 = s.UpdateSessions(new[] { ("s1", "会话 1", "completed", "导出图层") });
+        Check("正常完成不弹通知", x5 == null, x5);
+        return new { ok = all, cases = res };
     }
 
     static Window HostPageSnapshot(System.Windows.Controls.UserControl page, double width = 1100, double height = 720)
