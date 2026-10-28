@@ -5,6 +5,7 @@ selector：
   timeout  —— 返回 {"ok":false,"code":"TIMEOUT"}（条件未满足）
   crash    —— 往 stderr 写一行（含假 Token，验证脱敏）后以退出码 3 退出（→ HELPER_CRASH）
   garbage  —— 输出无法解析的内容（→ UIA_ERROR）
+  fgchange —— act 成功，但报告 foreground_changed=true（模拟动作把目标窗口带到前台，验证 visual.foreground_changed_policy）
 其他 tree/find/wait 请求立即返回 ok。
 """
 import ctypes
@@ -45,6 +46,8 @@ def main():
             continue
         if sel == "timeout":
             out = {"ok": False, "code": "TIMEOUT", "message": f"等待 {q.get('timeout_ms')} 毫秒后仍未满足条件：stub"}
+        elif sel == "fgchange":
+            out = {"ok": True, "action": q.get("action"), "method": "invoke", "foreground_changed": True}
         elif q.get("cmd") == "tree":
             out = {"ok": True, "nodes": [], "count": 0, "truncated": False}
         else:
