@@ -261,6 +261,7 @@ def test_t045_lost_and_service_down_never_completed(inst, sessions):
             assert row["unknown"] and row["state_text"] == "未知 / 等待重接" and "上次已知" in row["meta2"], row
             assert "完成" not in row["state_text"]
     assert "MCP 未知 / 等待重接" in d["stats"][-1], d["stats"]
+    assert d["detail"]["stats_stale"], "服务中断时统计前应显示「上次已知」"
     Z.save_artifact("stage5_t045_dump.json", d)
 
 
@@ -285,5 +286,22 @@ def test_ui_followup_url_mask_and_list_limit():
     assert r["ok"] and not bad, bad
     # 自检里不能再出现路径 / 查询参数 / 用户名密码
     blob = json.dumps([c["got"] for c in r["cases"]], ensure_ascii=False)
-    for secret in ("inbox", "id=42", "pw@", "secret.txt", "/a/b"):
+    for secret in ("inbox", "id=42", "pw@", "secret.txt", "/a/b", "8443", "token=", "/secret", "q=1", "/x?"):
         assert secret not in blob, secret
+    kinds = {c["kind"] for c in r["cases"]}
+    assert {"url", "browser_target", "diagnostics", "list_limit"} <= kinds, kinds
+
+
+# ---------------- UI 复审第 2 轮：窗口高 800 时时间线留在详情卡片内；字段顺序 ----------------
+@pytest.mark.parametrize("width", [1120, 1280])
+def test_ui_round2_timeline_visible_at_height_800(inst, sessions, width):
+    # 选「失败」会话：字段最多（含错误行），最容易把时间线挤出去
+    d = snapshot(inst, f"stage5_round2_{width}x800", f"--select-session={sessions['fail']}", width=width, height=800)
+    det = d["detail"]
+    assert det["timeline_height"] >= 90, {k: det[k] for k in ("timeline_height", "card_height", "compact", "thumb_col")}
+    if width < 1280:
+        assert det["compact"] and det["thumb_col"] == 0, det       # size-s：截图列收起，字段占满整行
+    labels = det["field_labels"]
+    assert labels.index("开始 / 结束") == labels.index("最后活动") + 1, labels
+    assert d["_fg_same"], "快照抢了焦点"
+    Z.save_artifact(f"stage5_round2_{width}x800_dump.json", d)

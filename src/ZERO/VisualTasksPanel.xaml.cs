@@ -135,12 +135,37 @@ public partial class VisualTasksPanel : UserControl
     {
         ListCol.Width = new GridLength(listCol);
         ListGap.Width = new GridLength(gap);
-        ThumbCol.Width = new GridLength(shotMin < 320 ? 200 : shotMin < 400 ? 240 : 300);
+        _thumbWidth = shotMin < 320 ? 200 : shotMin < 400 ? 240 : 300;
+        _sTier = listCol < 280;
+        Resources["VtMeta2Wrap"] = _sTier ? TextWrapping.NoWrap : TextWrapping.Wrap;     // size-s：列表第二行单行省略（悬停看全文）
+        Resources["VtMeta2Max"] = _sTier ? 22.0 : 66.0;
+        UpdateDetailLayout();
         double body = listCol < 280 ? 12.5 : listCol < 320 ? 13 : 13.5;
         Resources["VtBody"] = body;
         Resources["VtSmall"] = body - 1;
         Resources["VtTitle"] = body + 0.5;
         Resources["VtHead"] = body + 2.5;
+    }
+
+    double _thumbWidth = 240;
+    bool _sTier, _compactDetail;
+    /// <summary>详情卡片高度低于这个值时收起截图列（窗口高 800 时时间线不被挤出卡片）</summary>
+    public const double CompactDetailHeight = 420;
+
+    void DetailCard_SizeChanged(object s, SizeChangedEventArgs e) { if (e.HeightChanged) UpdateDetailLayout(); }
+
+    /// <summary>size-s 档或详情卡片高度 &lt; 420：截图列宽度为 0，字段占满整行，截图放到字段下方（同在可滚动区内）</summary>
+    void UpdateDetailLayout()
+    {
+        bool compact = _sTier || (DetailCard.ActualHeight > 0 && DetailCard.ActualHeight < CompactDetailHeight);
+        _compactDetail = compact;
+        ThumbCol.Width = new GridLength(compact ? 0 : _thumbWidth);
+        Grid.SetRow(ThumbPanel, compact ? 1 : 0);
+        Grid.SetColumn(ThumbPanel, compact ? 0 : 1);
+        ThumbPanel.Margin = compact ? new Thickness(0, 10, 0, 0) : new Thickness(0);
+        ThumbPanel.MaxWidth = compact ? 360 : double.PositiveInfinity;
+        ThumbPanel.HorizontalAlignment = compact ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
+        Fields.Margin = compact ? new Thickness(0) : new Thickness(0, 0, 14, 0);
     }
 
     internal static Geometry? IconOf(string key) => Application.Current?.TryFindResource(key) as Geometry ?? Application.Current?.TryFindResource("Icon.Info") as Geometry;
@@ -225,23 +250,31 @@ public partial class VisualTasksPanel : UserControl
             ? $"Helper {h.Helpers} · 浏览器实例 {h.Browsers} · MCP 正常（{h.AgeSeconds:0} 秒前心跳）"
             : s.Health is { } old ? $"Helper — · 浏览器实例 — · MCP 未知 / 等待重接（最后心跳 {VS.Fmt(old.Ts)}）"
             : "Helper — · 浏览器实例 — · MCP 未知 / 等待重接（没有心跳）";
-        // 文字一律深色，颜色只放在图标上
-        StatLostIcon.Stroke = (Brush)FindResource(st.Disconnected > 0 ? "Orange" : "TextTertiary");
+        // 文字一律深色，颜色只放在图标上；MCP 没有心跳时统计是「上次已知」的数，图标一律灰色
+        bool up = ServiceUp;
+        StatsStale.Visibility = up ? Visibility.Collapsed : Visibility.Visible;
+        Brush Ic(string key) => (Brush)FindResource(up ? key : "TextTertiary");
+        StatRunningIcon.Stroke = Ic("Accent");
+        StatObservingIcon.Stroke = Ic("Accent");
+        StatWaitingIcon.Stroke = Ic("Orange");
+        StatRecoveringIcon.Stroke = Ic("Orange");
+        StatDoneIcon.Stroke = Ic("Green");
+        StatLostIcon.Stroke = (Brush)FindResource(up && st.Disconnected > 0 ? "Orange" : "TextTertiary");
         StatRuntimeIcon.Data = IconOf(ServiceUp ? "Icon.Info" : "Icon.Warning");
         StatRuntimeIcon.Stroke = (Brush)FindResource(ServiceUp ? "Accent" : "Orange");
 
         if (s.Error != null) ShowBanner(s.Error, warn: true);
-        else if (s.Stopped) ShowBanner("紧急停止生效中：所有进行中的视觉任务已暂停，AI 不能继续操作。解除紧急停止后，需要在这里逐个「恢复」。", warn: true, icon: "Icon.Stop", color: "Red");
+        else if (s.Stopped) ShowBanner("紧急停止生效中：所有进行中的视觉任务已暂停，AI 不能继续操作。解除紧急停止后，需要在这里逐个「恢复」。", warn: true, icon: "Icon.Stop", color: "Red", bg: "DangerTintBg");
         else if (!s.Enabled) ShowBanner("视觉会话功能已关闭（visual_sessions.enabled = 0）：AI 走旧的界面操作流程，这里只显示历史记录。", warn: false);
         else if (!ServiceUp) ShowBanner("未知 / 等待重接：ZERO 的 MCP 服务当前没有心跳（可能已停止或正在重启）。下面是最后一次记录的状态，不代表任务已完成；服务恢复后会自动刷新。", warn: true);
         else Banner.Visibility = Visibility.Collapsed;
         ApplyList();
     }
 
-    void ShowBanner(string text, bool warn, string? icon = null, string? color = null)
+    void ShowBanner(string text, bool warn, string? icon = null, string? color = null, string? bg = null)
     {
         BannerText.Text = text;
-        Banner.Background = (Brush)FindResource(warn ? "WarnTintBg" : "InfoTintBg");
+        Banner.Background = (Brush)FindResource(bg ?? (warn ? "WarnTintBg" : "InfoTintBg"));
         BannerIcon.Data = IconOf(icon ?? (warn ? "Icon.Warning" : "Icon.Info"));
         BannerIcon.Stroke = (Brush)FindResource(color ?? (warn ? "Orange" : "Accent"));
         Banner.Visibility = Visibility.Visible;
@@ -450,20 +483,28 @@ public partial class VisualTasksPanel : UserControl
         if (Thumb.Source == null) ThumbHint.Text = "正在读取最近一次观察…";
     }
 
+    string _fieldsKey = "";
+    public int FieldsRebuilds { get; private set; }
+
+    /// <summary>字段区只在会话 revision、事件或最后活动（含「几秒前」文字、是否未知）变化时重建，定时刷新时其余情况不动</summary>
     void RebuildFields()
     {
-        Fields.Children.Clear(); Fields.RowDefinitions.Clear();
         var r = _detailRow;
+        var key = r == null ? "" : $"{r.Id}|{r.S.Revision}|{_events.Count}|{_maxSeq}|{r.S.LastContact}|{Ago(r.S.LastContact)}|{r.Unknown}";
+        if (key == _fieldsKey && (r == null || Fields.Children.Count > 0)) return;
+        _fieldsKey = key;
+        FieldsRebuilds++;
+        Fields.Children.Clear(); Fields.RowDefinitions.Clear();
         if (r == null) return;
         var s = r.S;
         Field("任务", s.Goal.Length > 0 ? s.Goal : "—");
         Field("目标", s.Target.Length > 0 ? s.Target : "—");
         Field("当前阶段", s.Phase.Length > 0 ? s.Phase : "—");
         Field("最后活动", $"{VS.Fmt(s.LastContact)}（{Ago(s.LastContact)}）" + (r.Unknown ? " · 当前状态未知" : ""));
+        Field("开始 / 结束", $"{VS.Fmt(s.StartedAt > 0 ? s.StartedAt : s.CreatedAt)} → {(s.FinishedAt > 0 ? VS.Fmt(s.FinishedAt) : "未结束")}");
         if (s.WaitReason.Length > 0) Field("等待原因", WaitText(s.WaitReason));
         Field("排队等待", s.QueueSeconds > 0 ? $"{s.QueueSeconds:0.#} 秒" : "无");
         Field("操作次数", $"{s.OpCount} 次 · 重试 {s.RetryCount} 次");
-        Field("开始 / 结束", $"{VS.Fmt(s.StartedAt > 0 ? s.StartedAt : s.CreatedAt)} → {(s.FinishedAt > 0 ? VS.Fmt(s.FinishedAt) : "未结束")}");
         Field("最近动作 / 验证", s.LastAction.Length > 0 ? $"{s.LastAction} → {Code(s.LastResultCode)}" : "还没有执行动作");
         if (s.LastErrorCode.Length > 0) Field("错误", $"{s.LastErrorCode}{(s.LastError.Length > 0 ? "：" + s.LastError : "")}", "Icon.Error");
         if (s.RecoveryStrategy.Length > 0 || s.State == "recovering") Field("恢复", (s.RecoveryStrategy.Length > 0 ? s.RecoveryStrategy : "等待 AI 重新观察") + $" · 已重试 {s.RetryCount} 次（有副作用的动作不会自动重放）");
@@ -682,7 +723,7 @@ public partial class VisualTasksPanel : UserControl
         try
         {
             Clipboard.SetText(VS.Diagnostics(s, _events, _obs));
-            ActionResult.Text = "诊断信息已复制（窗口标题已打码）";
+            ActionResult.Text = "诊断信息已复制（窗口标题和网址参数已隐藏）";
             ActionResult.Foreground = (Brush)FindResource("TextPrimary");
         }
         catch (Exception ex) { ActionResult.Text = "复制失败：" + ex.Message; }
@@ -790,6 +831,11 @@ public partial class VisualTasksPanel : UserControl
             selected = (SessionList.SelectedItem as Row)?.Id,
             detail = new { state = DetailState.Text, title = DetailTitle.Text, meta = DetailMeta.Text, thumb = Thumb.Source != null, thumb_meta = ThumbMeta.Text,
                            timeline = Timeline.Items.Count, timeline_title = TimelineTitle.Text,
+                           timeline_height = Math.Round(Timeline.ActualHeight, 1), card_height = Math.Round(DetailCard.ActualHeight, 1),
+                           compact = _compactDetail, thumb_col = ThumbCol.ActualWidth,
+                           field_labels = Fields.Children.OfType<TextBlock>().Where(f => Grid.GetColumn(f) == 0).Select(f => f.Text).ToList(),
+                           fields_rebuilds = FieldsRebuilds, stats_stale = StatsStale.Visibility == Visibility.Visible,
+                           banner_bg = (Banner.Background as SolidColorBrush)?.Color.ToString() ?? "",
                            timeline_head = _tl.Take(5).Select(t => new { t.Time, t.EventText, t.Reason, t.Trigger, icon_ok = t.Icon != null }),
                            buttons = new { pause = BtnPause.IsEnabled, resume = BtnResume.IsEnabled, cancel = BtnCancel.IsEnabled } },
             list_items = SessionList.Items.Count, list_realized = realized, timeline_realized = tlRealized, list_resets = ListResets,

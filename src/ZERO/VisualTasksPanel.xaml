@@ -10,6 +10,9 @@
         <sys:Double x:Key="VtSmall">12</sys:Double>
         <sys:Double x:Key="VtTitle">13.5</sys:Double>
         <sys:Double x:Key="VtHead">15.5</sys:Double>
+        <!-- 列表第二行信息：size-s 档单行省略（悬停看全文），其余档最多 3 行（ApplySizeTier 改写） -->
+        <TextWrapping x:Key="VtMeta2Wrap">Wrap</TextWrapping>
+        <sys:Double x:Key="VtMeta2Max">66</sys:Double>
 
         <!-- 状态图标：所有图标都按 24×24 网格原样绘制（Stretch=None），再整体缩放到 IconBox 大小，
              窄图标（暂停）不会被 Uniform 拉大，各状态图标视觉大小一致 -->
@@ -73,7 +76,8 @@
                     <TextBlock Text="{Binding Meta1}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0"
                                TextWrapping="Wrap" MaxHeight="66" TextTrimming="CharacterEllipsis"/>
                     <TextBlock Text="{Binding Meta2}" FontSize="{DynamicResource VtSmall}" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0"
-                               TextWrapping="Wrap" MaxHeight="66" TextTrimming="CharacterEllipsis"/>
+                               TextWrapping="{DynamicResource VtMeta2Wrap}" MaxHeight="{DynamicResource VtMeta2Max}" TextTrimming="CharacterEllipsis"
+                               ToolTip="{Binding Meta2}"/>
                     <StackPanel Orientation="Horizontal" Margin="0,3,0,0" Visibility="{Binding ErrorVisibility}">
                         <Viewbox Width="13" Height="13" Margin="0,1,4,0" VerticalAlignment="Top">
                             <Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Error}" Stroke="{StaticResource Red}"/>
@@ -95,23 +99,26 @@
 
         <!-- 顶部统计 -->
         <WrapPanel x:Name="StatsHost" Margin="0,0,0,4">
+            <!-- MCP 没有心跳时：统计是上一次读到的数，前面加「上次已知」，图标全部变灰 -->
+            <TextBlock x:Name="StatsStale" Text="上次已知：" FontSize="{DynamicResource VtBody}" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"
+                       VerticalAlignment="Center" Margin="0,0,8,8" Visibility="Collapsed"/>
             <Border Style="{StaticResource StatChip}"><StackPanel Orientation="Horizontal">
-                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Play}" Stroke="{StaticResource Accent}"/></Viewbox>
+                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path x:Name="StatRunningIcon" Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Play}" Stroke="{StaticResource Accent}"/></Viewbox>
                 <TextBlock x:Name="StatRunning" Style="{StaticResource StatText}" Text="运行 0"/></StackPanel></Border>
             <Border Style="{StaticResource StatChip}"><StackPanel Orientation="Horizontal">
-                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Eye}" Stroke="{StaticResource Accent}"/></Viewbox>
+                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path x:Name="StatObservingIcon" Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Eye}" Stroke="{StaticResource Accent}"/></Viewbox>
                 <TextBlock x:Name="StatObserving" Style="{StaticResource StatText}" Text="观察 0"/></StackPanel></Border>
             <Border Style="{StaticResource StatChip}"><StackPanel Orientation="Horizontal">
-                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Hand}" Stroke="{StaticResource Orange}"/></Viewbox>
+                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path x:Name="StatWaitingIcon" Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Hand}" Stroke="{StaticResource Orange}"/></Viewbox>
                 <TextBlock x:Name="StatWaiting" Style="{StaticResource StatText}" Text="等待 0"/></StackPanel></Border>
             <Border Style="{StaticResource StatChip}"><StackPanel Orientation="Horizontal">
-                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Refresh}" Stroke="{StaticResource Orange}"/></Viewbox>
+                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path x:Name="StatRecoveringIcon" Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Refresh}" Stroke="{StaticResource Orange}"/></Viewbox>
                 <TextBlock x:Name="StatRecovering" Style="{StaticResource StatText}" Text="恢复 0"/></StackPanel></Border>
             <Border Style="{StaticResource StatChip}"><StackPanel Orientation="Horizontal">
                 <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path x:Name="StatLostIcon" Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Warning}" Stroke="{StaticResource TextTertiary}"/></Viewbox>
                 <TextBlock x:Name="StatLost" Style="{StaticResource StatText}" Text="疑似失联 0"/></StackPanel></Border>
             <Border Style="{StaticResource StatChip}"><StackPanel Orientation="Horizontal">
-                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Check}" Stroke="{StaticResource Green}"/></Viewbox>
+                <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path x:Name="StatDoneIcon" Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Check}" Stroke="{StaticResource Green}"/></Viewbox>
                 <TextBlock x:Name="StatDone" Style="{StaticResource StatText}" Text="完成 0"/></StackPanel></Border>
             <Border Style="{StaticResource StatChip}" Background="{StaticResource InfoTintBg}"><StackPanel Orientation="Horizontal">
                 <Viewbox Width="14" Height="14" Margin="0,0,6,0"><Path x:Name="StatRuntimeIcon" Style="{StaticResource StateIcon24}" Data="{StaticResource Icon.Info}" Stroke="{StaticResource Accent}"/></Viewbox>
@@ -161,14 +168,16 @@
             </Border>
 
             <!-- 详情 -->
-            <Border Grid.Column="2" Style="{StaticResource Card}" Padding="18,14,16,14">
+            <Border x:Name="DetailCard" Grid.Column="2" Style="{StaticResource Card}" Padding="18,14,16,14" SizeChanged="DetailCard_SizeChanged">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="3*" MinHeight="150"/>
+                        <!-- 窗口高 800 时卡片只有约 420–520：两块的最小高度合计不能超过卡片，否则时间线被挤出卡片。
+                             时间线行 = 列标题（约 22）+ 列表，最小 112 保证列表本身至少 90 -->
+                        <RowDefinition Height="3*" MinHeight="90"/>
                         <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="2*" MinHeight="110"/>
+                        <RowDefinition Height="2*" MinHeight="112"/>
                     </Grid.RowDefinitions>
                     <StackPanel>
                         <StackPanel Orientation="Horizontal">
@@ -220,6 +229,11 @@
                     </WrapPanel>
                     <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                         <Grid x:Name="DetailBody">
+                            <!-- 卡片高度不足 420 或 size-s 档：截图列收起，字段占满整行，截图移到字段下方（UpdateDetailLayout） -->
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition x:Name="ThumbCol" Width="260"/>
@@ -230,7 +244,7 @@
                                     <ColumnDefinition Width="*"/>
                                 </Grid.ColumnDefinitions>
                             </Grid>
-                            <StackPanel Grid.Column="1">
+                            <StackPanel x:Name="ThumbPanel" Grid.Column="1">
                                 <Border Background="{DynamicResource ShotPaneBg}" CornerRadius="12" MinHeight="150" ClipToBounds="True">
                                     <Grid>
                                         <Image x:Name="Thumb" Stretch="Uniform" MaxHeight="220" RenderOptions.BitmapScalingMode="HighQuality" Margin="4"/>
