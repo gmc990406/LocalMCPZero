@@ -84,6 +84,12 @@ def _pi(k: str, dflt: int = 0) -> int:
     return v if v else dflt
 
 
+def _fg_policy() -> str:
+    """visual.foreground_changed_policy：report（默认，只报告不判失败）/ fail（判失败并转等待用户）。待用户决定后可直接改策略值"""
+    v = str(_pol().get("visual.foreground_changed_policy", "report") or "report").strip().lower()
+    return "fail" if v == "fail" else "report"
+
+
 def _pf(k: str, dflt: float = 0.0) -> float:
     G = NS.get("G")
     v = G.pfloat(_pol(), k) if G else 0.0
@@ -960,6 +966,15 @@ def visual_step(visual_session_id: str, action: str, selector: str = "", value: 
                         raise
                 UI._audit("visual_step", UI._short(win) + (f" · {sel}" if sel else ""), act, True,
                           f"vs-{sid[:8]} " + (f"{len(value)} 个字符" if act in ("type", "set_value") else (value or "")[:80]))
+                if isinstance(res, dict) and res.get("foreground_changed"):
+                    # 动作执行后目标窗口变成了前台（Helper 对比动作前后的前台窗口）。默认只如实报告；
+                    # 策略 visual.foreground_changed_policy=fail 时本步按失败处理并转为等待用户（动作已发生，不重放）
+                    base["foreground_changed"] = True
+                    UI._audit("visual_step", UI._short(win), act, True, f"vs-{sid[:8]} foreground_changed=true policy={_fg_policy()}")
+                    if _fg_policy() == "fail":
+                        raise _err("FOREGROUND_CHANGED", "动作已执行，但目标窗口被带到了前台（策略 visual.foreground_changed_policy=fail），"
+                                   "本步按失败处理，会话转为等待用户确认；动作不会重放", None, False, sid, "waiting_user",
+                                   dispatched=True, foreground_changed=True)
             else:
                 _bind_browser(sid, "")
                 with UI._BLOCK:
@@ -982,7 +997,8 @@ def visual_step(visual_session_id: str, action: str, selector: str = "", value: 
             to, why = _after_failure(r, err.code)
             step = dict(base, ok=False, code=err.code, outcome_unknown=unknown, replayed=False)
             wr = ("重试次数已用完（RETRY_EXHAUSTED），请用户检查界面" if why == "RETRY_EXHAUSTED" else
-                  "该控件没有后台操作方式，需要用户处理" if err.code == "BACKGROUND_INPUT_UNSUPPORTED" else None)
+                  "该控件没有后台操作方式，需要用户处理" if err.code == "BACKGROUND_INPUT_UNSUPPORTED" else
+                  "动作执行时目标窗口被带到了前台，请用户确认界面状态" if err.code == "FOREGROUND_CHANGED" else None)
             _fail_state(sid, to, err.code, err.message, who, act, meta=_record_step(meta, step), wait_reason=wr, bump_retry=True)
             UI._audit("visual_step", sel, act, False, NS["scrub"](f"vs-{sid[:8]} {err.code} {err.message} trace={err.trace_id}"))
             err.audited = True
@@ -994,6 +1010,8 @@ def visual_step(visual_session_id: str, action: str, selector: str = "", value: 
                 err.next_actions = ["重试次数已用完：会话已转为等待用户，请向用户说明情况"]
             elif unknown:
                 err.next_actions = ["动作结果未知：先 visual_observe 确认界面，不要直接重复有副作用的动作"]
+            elif err.code == "FOREGROUND_CHANGED":
+                err.next_actions = ["动作已执行，不要重复；目标窗口被带到了前台，会话已转为等待用户：向用户说明后由用户确认，再 visual_resume"]
             elif err.code == "BACKGROUND_INPUT_UNSUPPORTED":
                 err.next_actions = ["该控件没有后台操作方式，会话已转为等待用户；请用户操作或换用其他控件"]
             else:
@@ -1055,10 +1073,12 @@ def visual_step(visual_session_id: str, action: str, selector: str = "", value: 
                         else ["visual_observe 重新观察后再决定是否重试（有副作用的动作先确认没有重复提交）"]),
                        not exhausted, sid, r2["state"], expected=expected[:200], actual=step["actual"], dispatched=True, verified=False,
                        retry_count=r2["retry_count"], max_retries=_pi("visual.max_retries", 3), step_id=step["step_id"])
-        out = {"ok": True, "dispatched": True, "verified": bool(exp), "verification": verification if exp else "not_performed",
+        out = {"ok": True, "dispatched": True, "verified": bool(exp), "foreground_changed": bool(base.get("foreground_changed")), "verification": verification if exp else "not_performed",
                "result": res, "step_id": step["step_id"], "relocated_selector": relocated or None, "session": public(r2),
                "next_actions": (["继续 visual_step，或全部验收点完成后 visual_finish(outcome='completed')"] if exp else
                                 ["动作只是已投递：用 expected 或 visual_observe 验证结果后再继续"])}
+        if base.get("foreground_changed"):
+            out["foreground_notice"] = "动作执行后目标窗口成了前台窗口（已如实记录；策略 visual.foreground_changed_policy=report）"
         if r2["state"] not in ("observing",):
             out["notice"] = f"执行期间会话已变为「{STATE_TEXT[r2['state']]}」，后续动作不会执行"
         return _j(out)
@@ -1068,7 +1088,7 @@ def visual_step(visual_session_id: str, action: str, selector: str = "", value: 
 def _after_failure(r, code: str) -> tuple:
     if code == "EMERGENCY_STOP":
         return "paused", ""
-    if code in ("BACKGROUND_INPUT_UNSUPPORTED", "WAITING_FOR_FOREGROUND", "DESKTOP_UNAVAILABLE", "SENSITIVE_FIELD", "URL_BLOCKED"):
+    if code in ("BACKGROUND_INPUT_UNSUPPORTED", "WAITING_FOR_FOREGROUND", "FOREGROUND_CHANGED", "DESKTOP_UNAVAILABLE", "SENSITIVE_FIELD", "URL_BLOCKED"):
         return "waiting_user", "NEEDS_USER"
     if (r["retry_count"] or 0) + 1 >= _pi("visual.max_retries", 3):
         return "waiting_user", "RETRY_EXHAUSTED"
@@ -1298,7 +1318,7 @@ def sweep(log=lambda m: None) -> dict:
         return out
     t = _now()
     idle = _pf("visual.freshness.idle_seconds", 120)
-    hours = _pf("visual.retention.abandoned_hours", 24)
+    hours = _pf("visual.retention.abandoned_hours", 24)       # 默认值「待用户确认」（需求 §9.2-6 建议 24 小时），可在策略中修改
     stop = G.pbool(pol, "ui.stop")
     with G.tx(db) as c:
         rows = c.execute("SELECT id, kind, state, heartbeat_at, activity_at, created_at, updated_at FROM visual_sessions WHERE mode=?"
@@ -1363,7 +1383,7 @@ def prune() -> int:
     """截图保留：超过 visual.retention.screenshot_days 天，或总量超过 screenshot_max_mb 时删除最旧的截图文件
     （waiting_user / suspected_disconnected 会话的证据不删；观察记录保留，只标记 pruned_at）"""
     G, db = _gdb()
-    days = _pf("visual.retention.screenshot_days", 7)
+    days = _pf("visual.retention.screenshot_days", 7)          # 默认 7 天 / 1GB「待用户确认」，可在策略中修改
     cap = _pf("visual.retention.screenshot_max_mb", 1024) * 1024 * 1024
     root = UI._cap_dir().resolve()
     t = _now()

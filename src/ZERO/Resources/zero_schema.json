@@ -120,6 +120,11 @@
     "visual.retention.screenshot_days": "7",
     "visual.retention.screenshot_max_mb": "1024",
     "task.expiry_grace_minutes": "30",
-    "task.expiry_sweep_seconds": "30"
+    "task.expiry_sweep_seconds": "30",
+    "visual.foreground_changed_policy": "report",
+    "pool.caps": "",
+    "pool.queue_per_session": "8",
+    "pool.queue_total": "120",
+    "pool.wait_seconds": "20"
   }
 }
