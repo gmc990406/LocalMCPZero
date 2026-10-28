@@ -142,13 +142,26 @@ public partial class App : Application
         {
             var urlCases = new (string input, string want)[]
             {
-                ("打开 https://user:pw@mail.example.com:8443/inbox?id=42#msg 看看", "打开 https://mail.example.com:8443/… 看看"),
-                ("浏览器 · http://intranet.local/a/b/c…", "浏览器 · http://intranet.local/…"),
+                ("打开 https://user:pw@mail.example.com:8443/inbox?id=42#msg 看看", "打开 https://mail.example.com 看看"),
+                ("浏览器 · http://intranet.local/a/b/c…", "浏览器 · http://intranet.local"),
                 ("目标 HTTPS://Example.org", "目标 https://Example.org"),
-                ("file:///C:/Users/x/secret.txt", "file:///…"),
+                ("file:///C:/Users/x/secret.txt", "file://…"),
+                ("错误：导航到 https://shop.example.cn/cart?token=abc，页面没有响应", "错误：导航到 https://shop.example.cn，页面没有响应"),
                 ("没有网址的文本", "没有网址的文本"),
             };
             var cases = urlCases.Select(u => { var got = Services.VisualSessionStore.MaskUrls(u.input); return new { kind = "url", u.input, want = u.want, got, ok = got == u.want }; }).ToList<object>();
+            foreach (var (inp, want) in new[] { ("浏览器 · https://user:pw@a.example.com:8443/x?q=1", "浏览器 · a.example.com"), ("浏览器 · http://intranet.local/a/b/c…", "浏览器 · intranet.local") })
+            {
+                var got = Services.VisualSessionStore.BrowserTargetText(inp);
+                cases.Add(new { kind = "browser_target", input = inp, want, got, ok = got == want });
+            }
+            // 整段诊断：任务、错误、事件行里的网址都只剩协议+主机，浏览器目标只剩主机
+            {
+                var diag = Services.VisualSessionStore.DiagnosticsSelfTest();
+                bool ok = !diag.Contains("token=", StringComparison.Ordinal) && !diag.Contains("/secret", StringComparison.Ordinal) && !diag.Contains("q=1", StringComparison.Ordinal)
+                          && !diag.Contains("8443", StringComparison.Ordinal) && diag.Contains("目标：浏览器 · a.example.com", StringComparison.Ordinal);
+                cases.Add(new { kind = "diagnostics", input = "Goal / LastError / 事件行", want = "无路径和参数", got = diag, ok });
+            }
             foreach (var (lim, want) in new[] { (1, 50), (49, 50), (50, 50), (500, 500), (5000, 5000), (9999, 5000) })
             {
                 var got = Services.VisualSessionStore.ClampListLimit(lim);

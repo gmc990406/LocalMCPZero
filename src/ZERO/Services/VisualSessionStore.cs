@@ -386,16 +386,16 @@ public static class VisualSessionStore
         string Mask(string text) => MaskUrls(s.TargetTitle.Length > 0 ? text.Replace(s.TargetTitle, MaskedTitle(s.TargetTitle), StringComparison.Ordinal)
                                                               .Replace(Short(s.TargetTitle, 40), MaskedTitle(s.TargetTitle), StringComparison.Ordinal) : text);
         var target = s.TargetProcess.Length > 0 && s.TargetProcess != "browser"
-            ? s.TargetProcess + (s.TargetTitle.Length > 0 ? "「" + MaskedTitle(s.TargetTitle) + "」" : "") : Mask(s.Target);
+            ? s.TargetProcess + (s.TargetTitle.Length > 0 ? "「" + MaskedTitle(s.TargetTitle) + "」" : "") : BrowserTargetText(Mask(s.Target));
         var lines = new List<string>
         {
             $"视觉会话 {s.Label}（{s.Id}）· 模式 {s.Mode} · 类型 {s.Kind}",
             $"状态：{StateText(s.State)}（{s.State}）· revision {s.Revision} · 阶段 {Mask(s.Phase)}",
             $"目标：{target} · 任务：{Mask(s.Goal)}",
             $"AI：{s.Who} · 关联治理任务：{(s.TaskId.Length > 0 ? s.TaskId : "无")}",
-            $"操作 {s.OpCount} 次 · 重试 {s.RetryCount} · 最后动作 {s.LastAction} → {s.LastResultCode}",
+            $"操作 {s.OpCount} 次 · 重试 {s.RetryCount} · 最后动作 {Mask(s.LastAction)} → {s.LastResultCode}",
             Mask($"错误：{s.LastErrorCode} {s.LastError}".TrimEnd()),
-            $"等待原因：{s.WaitReason} · 恢复策略：{s.RecoveryStrategy}",
+            $"等待原因：{s.WaitReason} · 恢复策略：{Mask(s.RecoveryStrategy)}",
             $"创建 {Fmt(s.CreatedAt)} · 开始 {Fmt(s.StartedAt)} · 最后活动 {Fmt(s.LastContact)} · 结束 {Fmt(s.FinishedAt)}",
         };
         if (obs != null)
@@ -406,12 +406,32 @@ public static class VisualSessionStore
     }
 
     static readonly System.Text.RegularExpressions.Regex UrlRx = new(
-        @"\b([A-Za-z][A-Za-z0-9+.\-]{1,15})://(?:[^\s/?#@「」<>""']*@)?([^\s/?#@「」<>""'…]*)([^\s「」<>""']*)",
+        @"\b([A-Za-z][A-Za-z0-9+.\-]{1,15})://(?:[^\s/?#@「」<>""']*@)?([^\s/?#@:「」<>""'…，。；、（）！？]*)([^\s「」<>""'，。；、（）！？]*)",
         System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
-    /// <summary>网址打码：只保留「协议://主机[:端口]」，后面的路径 / 查询 / 片段换成「/…」，用户名密码去掉</summary>
+    /// <summary>网址打码（http / https 及其他「协议://」形式）：只保留「协议://主机」，用户名密码、端口、路径、查询参数、片段全部去掉；
+    /// 没有主机的（如 file:///）写成「协议://…」。复制诊断里的任务、阶段、错误、最后动作、恢复策略和每条事件都经过这里</summary>
     public static string MaskUrls(string text) => string.IsNullOrEmpty(text) ? text ?? "" :
-        UrlRx.Replace(text, m => m.Groups[1].Value.ToLowerInvariant() + "://" + m.Groups[2].Value + (m.Groups[3].Value.Length > 0 ? "/…" : ""));
+        UrlRx.Replace(text, m => m.Groups[1].Value.ToLowerInvariant() + "://" + (m.Groups[2].Value.Length > 0 ? m.Groups[2].Value : "…"));
+
+    /// <summary>浏览器目标只输出主机名（「浏览器 · example.com」）；找不到网址时原样返回（已打码的文本）</summary>
+    public static string BrowserTargetText(string target)
+    {
+        var m = UrlRx.Match(target ?? "");
+        if (!m.Success) return target ?? "";
+        var host = m.Groups[2].Value.Length > 0 ? m.Groups[2].Value : "（无主机）";
+        return target!.StartsWith("浏览器", StringComparison.Ordinal) ? "浏览器 · " + host : UrlRx.Replace(target, mm => mm.Groups[2].Value.Length > 0 ? mm.Groups[2].Value : "…");
+    }
+
+    /// <summary>自检用：构造一个带网址的浏览器会话，返回整段复制诊断文本（任务、错误、最后动作、事件行都含网址）</summary>
+    public static string DiagnosticsSelfTest()
+    {
+        var s = new VisualSession("selftest0001", "full", "failed", 7, "browser", "打开 https://user:pw@a.example.com:8443/secret/report?q=1 并导出", "", "导航",
+            "selftest", "", "浏览器 · https://user:pw@a.example.com:8443/x?q=1", "browser", 3, 1, "navigate https://a.example.com/secret/p?q=1", "FAILED",
+            "NAVIGATION_FAILED", "打开 https://shop.example.cn/cart?token=abc 超时", "", 0, 1, 1, 2, 3, 2, 2, "", "failed", "重新打开 https://a.example.com/secret", "");
+        var ev = new VisualEvent(5, 2, "navigate", "acting", "failed", "访问 https://a.example.com:8443/secret/x?q=1 失败", "ai", "ai", "selftest", 7, "", "t1");
+        return Diagnostics(s, new[] { ev }, null);
+    }
 
     /// <summary>窗口标题打码：只保留长度信息</summary>
     public static string MaskedTitle(string title) => $"窗口标题已隐藏（{title.Length} 字）";
