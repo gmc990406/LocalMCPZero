@@ -36,6 +36,11 @@
                     </StackPanel>
                 </Grid>
 
+                <StackPanel x:Name="InputWrap" Margin="54,14,0,0" Visibility="Collapsed">
+                    <TextBlock x:Name="InputLabel" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
+                    <TextBox x:Name="InputBox" Style="{StaticResource EditBox}" MaxLength="7"/>
+                </StackPanel>
+
                 <Border x:Name="NoteBox" Margin="54,14,0,0" CornerRadius="8" Padding="12,10" BorderThickness="1" Visibility="Collapsed">
                     <Grid>
                         <Grid.ColumnDefinitions>

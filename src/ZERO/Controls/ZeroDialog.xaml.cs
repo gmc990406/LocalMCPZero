@@ -12,7 +12,8 @@ public enum DialogKind { Info, Question, Warning, Danger, Error }
 
 /// <summary>对话框内容。Cancel 为 null 时只显示一个按钮；Note 为醒目的提示框（可选）。</summary>
 public sealed record DialogSpec(string Title, string Message, DialogKind Kind = DialogKind.Info,
-                                string Ok = "确定", string? Cancel = "取消", string? Note = null);
+                                string Ok = "确定", string? Cancel = "取消", string? Note = null,
+                                string? InputLabel = null, string InputValue = "");
 
 /// <summary>与 ZERO 界面风格一致的对话框，用来替代系统 MessageBox。</summary>
 public partial class ZeroDialog : Window
@@ -46,6 +47,13 @@ public partial class ZeroDialog : Window
         if (spec.Kind is DialogKind.Danger or DialogKind.Error)
             BtnOk.Background = (Brush)FindResource("Red");
 
+        if (!string.IsNullOrEmpty(spec.InputLabel))
+        {
+            InputWrap.Visibility = Visibility.Visible;
+            InputLabel.Text = spec.InputLabel;
+            InputBox.Text = spec.InputValue ?? "";
+        }
+
         if (!string.IsNullOrEmpty(spec.Note))
         {
             bool red = spec.Kind is DialogKind.Danger or DialogKind.Error;
@@ -61,7 +69,8 @@ public partial class ZeroDialog : Window
         Loaded += (_, _) =>
         {
             // 危险操作默认聚焦「取消」，避免误按回车
-            (DefaultIsCancel ? BtnCancel : BtnOk).Focus();
+            if (InputWrap.Visibility == Visibility.Visible) InputBox.Focus();
+            else (DefaultIsCancel ? BtnCancel : BtnOk).Focus();
             Animate(true, null);
         };
     }
@@ -70,8 +79,14 @@ public partial class ZeroDialog : Window
 
     static Color Rgb(int v) => Color.FromRgb((byte)(v >> 16), (byte)(v >> 8), (byte)v);
 
+    string _input = "";
+    public string InputResult => _input;
+
     /// <summary>显示对话框。返回 true 表示点击了主按钮。</summary>
-    public static bool Show(Window? owner, DialogSpec spec)
+    public static bool Show(Window? owner, DialogSpec spec) => Show(owner, spec, out _);
+
+    /// <summary>带输入框时，input 是确认前文本框里的内容。取消时不使用它。</summary>
+    public static bool Show(Window? owner, DialogSpec spec, out string input)
     {
         var d = new ZeroDialog(spec);
         if (owner != null && owner.IsVisible && owner.WindowState != WindowState.Minimized
@@ -97,7 +112,9 @@ public partial class ZeroDialog : Window
             d.ShowInTaskbar = true;
             d.Card.MouseLeftButtonDown += (_, e) => { if (e.ButtonState == MouseButtonState.Pressed) d.DragMove(); };
         }
-        return d.ShowDialog() == true;
+        bool ok = d.ShowDialog() == true;
+        input = d.InputResult;
+        return ok;
     }
 
     void OnKey(object s, KeyEventArgs e)
@@ -118,6 +135,7 @@ public partial class ZeroDialog : Window
     {
         if (_closing) return;
         _closing = true;
+        _input = InputBox?.Text ?? "";
         Animate(false, () => DialogResult = result);
     }
 

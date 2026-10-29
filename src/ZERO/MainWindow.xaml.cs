@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -21,6 +22,8 @@ public partial class MainWindow : Window, IServiceHost
     readonly AppSettings _settings = AppSettings.Load();
     readonly EnvironmentSetup _env = new();
     bool _autoStarted;
+    bool _clientsReady;
+    DispatcherTimer? _clientsTimer;
     readonly ManagedProcess _server = new();
     readonly ManagedProcess _tunnel = new();
     Forms.NotifyIcon? _tray;
@@ -65,9 +68,10 @@ public partial class MainWindow : Window, IServiceHost
             {
                 // 快照 / 调试进程：不建托盘、不跑历史与日志清理；只有指定了隔离治理库（ZERO_GOV_DB）才读治理数据
                 if (Environment.GetEnvironmentVariable("ZERO_GOV_DB") is { Length: > 0 }) InitGovernance();
+                LoadClientsCard();
                 StartSnapshotIfRequested(); ApplySizeTier(); return;
             }
-            InitTray(); StartMaintenanceTimers(); InitGovernance(); StartSnapshotIfRequested();
+            InitTray(); StartMaintenanceTimers(); InitGovernance(); LoadClientsCard(); StartSnapshotIfRequested();
             await RunSetupAsync();
         };
     }
@@ -1176,7 +1180,7 @@ public partial class MainWindow : Window, IServiceHost
 
     void LayoutOverview(string tier, double gap)
     {
-        if (OvLayout == null || OvStatus == null || OvMode == null || OvConn == null || OvLogs == null) return;
+        if (OvLayout == null || OvStatus == null || OvMode == null || OvConn == null || OvLogs == null || OvClients == null) return;
         OvLayout.RowDefinitions.Clear();
         OvLayout.ColumnDefinitions.Clear();
 
@@ -1197,16 +1201,20 @@ public partial class MainWindow : Window, IServiceHost
         {
             // status | status
             // mode   | conn
+            // clients| clients
             // logs   | logs   (logs internal: 2 columns)
             OvLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             OvLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             Place(OvStatus, 0, 0, 1, 2, new Thickness(0));
             Place(OvMode, 1, 0, 1, 1, new Thickness(0, gap, gap / 2, 0));
             Place(OvConn, 1, 1, 1, 1, new Thickness(gap / 2, gap, 0, 0));
-            Place(OvLogs, 2, 0, 1, 2, new Thickness(0, gap, 0, 0));
+            Place(OvClients, 2, 0, 1, 2, new Thickness(0, gap, 0, 0));
+            Place(OvLogs, 3, 0, 1, 2, new Thickness(0, gap, 0, 0));
+            OvClients.MaxHeight = 200;
             OvLogs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             OvLogs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(gap) });
             OvLogs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1237,10 +1245,13 @@ public partial class MainWindow : Window, IServiceHost
                 OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
                 OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             }
+            OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             Place(OvStatus, 0, 0, 1, 2, new Thickness(0));
             Place(OvMode, 1, 0, 1, 1, new Thickness(0, gap, gap / 2, 0));
             Place(OvConn, 2, 0, 1, 1, new Thickness(0, gap, gap / 2, 0));
             Place(OvLogs, 1, 1, 2, 1, new Thickness(gap / 2, gap, 0, 0));
+            Place(OvClients, 3, 0, 1, 2, new Thickness(0, gap, 0, 0));
+            OvClients.MaxHeight = tier == "size-l" ? 220 : 190;
             OvLogs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             OvLogs.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             OvLogs.RowDefinitions.Add(new RowDefinition { Height = new GridLength(gap) });
@@ -1481,10 +1492,154 @@ public partial class MainWindow : Window, IServiceHost
         Application.Current.Shutdown();
     }
 
+    void LoadClientsCard()
+    {
+        int seconds = 0;
+        try { seconds = ClientsStore.AutoRefreshSeconds(); }
+        catch (Exception ex) { AppLog.Error("已接入", ex); }
+        _clientsReady = false;
+        ClientsAuto.IsChecked = seconds >= 10;
+        _clientsReady = true;
+        if (seconds >= 10) ArmClientsTimer(seconds);
+        else _clientsTimer?.Stop();
+        ReloadClients();
+    }
+
+    void ClientsRefresh_Click(object sender, RoutedEventArgs e) => ReloadClients();
+
+    void ClientsAuto_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_clientsReady) return;
+        if (ClientsAuto.IsChecked == true)
+        {
+            bool ok = ZeroDialog.Show(this, new DialogSpec(
+                "定时刷新", "设置自动刷新间隔。点「确认」后才会生效。", DialogKind.Question,
+                "确认", "取消", InputLabel: "间隔（秒）", InputValue: "30"), out string text);
+            if (!ok || !int.TryParse((text ?? "").Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int sec)
+                || sec < 10 || sec > 604800)
+            {
+                _clientsReady = false;
+                ClientsAuto.IsChecked = false;
+                _clientsReady = true;
+                if (ok)
+                    ZeroDialog.Show(this, new DialogSpec("定时刷新", "间隔须在 10 到 604800 秒之间，未生效。", DialogKind.Warning, "好", null));
+                return;
+            }
+            try { ClientsStore.SetAutoRefreshSeconds(sec); }
+            catch (Exception ex)
+            {
+                AppLog.Error("已接入", ex);
+                _clientsReady = false;
+                ClientsAuto.IsChecked = false;
+                _clientsReady = true;
+                return;
+            }
+            ArmClientsTimer(sec);
+            ReloadClients();
+            return;
+        }
+        _clientsTimer?.Stop();
+        try { ClientsStore.SetAutoRefreshSeconds(0); }
+        catch (Exception ex) { AppLog.Error("已接入", ex); }
+    }
+
+    void ArmClientsTimer(int seconds)
+    {
+        _clientsTimer ??= new DispatcherTimer();
+        _clientsTimer.Stop();
+        _clientsTimer.Interval = TimeSpan.FromSeconds(Math.Max(10, seconds));
+        _clientsTimer.Tick -= ClientsTimer_Tick;
+        _clientsTimer.Tick += ClientsTimer_Tick;
+        _clientsTimer.Start();
+    }
+
+    void ClientsTimer_Tick(object? sender, EventArgs e) => ReloadClients();
+
+    void ReloadClients()
+    {
+        string? selected = (ClientsList.SelectedItem as ClientLine)?.Key;
+        List<McpClientRow> rows;
+        try { rows = ClientsStore.List().ToList(); }
+        catch (Exception ex)
+        {
+            AppLog.Error("已接入", ex);
+            rows = new List<McpClientRow>();
+        }
+        var lines = rows.Select(ClientLine.From).ToList();
+        ClientsList.ItemsSource = lines;
+        bool any = lines.Count > 0;
+        ClientsList.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
+        ClientsEmpty.Visibility = any ? Visibility.Collapsed : Visibility.Visible;
+        ClientLine? keep = selected == null ? null : lines.FirstOrDefault(x => x.Key == selected);
+        if (keep != null) ClientsList.SelectedItem = keep;
+        else ShowClientCalls(null);
+    }
+
+    void ClientsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        => ShowClientCalls(ClientsList.SelectedItem as ClientLine);
+
+    void ShowClientCalls(ClientLine? line)
+    {
+        if (line == null)
+        {
+            ClientCalls.ItemsSource = null;
+            ClientCalls.Visibility = Visibility.Collapsed;
+            return;
+        }
+        List<McpCallRow> calls;
+        try { calls = ClientsStore.RecentCalls(line.Key, 20).ToList(); }
+        catch (Exception ex)
+        {
+            AppLog.Error("已接入", ex);
+            calls = new List<McpCallRow>();
+        }
+        if (calls.Count == 0)
+        {
+            ClientCalls.ItemsSource = new[] { new CallLine { Tool = "最近没有调用记录", When = "" } };
+        }
+        else
+        {
+            ClientCalls.ItemsSource = calls.Select(c => new CallLine
+            {
+                Tool = c.Tool,
+                When = c.At.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+            }).ToList();
+        }
+        ClientCalls.Visibility = Visibility.Visible;
+    }
+
     public void SaveSnapshot(string path)
     {
         // 截整个圆角壳（含阴影外边距）；先铺窗口底色，四周不留透明区域
         var root = (FrameworkElement)Content;
         VisionWindow.SaveOpaquePng(root, (int)ActualWidth, (int)ActualHeight, (Brush)FindResource("WindowBg"), path);
     }
+}
+
+sealed class ClientLine
+{
+    public string Key { get; init; } = "";
+    public string Title { get; init; } = "";
+    public string Detail { get; init; } = "";
+
+    public static ClientLine From(McpClientRow row)
+    {
+        string title = string.Join(" ", new[] { row.Name, row.Version }.Where(s => !string.IsNullOrWhiteSpace(s)));
+        if (title.Length == 0) title = "未知客户端";
+        string first = row.FirstSeen.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        string last = row.LastSeen.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        string session = row.InSession ? "联调中" : "未在联调";
+        return new ClientLine
+        {
+            Key = row.Key,
+            Title = title,
+            Detail = $"{row.Kind} · {row.Access} · 首次 {first} · 最近 {last} · {row.Calls} 次 · {row.Status} · {session}",
+        };
+    }
+}
+
+sealed class CallLine
+{
+    public string Tool { get; init; } = "";
+    public string When { get; init; } = "";
 }

@@ -2351,6 +2351,15 @@ except Exception as _e:
     LT = None
     log(f"联调模块不可用：{_e}")
 
+# ---------------- 已接入客户端（只记名称/工具名/时间，不记参数），见 zero_clients.py ----------------
+ZC = None
+try:
+    import zero_clients as ZC
+    ZC.register(mcp, globals())
+except Exception as _e:
+    ZC = None
+    log(f"已接入列表模块不可用：{_e}")
+
 
 def _sweeper():
     """后台巡检（与 14 天治理周期无关）：视觉会话心跳/遗弃/紧急停止/截图保留，每 5 秒；
@@ -2364,6 +2373,9 @@ def _sweeper():
         with contextlib.suppress(Exception):
             if LT is not None:
                 LT.sweep(log)
+        with contextlib.suppress(Exception):
+            if ZC is not None:
+                ZC.sweep(log)
         with contextlib.suppress(Exception):
             if G and GOV_DB:
                 every = G.pfloat(_policy(), "task.expiry_sweep_seconds") or 30
@@ -2488,11 +2500,15 @@ def with_auth(app):
         info = {"ua": ua, "sid": sid if sid.startswith(SID_PREFIX) else "", "call": None,
                 "recorded": False, "up": f"openai:{up}" if up else "",
                 "zero_conv": "zero:" + custom if custom else "", "req_id": uuid.uuid4().hex}
+        peer_host = (scope.get("client") or ("", 0))[0]
+        info["peer"] = peer_host if isinstance(peer_host, str) else str(peer_host or "")
+        info["cf_connecting_ip"] = bool(headers.get(b"cf-connecting-ip", b"").strip())
         REQ_INFO.set(info)
         if not (HISTORY_DB or MEMORY_DB or GOV_DB or REQLOG):
             return await app(scope, receive, send)
         if method == "DELETE" and info["sid"]:     # 客户端结束会话
             _reqlog(method, scope, headers, info)
+            _clients_disconnect(info)
             SESS.end(info["sid"])
             SID_NAMES.pop(info["sid"], None)
             return await _send_json(send, 200, {"ok": True})
@@ -2522,6 +2538,8 @@ def with_auth(app):
             send = _with_session_header(send, info["sid"])
         elif info["sid"] and info["sid"] not in SID_NAMES and ua in CLIENT_NAMES:
             SID_NAMES[info["sid"]] = CLIENT_NAMES[ua]   # ZERO 重启后客户端继续使用旧会话
+        if info.get("init"):
+            _clients_bind(info)
         resp = {"status": 0, "body": b""}
         t0 = time.time()
         # 工具调用期间监听客户端断开（取消 / 隧道中断）：标记本请求为失联并通知工具停止，结果不计为完成
@@ -2595,6 +2613,7 @@ async def _watch_disconnect(receive, info: dict, resp: dict):
                     ev = info.get("cancel_ev")
                     if ev is not None:
                         ev.set()
+                    _clients_disconnect(info)
                     log(f"客户端在 {(info.get('call') or ['?'])[0]} 完成前断开连接（取消或隧道中断）")
                 return
 
@@ -2609,6 +2628,43 @@ def _error_text(resp: dict) -> str:
         return " ".join(x.get("text", "") for x in content if isinstance(x, dict))[:1000] or f"HTTP {resp['status']}"
     except Exception:
         return f"HTTP {resp['status']}"
+
+
+def _clients_init(info: dict):
+    if ZC is None:
+        return
+    try:
+        ZC.record_init(info)
+    except Exception as e:
+        log(f"记录客户端接入失败：{type(e).__name__}")
+
+
+def _clients_bind(info: dict):
+    if ZC is None:
+        return
+    try:
+        ZC.bind_session(info)
+    except Exception as e:
+        log(f"记录客户端接入失败：{type(e).__name__}")
+
+
+def _clients_call(info: dict):
+    if ZC is None:
+        return
+    try:
+        call = info.get("call") or ("",)
+        ZC.record_call(ZC.client_key(info), call[0] if call else "")
+    except Exception as e:
+        log(f"记录客户端调用失败：{type(e).__name__}")
+
+
+def _clients_disconnect(info: dict):
+    if ZC is None:
+        return
+    try:
+        ZC.note_disconnect(info)
+    except Exception as e:
+        log(f"记录客户端断开失败：{type(e).__name__}")
 
 
 async def _sniff(receive, info: dict):
@@ -2642,9 +2698,11 @@ async def _sniff(receive, info: dict):
                     info["init"] = name
                     if MEMORY_DB or GOV_DB:
                         refresh_instructions(force=False)
+                    _clients_init(info)
                 elif d.get("method") == "tools/call" and isinstance(p.get("name"), str):
                     args = p.get("arguments")
                     info["call"] = (p["name"][:80], args if isinstance(args, dict) else {"arguments": args})
+                    _clients_call(info)
         except Exception:
             pass
 

@@ -175,6 +175,7 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
                         <Grid.ColumnDefinitions>
@@ -343,8 +344,66 @@
                     </Border>
                 
 
+                <!-- 已接入的 AI / agent。排位由 LayoutOverview 按尺寸档重算，不挤占上面四块的相对位置。 -->
+                <Border x:Name="OvClients" Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="2" Style="{StaticResource Card}"
+                        Margin="0,16,0,0" Padding="16,14" MaxHeight="240" ClipToBounds="True" VerticalAlignment="Top">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="已接入" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="定时刷新" FontSize="12" Foreground="{StaticResource TextSecondary}"
+                                           VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <CheckBox x:Name="ClientsAuto" Style="{StaticResource Switch}" VerticalAlignment="Center"
+                                          Checked="ClientsAuto_Changed" Unchecked="ClientsAuto_Changed"/>
+                                <Button x:Name="ClientsRefreshBtn" Content="刷新" Style="{StaticResource SecondaryButton}"
+                                        Margin="12,0,0,0" Padding="12,4" Click="ClientsRefresh_Click"/>
+                            </StackPanel>
+                        </Grid>
+                        <TextBlock x:Name="ClientsEmpty" Grid.Row="1" Text="还没有客户端接入" FontSize="12.5"
+                                   Foreground="{StaticResource TextSecondary}" Margin="0,12,0,0"/>
+                        <ListBox x:Name="ClientsList" Grid.Row="1" Style="{StaticResource PlainList}" MaxHeight="120"
+                                 Margin="0,8,0,0" Visibility="Collapsed"
+                                 SelectionChanged="ClientsList_SelectionChanged">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel>
+                                        <TextBlock FontSize="13" FontWeight="SemiBold" Text="{Binding Title}" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock FontSize="11.5" Foreground="{StaticResource TextSecondary}" Text="{Binding Detail}"
+                                                   TextWrapping="Wrap" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <ListBox x:Name="ClientCalls" Grid.Row="2" Style="{StaticResource PlainList}" MaxHeight="88"
+                                 Margin="0,6,0,0" Visibility="Collapsed">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding Tool}" FontSize="12" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock Grid.Column="1" Text="{Binding When}" FontSize="11.5" Margin="12,0,0,0"
+                                                   Foreground="{StaticResource TextSecondary}"/>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Grid>
+                </Border>
+
                 <!-- 日志 -->
-                <Grid x:Name="OvLogs" Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="2" Margin="0,16,0,0">
+                <Grid x:Name="OvLogs" Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="2" Margin="0,16,0,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="16"/>
