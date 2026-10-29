@@ -104,6 +104,22 @@ public sealed record LiantiaoTask(
     public DateTime? FinishedLocal => FinishedAt > 0 ? MemoryStore.ToLocal(FinishedAt) : null;
 }
 
+public sealed record LiantiaoParty(
+    string SessionId,
+    string DispatcherKey,
+    string DispatcherName,
+    string DispatcherVersion,
+    string DispatcherDisplay,
+    string ConnTag,
+    string CallbackUrl,
+    string Probe,
+    bool Released,
+    string Decision,
+    bool ConfirmRequested,
+    bool RejectRequested);
+
+public sealed record LiantiaoExecutorProxy(string Name, string Mode, string Url);
+
 public static class LiantiaoStore
 {
     const int ParallelLo = 1, ParallelHi = 8;
@@ -663,20 +679,6 @@ public static class LiantiaoStore
         return literal;
     }
 
-    public sealed record LiantiaoParty(
-        string SessionId,
-        string DispatcherKey,
-        string DispatcherName,
-        string DispatcherVersion,
-        string DispatcherDisplay,
-        string ConnTag,
-        string CallbackUrl,
-        string Probe,
-        bool Released,
-        string Decision);
-
-    public sealed record LiantiaoExecutorProxy(string Name, string Mode, string Url);
-
     /// <summary>界面确认或拒绝某个派单方。只写意图，由 Python sweep 执行。</summary>
     public static bool RequestPartyDecision(string? sessionId, string? dispatcherKey, bool accept)
     {
@@ -699,15 +701,66 @@ public static class LiantiaoStore
         if (string.IsNullOrWhiteSpace(sessionId)) return list;
         using var c = Open();
         using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT session_id, dispatcher_key, dispatcher_name, dispatcher_version, dispatcher_display," +
-            " conn_tag, callback_url, probe, released, decision FROM liantiao_parties WHERE session_id=$s ORDER BY id";
+        cmd.CommandText = "SELECT " + PartyCols + " FROM liantiao_parties WHERE session_id=$s ORDER BY id";
         cmd.Parameters.AddWithValue("$s", sessionId.Trim());
         using var r = cmd.ExecuteReader();
-        while (r.Read())
+        while (r.Read()) list.Add(ReadParty(r));
+        return list;
+    }
+
+    /// <summary>设置页的已登记参与方。按最近更新排列，界面只展示显示名和探测结果。</summary>
+    public static List<LiantiaoParty> RecentParties(int limit)
+    {
+        int n = limit < 1 ? 40 : Math.Min(limit, 200);
+        var list = new List<LiantiaoParty>();
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT " + PartyCols + " FROM liantiao_parties ORDER BY updated_at DESC, id DESC LIMIT $n";
+        cmd.Parameters.AddWithValue("$n", n);
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add(ReadParty(r));
+        return list;
+    }
+
+    const string PartyCols =
+        "session_id, dispatcher_key, dispatcher_name, dispatcher_version, dispatcher_display," +
+        " conn_tag, callback_url, probe, released, decision, confirm_requested, reject_requested";
+
+    static LiantiaoParty ReadParty(SqliteDataReader r) => new(
+        S(r, 0), S(r, 1), S(r, 2), S(r, 3), S(r, 4), S(r, 5), S(r, 6), S(r, 7),
+        L(r, 8) != 0, S(r, 9), L(r, 10) != 0, L(r, 11) != 0);
+
+    /// <summary>设置页列出执行方代理。任务里出现过、但还没有代理行的名字按默认 system、空地址补上。</summary>
+    public static List<LiantiaoExecutorProxy> ExecutorProxies()
+    {
+        var map = new Dictionary<string, LiantiaoExecutorProxy>(StringComparer.Ordinal);
+        using var c = Open();
+        using (var cmd = c.CreateCommand())
         {
-            list.Add(new LiantiaoParty(
-                S(r, 0), S(r, 1), S(r, 2), S(r, 3), S(r, 4), S(r, 5), S(r, 6), S(r, 7), L(r, 8) != 0, S(r, 9)));
+            cmd.CommandText = "SELECT name, proxy_mode, proxy_url FROM liantiao_executors";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                string name = S(r, 0);
+                if (name.Length == 0) continue;
+                string mode = S(r, 1);
+                if (mode is not ("system" or "off" or "custom")) mode = "system";
+                map[name] = new LiantiaoExecutorProxy(name, mode, S(r, 2));
+            }
         }
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT DISTINCT executor FROM liantiao_tasks WHERE trim(executor)<>''";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                string name = CanonExecutor(S(r, 0));
+                if (name.Length == 0 || map.ContainsKey(name)) continue;
+                map[name] = new LiantiaoExecutorProxy(name, "system", "");
+            }
+        }
+        var list = new List<LiantiaoExecutorProxy>(map.Values);
+        list.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.Ordinal));
         return list;
     }
 

@@ -168,31 +168,10 @@
                         <StackPanel x:Name="SetLeft">
                             <Border Style="{StaticResource Card}" Margin="0,0,0,16">
                                 <StackPanel>
-                                    <TextBlock Style="{StaticResource Caption}" Text="参与方" Margin="0,0,0,6"/>
-                                    <Grid Margin="0,6,0,0">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="96"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="派单方" Foreground="{StaticResource TextSecondary}" FontSize="12.5" VerticalAlignment="Center"/>
-                                        <ComboBox x:Name="DispatcherBox" Grid.Column="1" Style="{StaticResource LtCombo}" DisplayMemberPath="Label"
-                                                  SelectionChanged="Dispatcher_Changed" HorizontalAlignment="Stretch" MinWidth="0"/>
-                                    </Grid>
-                                    <TextBlock Text="发布任务、汇总结果" FontSize="11.5" Foreground="{StaticResource TextTertiary}" Margin="96,4,0,8"/>
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="96"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="执行方" Foreground="{StaticResource TextSecondary}" FontSize="12.5" VerticalAlignment="Center"/>
-                                        <ComboBox x:Name="ExecutorBox" Grid.Column="1" Style="{StaticResource LtCombo}" DisplayMemberPath="Label"
-                                                  SelectionChanged="Executor_Changed" HorizontalAlignment="Stretch" MinWidth="0"/>
-                                    </Grid>
-                                    <TextBlock Text="执行任务、交回结果" FontSize="11.5" Foreground="{StaticResource TextTertiary}" Margin="96,4,0,8"/>
-                                    <Border Background="#F4F4F6" CornerRadius="8" Padding="10,8">
-                                        <TextBlock FontSize="12" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" LineHeight="20"
-                                                   Text="以后的选项会出现在这里：本地 agent 互相派单 / 互相交回、其他网页 AI（ChatGPT、Notion、国内 AI 等）。第一期只开放 Grok Bot → Grok Build。"/>
-                                    </Border>
+                                    <TextBlock Style="{StaticResource Caption}" Text="已登记参与方" Margin="0,0,0,6"/>
+                                    <TextBlock x:Name="PartyEmpty" Text="还没有登记参与方。网页端绑定协调码后会出现在这里。"
+                                               FontSize="12.5" Foreground="{StaticResource TextTertiary}" TextWrapping="Wrap" Margin="0,6,0,4"/>
+                                    <StackPanel x:Name="PartyHost"/>
                                 </StackPanel>
                             </Border>
                             <Border Style="{StaticResource Card}">
@@ -266,7 +245,7 @@
                             <Border Style="{StaticResource Card}" Margin="0,0,0,16">
                                 <StackPanel>
                                     <DockPanel Margin="0,0,0,8">
-                                        <TextBlock Style="{StaticResource Caption}" Text="一次性协调码" VerticalAlignment="Center"/>
+                                        <TextBlock Style="{StaticResource Caption}" Text="新建协调流程 / 协调码" VerticalAlignment="Center"/>
                                         <Border DockPanel.Dock="Right" Background="{StaticResource ChipBg}" CornerRadius="10" Padding="8,2" HorizontalAlignment="Right">
                                             <TextBlock FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}">
                                                 <Run Text="剩余 "/><Run x:Name="PassLeft" Text="——:——" FontFamily="{StaticResource MonoFont}"/>
@@ -280,7 +259,7 @@
                                         <Border Style="{StaticResource Digit}"><TextBlock x:Name="Digit3" FontSize="26" FontWeight="SemiBold" FontFamily="{StaticResource MonoFont}" HorizontalAlignment="Center" VerticalAlignment="Center" Text="–"/></Border>
                                         <Border Style="{StaticResource Digit}"><TextBlock x:Name="Digit4" FontSize="26" FontWeight="SemiBold" FontFamily="{StaticResource MonoFont}" HorizontalAlignment="Center" VerticalAlignment="Center" Text="–"/></Border>
                                         <Border Style="{StaticResource Digit}" Margin="0"><TextBlock x:Name="Digit5" FontSize="26" FontWeight="SemiBold" FontFamily="{StaticResource MonoFont}" HorizontalAlignment="Center" VerticalAlignment="Center" Text="–"/></Border>
-                                        <Button x:Name="RegenBtn" Style="{StaticResource SecondaryButton}" Height="32" Content="重新生成" VerticalAlignment="Center" Margin="12,9,0,0" Click="Regen_Click"/>
+                                        <Button x:Name="RegenBtn" Style="{StaticResource SecondaryButton}" Height="32" Content="新建协调流程" VerticalAlignment="Center" Margin="12,9,0,0" Click="Regen_Click"/>
                                     </WrapPanel>
                                     <Grid x:Name="CodeTrack" Height="6" Margin="0,2,0,0">
                                         <Border Background="{StaticResource SegmentTrack}" CornerRadius="3"/>
@@ -290,6 +269,14 @@
                                         <TextBlock x:Name="PassNote" FontSize="12" Foreground="#8A5300" TextWrapping="Wrap" LineHeight="20"
                                                    Text="把协调码告诉网页端 AI 才能绑定会话，用一次即作废。协调码 10 分钟内有效，过期后本页不再显示。"/>
                                     </Border>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,16">
+                                <StackPanel>
+                                    <TextBlock Style="{StaticResource Caption}" Text="执行方代理" Margin="0,0,0,4"/>
+                                    <TextBlock Text="每个执行方单独设置。默认跟随系统，会自动使用本机的代理设置。"
+                                               FontSize="11.5" Foreground="{StaticResource TextTertiary}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                    <StackPanel x:Name="ProxyHost"/>
                                 </StackPanel>
                             </Border>
                             <Border Style="{StaticResource Card}">
@@ -313,93 +300,21 @@
 
             <!-- ================= 会话 ================= -->
             <ScrollViewer x:Name="PanelSession" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                <Grid x:Name="SessionGrid">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition x:Name="SesColL" Width="*"/>
-                        <ColumnDefinition x:Name="SesGap" Width="16"/>
-                        <ColumnDefinition x:Name="SesColR" Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <StackPanel x:Name="SesLeft">
-                        <Border x:Name="SessCard" Style="{StaticResource Card}" Margin="0,0,0,16">
-                            <StackPanel>
-                                <DockPanel Margin="0,0,0,8">
-                                    <TextBlock Style="{StaticResource Caption}" Text="当前会话" VerticalAlignment="Center"/>
-                                    <Border x:Name="SessChipBorder" DockPanel.Dock="Right" Background="{StaticResource ChipBg}" CornerRadius="10" Padding="8,2" HorizontalAlignment="Right">
-                                        <TextBlock x:Name="SessChip" Text="无会话" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"/>
-                                    </Border>
-                                </DockPanel>
-                                <TextBlock x:Name="SessEmpty" Text="没有进行中的联调会话" FontSize="13" Foreground="{StaticResource TextTertiary}" Margin="0,8,0,8"/>
-                                <StackPanel x:Name="SessBody" Visibility="Collapsed">
-                                    <TextBlock x:Name="SessId" FontSize="20" FontWeight="SemiBold" FontFamily="{StaticResource MonoFont}" Margin="0,0,0,10"/>
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="84"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="Auto"/>
-                                            <RowDefinition Height="Auto"/>
-                                            <RowDefinition Height="Auto"/>
-                                            <RowDefinition Height="Auto"/>
-                                            <RowDefinition Height="Auto"/>
-                                        </Grid.RowDefinitions>
-                                        <TextBlock Text="派单方" Foreground="{StaticResource TextSecondary}" FontSize="12.5" Margin="0,0,0,8"/>
-                                        <TextBlock x:Name="SessDispatcher" Grid.Column="1" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,8"/>
-                                        <TextBlock Grid.Row="1" Text="执行方" Foreground="{StaticResource TextSecondary}" FontSize="12.5" Margin="0,0,0,8"/>
-                                        <TextBlock x:Name="SessExecutor" Grid.Row="1" Grid.Column="1" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,8"/>
-                                        <TextBlock Grid.Row="2" Text="开启时间" Foreground="{StaticResource TextSecondary}" FontSize="12.5" Margin="0,0,0,8"/>
-                                        <TextBlock x:Name="SessOpened" Grid.Row="2" Grid.Column="1" FontSize="12.5" FontFamily="{StaticResource MonoFont}" Margin="0,0,0,8"/>
-                                        <TextBlock Grid.Row="3" Text="任务" Foreground="{StaticResource TextSecondary}" FontSize="12.5" Margin="0,0,0,8"/>
-                                        <TextBlock x:Name="SessTasks" Grid.Row="3" Grid.Column="1" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,8"/>
-                                        <TextBlock Grid.Row="4" Text="剩余时长" Foreground="{StaticResource TextSecondary}" FontSize="12.5"/>
-                                        <TextBlock Grid.Row="4" Grid.Column="1" FontSize="12.5" TextWrapping="Wrap">
-                                            <Run x:Name="SessLeft" FontFamily="{StaticResource MonoFont}"/><Run x:Name="SessTotal" FontFamily="{StaticResource MonoFont}"/>
-                                        </TextBlock>
-                                    </Grid>
-                                    <Grid x:Name="SessTrack" Height="6" Margin="0,10,0,0">
-                                        <Border Background="{StaticResource SegmentTrack}" CornerRadius="3"/>
-                                        <Border x:Name="SessBar" HorizontalAlignment="Left" Width="0" Background="{StaticResource Accent}" CornerRadius="3"/>
-                                    </Grid>
-                                </StackPanel>
-                                <WrapPanel Margin="0,14,0,0">
-                                    <Button x:Name="BtnClose" Style="{StaticResource PrimaryButton}" Background="{StaticResource Red}" Content="关闭会话" Margin="0,0,8,8" Click="Close_Click"/>
-                                    <Button x:Name="BtnStop" Style="{StaticResource PrimaryButton}" Background="{StaticResource RedStrong}" Content="■ 紧急停止" Margin="0,0,8,8" Click="Stop_Click"
-                                            ToolTip="立即拒绝界面和网页操作，并中断联调会话。与侧栏、托盘同一开关"/>
-                                    <Button x:Name="BtnExtend" Style="{StaticResource SecondaryButton}" Content="延长 30 分钟" Margin="0,0,8,8" Click="Extend_Click"/>
-                                </WrapPanel>
-                            </StackPanel>
-                        </Border>
-                        <Border Style="{StaticResource Card}">
-                            <StackPanel>
-                                <TextBlock Style="{StaticResource Caption}" Text="历史会话" Margin="0,0,0,4"/>
-                                <StackPanel x:Name="HistoryHost"/>
-                                <TextBlock x:Name="HistoryEmpty" Text="还没有历史会话" FontSize="12.5" Foreground="{StaticResource TextTertiary}" Margin="0,8,0,4" Visibility="Collapsed"/>
-                            </StackPanel>
-                        </Border>
-                    </StackPanel>
-                    <Border x:Name="SesRight" Grid.Column="2" Style="{StaticResource Card}" VerticalAlignment="Top">
-                        <StackPanel>
-                            <TextBlock Style="{StaticResource Caption}" Text="放行前自检" Margin="0,0,0,4"/>
-                            <StackPanel x:Name="CheckHost"/>
-                            <Border x:Name="CheckBanner" CornerRadius="8" Padding="10,8" Margin="0,8,0,0" Visibility="Collapsed">
-                                <TextBlock x:Name="CheckBannerText" FontSize="12" TextWrapping="Wrap" LineHeight="20"/>
-                            </Border>
-                            <DockPanel Margin="0,12,0,0">
-                                <Button x:Name="BtnRecheck" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Content="重新自检" Click="Recheck_Click" Padding="14,7"/>
-                                <TextBlock x:Name="CheckMeta" FontSize="11.5" Foreground="{StaticResource TextTertiary}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,10,0"
-                                           Text="尚未自检"/>
-                            </DockPanel>
-                        </StackPanel>
-                    </Border>
-                </Grid>
+                <StackPanel>
+                    <WrapPanel Margin="0,0,0,12">
+                        <Button x:Name="BtnStop" Style="{StaticResource PrimaryButton}" Background="{StaticResource RedStrong}" Content="■ 紧急停止" Click="Stop_Click"
+                                ToolTip="立即拒绝界面和网页操作，并中断联调会话。与侧栏、托盘同一开关"/>
+                    </WrapPanel>
+                    <StackPanel x:Name="SessionHost"/>
+                    <TextBlock x:Name="SessionEmpty" Text="还没有联调会话" FontSize="13" Foreground="{StaticResource TextTertiary}" Margin="0,8,0,8" Visibility="Collapsed"/>
+                </StackPanel>
             </ScrollViewer>
 
             <!-- ================= 任务看板 ================= -->
             <Grid x:Name="PanelBoard" Visibility="Collapsed">
+                <TextBlock x:Name="BoardEmpty" Text="请先在会话中选择一个会话" FontSize="14"
+                           Foreground="{StaticResource TextTertiary}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                           TextAlignment="Center" TextWrapping="Wrap" Margin="24" Visibility="Collapsed"/>
                 <ScrollViewer x:Name="BoardScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <Grid x:Name="BoardGrid">
                         <Grid.RowDefinitions>

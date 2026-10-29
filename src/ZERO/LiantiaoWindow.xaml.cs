@@ -37,22 +37,11 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
     string? _pass;
     DateTime? _passExp;
     double _passTotalSec = 1;
-    LiantiaoSession? _current;
     string? _boardSession;
     string? _taskId;
     string? _preferTask;
-
-    static readonly (string Key, string Name)[] CheckSpec =
-    {
-        ("grok_exe", "找到 Grok Build"),
-        ("grok_login", "本地 Grok Build 已登录"),
-        ("proxy", "代理连通"),
-        ("mini_task", "最小任务执行并写回"),
-        ("fetch_back", "网页端可取回结果"),
-    };
-    static readonly string[] CheckMarks = { "①", "②", "③", "④", "⑤" };
-    static readonly (string Key, string Label)[] DispatcherOptions = { ("grok_bot", "Grok Bot（网页端）") };
-    static readonly (string Key, string Label)[] ExecutorOptions = { ("grok_build", "Grok Build（本地 agent）") };
+    readonly List<RemainBind> _remains = new();
+    readonly Dictionary<string, string> _partyByKey = new(StringComparer.Ordinal);
 
     public LiantiaoWindow(AppSettings settings, Action? emergencyStopped = null, Action? statusChanged = null)
     {
@@ -64,7 +53,6 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _timer.Tick += (_, _) => OnTick();
         CodeTrack.SizeChanged += (_, _) => TickPass();
-        SessTrack.SizeChanged += (_, _) => TickRemain();
         BoardScroll.SizeChanged += (_, _) => FitBoard();
         Loaded += (_, _) => { _timer.Start(); Reload(); };
         Unloaded += (_, _) => { _timer.Stop(); ClearPasscode(); };
@@ -102,7 +90,6 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         _compact = _tier == "size-s";
         bool stack = _compact;
         PlacePair(SetColL, SetGap, SetColR, SetRight, stack, gap);
-        PlacePair(SesColL, SesGap, SesColR, SesRight, stack, gap);
         PlaceBoard(stack, gap);
         foreach (var b in Digits.Children.OfType<Border>())
         {
@@ -261,8 +248,6 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         {
             MasterSwitch.IsChecked = s.Enabled;
             ApplyMasterVisual(s.Enabled);
-            FillParty(DispatcherBox, DispatcherOptions, s.Dispatcher);
-            FillParty(ExecutorBox, ExecutorOptions, s.Executor);
             _parallel = s.MaxParallel;
             _sessionMinutes = s.SessionMinutes;
             _workroot = s.Workroot ?? "";
@@ -273,6 +258,8 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
             PassNote.Text = "把协调码告诉网页端 AI 才能绑定会话，用一次即作废。协调码 "
                 + s.PasscodeMinutes.ToString(CultureInfo.InvariantCulture)
                 + " 分钟内有效，过期后本页不再显示。";
+            PaintRegisteredParties();
+            PaintProxies();
         }
         finally { _loading = false; }
         PaintPass();
@@ -311,27 +298,163 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         AppLog.Write("联调", on ? "总开关已打开" : "总开关已关闭");
     }
 
-    void Dispatcher_Changed(object sender, SelectionChangedEventArgs e)
+    void PaintRegisteredParties()
     {
-        if (_loading || DispatcherBox.SelectedItem is not PartyItem item) return;
-        try { Patch(s => s with { Dispatcher = item.Key }); }
-        catch (Exception) { LoadSettings(); }
+        PartyHost.Children.Clear();
+        List<LiantiaoParty> rows;
+        try { rows = LiantiaoStore.RecentParties(40); }
+        catch (Exception ex)
+        {
+            AppLog.Error("联调", ex);
+            PartyEmpty.Text = "参与方读取失败";
+            PartyEmpty.Visibility = Visibility.Visible;
+            return;
+        }
+        PartyEmpty.Text = "还没有登记参与方。网页端绑定协调码后会出现在这里。";
+        PartyEmpty.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var p in rows) PartyHost.Children.Add(RegisteredPartyRow(p));
     }
 
-    void Executor_Changed(object sender, SelectionChangedEventArgs e)
+    UIElement RegisteredPartyRow(LiantiaoParty p)
     {
-        if (_loading || ExecutorBox.SelectedItem is not PartyItem item) return;
-        try { Patch(s => s with { Executor = item.Key }); }
-        catch (Exception) { LoadSettings(); }
+        var g = new Grid { Margin = new Thickness(0, 6, 0, 6) };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var id = Mono(p.SessionId, 12);
+        id.Margin = new Thickness(0, 0, 10, 0);
+        var body = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        body.Children.Add(new TextBlock
+        {
+            Text = PartyTitle(p),
+            FontSize = 12.5,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        body.Children.Add(Chip(ProbeLabel(p.Probe), ProbeKind(p.Probe)));
+        string? decided = DecisionLine(p);
+        if (decided != null)
+        {
+            body.Children.Add(new TextBlock
+            {
+                Text = decided,
+                FontSize = 12,
+                Foreground = Res("TextSecondary"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(2, 0, 0, 0),
+            });
+        }
+        Grid.SetColumn(body, 1);
+        g.Children.Add(id);
+        g.Children.Add(body);
+        return new Border
+        {
+            BorderBrush = Freeze("#F0F0F3"),
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(0, 2, 0, 2),
+            Child = g,
+        };
     }
 
-    static void FillParty(ComboBox box, (string Key, string Label)[] options, string current)
+    void PaintProxies()
     {
-        var items = options.Select(o => new PartyItem(o.Key, o.Label)).ToList();
-        if (items.All(i => i.Key != current) && !string.IsNullOrWhiteSpace(current))
-            items.Add(new PartyItem(current, current));
-        box.ItemsSource = items;
-        box.SelectedItem = items.FirstOrDefault(i => i.Key == current) ?? items[0];
+        ProxyHost.Children.Clear();
+        List<LiantiaoExecutorProxy> rows;
+        try { rows = LiantiaoStore.ExecutorProxies(); }
+        catch (Exception ex)
+        {
+            AppLog.Error("联调", ex);
+            ProxyHost.Children.Add(Muted("执行方代理读取失败", 4));
+            return;
+        }
+        if (rows.All(e => !string.Equals(e.Name, "grok_build", StringComparison.Ordinal)))
+            rows.Insert(0, new LiantiaoExecutorProxy("grok_build", "system", ""));
+        rows.Sort((a, b) =>
+        {
+            int rank(LiantiaoExecutorProxy e) => e.Name == "grok_build" ? 0 : 1;
+            int c = rank(a).CompareTo(rank(b));
+            return c != 0 ? c : string.Compare(a.Name, b.Name, StringComparison.Ordinal);
+        });
+        foreach (var ex in rows) ProxyHost.Children.Add(ProxyBlock(ex));
+    }
+
+    UIElement ProxyBlock(LiantiaoExecutorProxy ex)
+    {
+        var sp = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
+        sp.Children.Add(new TextBlock
+        {
+            Text = PartyName(ex.Name, null),
+            FontWeight = FontWeights.SemiBold,
+            FontSize = 13,
+            Margin = new Thickness(0, 0, 0, 6),
+        });
+        string group = "px-" + ex.Name;
+        var url = new TextBox
+        {
+            Text = ex.Url,
+            MinHeight = 32,
+            FontSize = 12.5,
+            FontFamily = Mono(),
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Padding = new Thickness(8, 4, 8, 4),
+            IsEnabled = ex.Mode == "custom",
+            ToolTip = "自定义代理地址",
+            Margin = new Thickness(0, 6, 0, 0),
+        };
+        void Choose(string mode)
+        {
+            url.IsEnabled = mode == "custom";
+            if (_loading) return;
+            try
+            {
+                LiantiaoStore.SetExecutorProxy(ex.Name, mode, url.Text.Trim());
+                AppLog.Write("联调", "已更新执行方 " + ex.Name + " 的代理模式");
+                Hint("");
+            }
+            catch (Exception exn)
+            {
+                AppLog.Error("联调", exn);
+                Hint("代理设置没有写入。");
+            }
+        }
+        var modes = new (string Mode, string Label)[]
+        {
+            ("system", "跟随系统"),
+            ("off", "不用代理"),
+            ("custom", "自定义"),
+        };
+        var radios = new WrapPanel { Orientation = Orientation.Horizontal };
+        foreach (var (mode, label) in modes)
+        {
+            var rb = new RadioButton
+            {
+                Content = label,
+                GroupName = group,
+                IsChecked = ex.Mode == mode,
+                Margin = new Thickness(0, 0, 16, 4),
+                VerticalAlignment = VerticalAlignment.Center,
+                FontSize = 12.5,
+            };
+            string picked = mode;
+            rb.Checked += (_, _) => Choose(picked);
+            radios.Children.Add(rb);
+        }
+        url.LostFocus += (_, _) =>
+        {
+            if (_loading || url.IsEnabled != true) return;
+            Choose("custom");
+        };
+        sp.Children.Add(radios);
+        sp.Children.Add(url);
+        sp.Children.Add(new TextBlock
+        {
+            Text = "自定义时填写地址。跟随系统会自动使用本机的代理设置。",
+            FontSize = 11.5,
+            Foreground = Res("TextTertiary"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 4, 0, 0),
+        });
+        return sp;
     }
 
     void ParMinus_Click(object sender, RoutedEventArgs e) => StepParallel(-1);
@@ -462,7 +585,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         if (left <= TimeSpan.Zero)
         {
             ClearPasscode();
-            Hint("口令已过期，请重新生成。");
+            Hint("协调码已过期，请重新新建。");
             return;
         }
         PassLeft.Text = $"{(int)left.TotalMinutes:00}:{left.Seconds:00}";
@@ -474,249 +597,289 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
 
     void ReloadSession()
     {
-        _current = LiantiaoStore.CurrentSession();
-        var tasks = _current == null ? new List<LiantiaoTask>() : LiantiaoStore.Tasks(_current.Id);
-        PaintSession(tasks);
-        PaintChecks(tasks);
-        PaintHistory();
+        double y = PanelSession.VerticalOffset;
+        PaintSessionCards();
         PaintStop();
+        PanelSession.ScrollToVerticalOffset(y);
     }
 
-    void PaintSession(List<LiantiaoTask> tasks)
+    void PaintSessionCards()
     {
-        var s = _current;
-        bool live = s != null && s.State is "checking" or "active" or "check_failed";
-        SessEmpty.Visibility = live ? Visibility.Collapsed : Visibility.Visible;
-        SessBody.Visibility = live ? Visibility.Visible : Visibility.Collapsed;
-        BtnClose.IsEnabled = live;
-        BtnExtend.IsEnabled = live && s!.State is "awaiting_bind" or "awaiting_confirm" or "checking" or "active" or "check_failed";
-        if (!live)
+        _remains.Clear();
+        SessionHost.Children.Clear();
+        List<LiantiaoSession> rows;
+        try { rows = LiantiaoStore.Sessions(40); }
+        catch (Exception ex)
         {
-            SessChip.Text = "无会话";
-            SessChip.Foreground = Res("TextSecondary");
-            SessChipBorder.Background = Res("ChipBg");
-            SessBar.Width = 0;
+            AppLog.Error("联调", ex);
+            SessionEmpty.Visibility = Visibility.Visible;
+            SessionEmpty.Text = "会话读取失败";
             return;
         }
-        SessId.Text = s!.Id;
-        SessDispatcher.Text = ConnLine(s);
-        SessExecutor.Text = PartyName(s.Executor, null);
-        SessOpened.Text = s.OpenedAt > 0 ? s.OpenedLocal.ToString("yyyy-MM-dd HH:mm:ss") : "—";
-        SessTasks.Text = CountLine(tasks);
-        PaintSessChip(s);
-        TickRemain();
+        rows = rows.OrderByDescending(IsLive).ThenByDescending(s => s.OpenedAt).ToList();
+        SessionEmpty.Text = "还没有联调会话";
+        SessionEmpty.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var s in rows)
+        {
+            List<LiantiaoTask> tasks;
+            List<LiantiaoParty> parties;
+            try
+            {
+                tasks = LiantiaoStore.Tasks(s.Id);
+                parties = LiantiaoStore.Parties(s.Id);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("联调", ex);
+                continue;
+            }
+            SessionHost.Children.Add(SessionCard(s, tasks, parties));
+        }
     }
 
-    void PaintSessChip(LiantiaoSession s)
+    UIElement SessionCard(LiantiaoSession s, List<LiantiaoTask> tasks, List<LiantiaoParty> parties)
     {
-        var (text, kind) = s.State switch
+        bool live = IsLive(s);
+        var (status, kind) = SessionStatus(s);
+        var head = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var chip = Chip(status, kind);
+        chip.HorizontalAlignment = HorizontalAlignment.Right;
+        DockPanel.SetDock(chip, Dock.Right);
+        var id = Mono(s.Id, 20);
+        id.FontWeight = FontWeights.SemiBold;
+        head.Children.Add(chip);
+        head.Children.Add(id);
+
+        var body = new StackPanel();
+        body.Children.Add(head);
+        body.Children.Add(PartyBlock(s, tasks, parties));
+
+        var countLabel = new TextBlock { FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
+        countLabel.Inlines.Add(new Run("任务 ") { Foreground = Res("TextSecondary") });
+        countLabel.Inlines.Add(new Run(CountLine(tasks)));
+        body.Children.Add(countLabel);
+
+        var remainRow = new TextBlock { FontSize = 12.5, Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap };
+        remainRow.Inlines.Add(new Run("剩余时长 ") { Foreground = Res("TextSecondary") });
+        var leftRun = new Run("—") { FontFamily = Mono() };
+        var totalRun = new Run("") { FontFamily = Mono() };
+        remainRow.Inlines.Add(leftRun);
+        remainRow.Inlines.Add(totalRun);
+        body.Children.Add(remainRow);
+        if (live && s.ExpiresAt > 0)
         {
-            "active" => ("● 进行中", "on"),
-            "awaiting_bind" => ("● 待绑定协调码", "int"),
-            "awaiting_confirm" => ("● 待确认放行", "int"),
-            "checking" => ("● 自检中", "int"),
-            "check_failed" => ("自检未通过", "fail"),
-            _ => (s.StateLabel, "q"),
+            var track = new Grid { Height = 6, Margin = new Thickness(0, 8, 0, 0) };
+            track.Children.Add(new Border { Background = Res("SegmentTrack"), CornerRadius = new CornerRadius(3) });
+            var bar = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Width = 0,
+                Background = Res("Accent"),
+                CornerRadius = new CornerRadius(3),
+            };
+            track.Children.Add(bar);
+            body.Children.Add(track);
+            var bind = new RemainBind(s, leftRun, totalRun, bar, track);
+            _remains.Add(bind);
+            track.SizeChanged += (_, _) => PaintRemain(bind);
+            PaintRemain(bind);
+        }
+        else
+        {
+            leftRun.Text = s.ClosedLocal is DateTime closed ? "已结束 " + closed.ToString("MM-dd HH:mm") : "—";
+        }
+
+        if (parties.Any(NeedsDecision))
+        {
+            body.Children.Add(new TextBlock
+            {
+                Text = "需要你自己去取结果，或者让 AI 来查",
+                FontSize = 12.5,
+                Foreground = Freeze("#8A5300"),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 10, 0, 0),
+            });
+        }
+
+        var actions = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
+        foreach (var p in parties.Where(NeedsDecision))
+        {
+            actions.Children.Add(DecisionButton(s.Id, p.DispatcherKey, true, PartyTitle(p)));
+            actions.Children.Add(DecisionButton(s.Id, p.DispatcherKey, false, PartyTitle(p)));
+        }
+        var close = new Button
+        {
+            Style = (Style)FindResource("PrimaryButton"),
+            Background = Res("Red"),
+            Content = "关闭会话",
+            Margin = new Thickness(0, 0, 8, 8),
+            IsEnabled = live,
+            Tag = s.Id,
         };
-        var (bg, fg) = KindColors(kind);
-        SessChip.Text = text;
-        SessChip.Foreground = fg;
-        SessChipBorder.Background = bg;
+        close.Click += Close_Click;
+        actions.Children.Add(close);
+        if (live)
+        {
+            var extend = new Button
+            {
+                Style = (Style)FindResource("SecondaryButton"),
+                Content = "延长 30 分钟",
+                Margin = new Thickness(0, 0, 8, 8),
+                Tag = s.Id,
+            };
+            extend.Click += Extend_Click;
+            actions.Children.Add(extend);
+        }
+        body.Children.Add(actions);
+
+        var card = new Border
+        {
+            Style = (Style)FindResource("Card"),
+            Margin = new Thickness(0, 0, 0, 12),
+            Cursor = Cursors.Hand,
+            Child = body,
+        };
+        if (s.Id == _boardSession) card.BorderBrush = Res("Accent");
+        card.MouseLeftButtonUp += (_, e) =>
+        {
+            if (e.OriginalSource is DependencyObject src && InsideButton(src)) return;
+            OpenBoard(s.Id);
+        };
+        return card;
+    }
+
+    UIElement PartyBlock(LiantiaoSession s, List<LiantiaoTask> tasks, List<LiantiaoParty> parties)
+    {
+        var sp = new StackPanel();
+        if (parties.Count == 0)
+        {
+            string from = PartyName(s.Dispatcher, s.DispatcherDisplay);
+            string to = string.IsNullOrWhiteSpace(s.Executor) ? "尚未派活" : PartyName(s.Executor, null);
+            sp.Children.Add(PairLine(from + " → " + to, null, null));
+            return sp;
+        }
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var p in parties)
+        {
+            if (p.DispatcherKey.Length > 0) seen.Add(p.DispatcherKey);
+            var exes = tasks
+                .Where(t => t.DispatcherKey == p.DispatcherKey && !string.IsNullOrWhiteSpace(t.Executor))
+                .Select(t => t.Executor)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            string who = PartyTitle(p);
+            if (exes.Count == 0) sp.Children.Add(PairLine(who + " → 尚未派活", p.Probe, DecisionLine(p)));
+            else foreach (var ex in exes) sp.Children.Add(PairLine(who + " → " + PartyName(ex, null), p.Probe, DecisionLine(p)));
+        }
+        foreach (var t in tasks)
+        {
+            if (t.DispatcherKey.Length == 0 || !seen.Add(t.DispatcherKey)) continue;
+            string who = PartyName(t.Dispatcher, t.DispatcherDisplay);
+            string to = string.IsNullOrWhiteSpace(t.Executor) ? "尚未派活" : PartyName(t.Executor, null);
+            sp.Children.Add(PairLine(who + " → " + to, null, null));
+        }
+        return sp;
+    }
+
+    UIElement PairLine(string text, string? probe, string? decision)
+    {
+        var wrap = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 2) };
+        wrap.Children.Add(new TextBlock
+        {
+            Text = text,
+            FontSize = 12.5,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        if (!string.IsNullOrEmpty(probe)) wrap.Children.Add(Chip(ProbeLabel(probe), ProbeKind(probe)));
+        if (!string.IsNullOrEmpty(decision))
+        {
+            wrap.Children.Add(new TextBlock
+            {
+                Text = decision,
+                FontSize = 12,
+                Foreground = Res("TextSecondary"),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
+        return wrap;
+    }
+
+    Button DecisionButton(string sessionId, string key, bool accept, string who)
+    {
+        var b = new Button
+        {
+            Style = (Style)FindResource(accept ? "PrimaryButton" : "SecondaryButton"),
+            Content = (accept ? "确认放行" : "拒绝") + " · " + who,
+            Margin = new Thickness(0, 0, 8, 8),
+            Tag = new DecisionTag(sessionId, key, accept),
+        };
+        b.Click += Decision_Click;
+        return b;
     }
 
     void TickRemain()
     {
-        if (_current == null || SessTrack == null || SessBody.Visibility != Visibility.Visible) return;
-        var total = _current.ExpiresLocal - _current.OpenedLocal;
+        foreach (var b in _remains) PaintRemain(b);
+    }
+
+    void PaintRemain(RemainBind b)
+    {
+        var total = b.Session.ExpiresLocal - b.Session.OpenedLocal;
         if (total < TimeSpan.Zero) total = TimeSpan.Zero;
-        var left = _current.ExpiresLocal - DateTime.Now;
+        var left = b.Session.ExpiresLocal - DateTime.Now;
         if (left < TimeSpan.Zero) left = TimeSpan.Zero;
-        SessLeft.Text = Hms(left);
-        SessTotal.Text = " / " + Hms(total);
+        b.Left.Text = Hms(left);
+        b.Total.Text = " / " + Hms(total);
         double span = total.TotalSeconds;
         double frac = span <= 0 ? 0 : 1 - left.TotalSeconds / span;
-        double w = SessTrack.ActualWidth;
-        SessBar.Width = w <= 0 ? 0 : Math.Max(0, w * Math.Clamp(frac, 0, 1));
+        double w = b.Track.ActualWidth;
+        b.Bar.Width = w <= 0 ? 0 : Math.Max(0, w * Math.Clamp(frac, 0, 1));
     }
 
-    void PaintChecks(List<LiantiaoTask> tasks)
+    void OpenBoard(string id)
     {
-        CheckHost.Children.Clear();
-        var s = _current;
-        var map = new Dictionary<string, LiantiaoCheck>();
-        if (s != null)
-            foreach (var c in s.Checks)
-                if (!map.ContainsKey(c.Key)) map[c.Key] = c;
-        bool waitAll = s is { RecheckRequested: true };
-        for (int i = 0; i < CheckSpec.Length; i++)
-        {
-            var spec = CheckSpec[i];
-            map.TryGetValue(spec.Key, out var item);
-            string name = item != null && item.Name.Length > 0 ? item.Name : spec.Name;
-            bool? ok = waitAll || item == null ? null : item.Ok;
-            string detail = ok switch
-            {
-                false => JoinReason(item!),
-                true => item!.Reason.Length > 0 ? item.Reason : "通过",
-                _ => s?.State == "checking" || waitAll ? "检查中…" : "尚未检查",
-            };
-            CheckHost.Children.Add(CheckRow(CheckMarks[i], name, ok, detail));
-        }
-        PaintBanner(s, map);
-        CheckMeta.Text = CheckMetaLine(s, tasks);
-        bool can = s != null && s.State is "checking" or "check_failed" && !s.RecheckRequested;
-        BtnRecheck.IsEnabled = can;
-        BtnRecheck.Content = waitAll ? "正在自检…" : "重新自检";
+        if (string.IsNullOrWhiteSpace(id)) return;
+        _boardSession = id;
+        _taskId = null;
+        _preferTask = null;
+        if (_tab == "board") ReloadBoard();
+        else SelectTab("board");
     }
 
-    void PaintBanner(LiantiaoSession? s, Dictionary<string, LiantiaoCheck> map)
+    void Decision_Click(object sender, RoutedEventArgs e)
     {
-        bool anyFail = map.Values.Any(c => !c.Ok);
-        bool allOk = CheckSpec.All(spec => map.TryGetValue(spec.Key, out var c) && c.Ok);
-        string text;
-        string bg;
-        string fg;
-        if (s == null)
-        {
-            text = "还没有会话。开启后会先跑这五项，全部通过才放行。";
-            bg = "#F7F7F9"; fg = "#6E6E73";
-        }
-        else if (s.RecheckRequested || (s.State == "checking" && map.Count == 0))
-        {
-            text = "正在自检，通过后才会放行。";
-            bg = "#EFF3FA"; fg = "#2B4A7A";
-        }
-        else if (anyFail || s.State == "check_failed")
-        {
-            text = "自检未通过，联调未放行。";
-            bg = "#FDECEC"; fg = "#9B1C14";
-        }
-        else if (allOk && s.State == "active")
-        {
-            text = "五项全部通过，已放行。";
-            bg = "#E7F7EC"; fg = "#1E6B34";
-        }
-        else if (s.State == "checking")
-        {
-            text = "正在自检，通过后才会放行。";
-            bg = "#EFF3FA"; fg = "#2B4A7A";
-        }
-        else
-        {
-            CheckBanner.Visibility = Visibility.Collapsed;
-            return;
-        }
-        CheckBanner.Visibility = Visibility.Visible;
-        CheckBanner.Background = Freeze(bg);
-        CheckBannerText.Foreground = Freeze(fg);
-        CheckBannerText.Text = text;
-    }
-
-    static string CheckMetaLine(LiantiaoSession? s, List<LiantiaoTask> tasks)
-    {
-        if (s == null || (s.CheckedAt <= 0 && s.Checks.Count == 0)) return "尚未自检";
-        string when = s.CheckedAt > 0 ? MemoryStore.ToLocal(s.CheckedAt).ToString("HH:mm:ss") : "—";
-        var self = tasks.LastOrDefault(t => t.IsSelfcheck);
-        string dur = self?.DurationSec is double sec && sec > 0
-            ? DurationText(sec)
-            : s.Checks.Sum(c => Math.Max(0, c.Ms)) is int ms && ms > 0 ? DurationText(ms / 1000.0) : "—";
-        string cost = self?.CostUsd is double usd ? Money(usd) : "—";
-        return $"上次自检 {when} · 用时 {dur} · 花费 {cost}";
-    }
-
-    void PaintHistory()
-    {
-        HistoryHost.Children.Clear();
-        string? currentId = _current?.Id;
-        List<LiantiaoSession> rows;
-        Dictionary<string, int> counts;
+        if (sender is not Button b || b.Tag is not DecisionTag tag) return;
         try
         {
-            rows = LiantiaoStore.Sessions(40);
-            counts = LiantiaoStore.FormalTaskCounts();
+            bool ok = LiantiaoStore.RequestPartyDecision(tag.SessionId, tag.Key, tag.Accept);
+            AppLog.Write("联调", ok
+                ? (tag.Accept ? "已请求确认放行 " + tag.SessionId : "已请求拒绝放行 " + tag.SessionId)
+                : "放行决定未写入 " + tag.SessionId);
+            Hint(ok
+                ? (tag.Accept ? "已请求确认放行。巡检会执行并写入审计。" : "已请求拒绝。巡检会执行并写入审计。")
+                : "这个参与方现在不能确认。");
+            ReloadSession();
         }
         catch (Exception ex)
         {
             AppLog.Error("联调", ex);
-            HistoryEmpty.Visibility = Visibility.Visible;
-            HistoryEmpty.Text = "历史会话读取失败";
-            return;
+            Hint("放行决定没有写入。");
         }
-        var list = rows.Where(s => s.Id != currentId && s.State is "closed" or "expired" or "check_failed" or "stopped").Take(30).ToList();
-        HistoryEmpty.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        HistoryEmpty.Text = "还没有历史会话";
-        foreach (var s in list)
-        {
-            counts.TryGetValue(s.Id, out int n);
-            string why = HistoryWhy(s);
-            var when = s.ClosedLocal ?? (s.OpenedAt > 0 ? s.OpenedLocal : (DateTime?)null);
-            HistoryHost.Children.Add(HistoryRow(s, why, n, when));
-        }
-    }
-
-    static string HistoryWhy(LiantiaoSession s)
-    {
-        if (s.State == "check_failed")
-        {
-            var bad = s.Checks.FirstOrDefault(c => !c.Ok && c.Reason.Length > 0);
-            if (bad != null) return bad.Reason;
-            return "自检未通过";
-        }
-        if (!string.IsNullOrWhiteSpace(s.CloseReason)) return s.CloseReason;
-        return s.StateLabel;
-    }
-
-    UIElement HistoryRow(LiantiaoSession s, string why, int tasks, DateTime? when)
-    {
-        string kind = s.State switch
-        {
-            "check_failed" or "stopped" => "fail",
-            "expired" => "int",
-            _ => "q",
-        };
-        var g = new Grid { Margin = new Thickness(0, 6, 0, 6) };
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var id = Mono(s.Id, 12.5);
-        var chip = Chip(s.StateLabel, kind);
-        chip.Margin = new Thickness(8, 0, 8, 0);
-        var reason = new TextBlock
-        {
-            Text = why + " · " + tasks.ToString(CultureInfo.InvariantCulture) + " 个任务",
-            FontSize = 12.5, Foreground = Res("TextSecondary"),
-            TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center,
-        };
-        var time = Mono(when?.ToString("MM-dd HH:mm") ?? "", 11.5);
-        time.Foreground = Res("TextTertiary");
-        time.Margin = new Thickness(8, 0, 0, 0);
-        Grid.SetColumn(chip, 1);
-        Grid.SetColumn(reason, 2);
-        Grid.SetColumn(time, 3);
-        g.Children.Add(id);
-        g.Children.Add(chip);
-        g.Children.Add(reason);
-        g.Children.Add(time);
-        return new Border
-        {
-            BorderBrush = Freeze("#F0F0F3"), BorderThickness = new Thickness(0, 0, 0, 1),
-            Padding = new Thickness(0, 2, 0, 2), Child = g,
-        };
     }
 
     void Close_Click(object sender, RoutedEventArgs e)
     {
-        var s = _current;
-        if (s == null) return;
+        if (sender is not Button b || b.Tag is not string id || id.Length == 0) return;
         if (!ZeroDialog.Show(Window.GetWindow(this), new DialogSpec(
             "关闭会话？",
-            "关闭会话 " + s.Id + "？未完成的任务将标记为「中断」。",
+            "关闭会话 " + id + "？未完成的任务将标记为「中断」。",
             DialogKind.Danger, "关闭会话", "取消"))) return;
         try
         {
-            bool ok = LiantiaoStore.CloseSession(s.Id, "手动关闭");
-            AppLog.Write("联调", ok ? "已请求关闭会话 " + s.Id : "关闭会话未写入 " + s.Id);
+            bool ok = LiantiaoStore.CloseSession(id, "手动关闭");
+            AppLog.Write("联调", ok ? "已请求关闭会话 " + id : "关闭会话未写入 " + id);
             Hint(ok ? "已请求关闭。未完成的任务会在巡检时标为中断。" : "这个会话现在不能关闭。");
             ReloadSession();
             ReloadHead();
@@ -748,12 +911,11 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
 
     void Extend_Click(object sender, RoutedEventArgs e)
     {
-        var s = _current;
-        if (s == null) return;
+        if (sender is not Button b || b.Tag is not string id || id.Length == 0) return;
         try
         {
-            bool ok = LiantiaoStore.RequestExtend(s.Id, 30);
-            AppLog.Write("联调", ok ? "已请求延长会话 " + s.Id : "延长会话未写入 " + s.Id);
+            bool ok = LiantiaoStore.RequestExtend(id, 30);
+            AppLog.Write("联调", ok ? "已请求延长会话 " + id : "延长会话未写入 " + id);
             Hint(ok ? "已请求延长 30 分钟，总时长不超过 12 小时。" : "这个会话现在不能延长。");
             ReloadSession();
         }
@@ -761,24 +923,6 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         {
             AppLog.Error("联调", ex);
             Hint("延长会话失败。");
-        }
-    }
-
-    void Recheck_Click(object sender, RoutedEventArgs e)
-    {
-        var s = _current;
-        if (s == null) return;
-        try
-        {
-            bool ok = LiantiaoStore.RequestRecheck(s.Id);
-            AppLog.Write("联调", ok ? "已请求重新自检 " + s.Id : "重新自检未写入 " + s.Id);
-            Hint(ok ? "已请求重新自检。五项都通过后才会放行。" : "这个会话现在不能重新自检。");
-            ReloadSession();
-        }
-        catch (Exception ex)
-        {
-            AppLog.Error("联调", ex);
-            Hint("重新自检失败。");
         }
     }
 
@@ -793,23 +937,48 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
 
     void ReloadBoard()
     {
-        var sessions = LiantiaoStore.Sessions(40);
-        var cur = LiantiaoStore.CurrentSession();
-        string? keep = _boardSession;
+        if (!string.IsNullOrEmpty(_preferTask))
+        {
+            try
+            {
+                var hinted = LiantiaoStore.Task(_preferTask);
+                if (hinted != null && hinted.SessionId.Length > 0) _boardSession = hinted.SessionId;
+            }
+            catch (Exception ex) { AppLog.Error("联调", ex); }
+        }
+        List<LiantiaoSession> sessions;
+        try { sessions = LiantiaoStore.Sessions(40); }
+        catch (Exception ex)
+        {
+            AppLog.Error("联调", ex);
+            ShowBoard(false);
+            return;
+        }
         _loading = true;
         try
         {
             var items = sessions.Select(s => new SessPick(s.Id, s.Id + " · " + s.StateLabel)).ToList();
             SessionPick.ItemsSource = items;
-            var pick = items.FirstOrDefault(i => i.Id == keep)
-                       ?? items.FirstOrDefault(i => i.Id == cur?.Id)
-                       ?? items.FirstOrDefault();
+            var pick = string.IsNullOrEmpty(_boardSession) ? null : items.FirstOrDefault(i => i.Id == _boardSession);
             SessionPick.SelectedItem = pick;
             _boardSession = pick?.Id;
         }
         finally { _loading = false; }
+        if (string.IsNullOrEmpty(_boardSession))
+        {
+            ShowBoard(false);
+            _taskId = null;
+            return;
+        }
+        ShowBoard(true);
         PaintTasks();
         PaintRejections();
+    }
+
+    void ShowBoard(bool on)
+    {
+        BoardEmpty.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+        BoardScroll.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
     }
 
     void SessionPick_Changed(object sender, SelectionChangedEventArgs e)
@@ -830,12 +999,11 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         TaskHead.Children.Add(TaskHeader());
         if (string.IsNullOrEmpty(_boardSession))
         {
-            TaskCaption.Text = "没有会话";
-            TaskHost.Children.Add(Muted("还没有联调会话"));
+            ShowBoard(false);
             _taskId = null;
-            ShowDetail(null);
             return;
         }
+        LoadPartyNames(_boardSession);
         var tasks = LiantiaoStore.Tasks(_boardSession);
         TaskCaption.Text = "会话 " + _boardSession + " 的任务";
         if (!string.IsNullOrEmpty(_preferTask) && tasks.Any(t => t.Id == _preferTask))
@@ -884,7 +1052,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         AddCell(g, state, col++);
         if (!_compact)
         {
-            string from = PartyName(t.Dispatcher, t.DispatcherDisplay);
+            string from = FlowFrom(t);
             string to = PartyName(t.Executor, null);
             var flow = new TextBlock
             {
@@ -963,6 +1131,8 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         if (t.IsSelfcheck) head.Children.Add(Chip("自检", "self"));
         head.Children.Add(Chip(t.StateLabel, StateKind(t.State)));
         DetailHost.Children.Add(head);
+        var fail = FailCallout(t);
+        if (fail != null) DetailHost.Children.Add(fail);
         DetailHost.Children.Add(Section("1", "网页端派了什么", AskBody(t)));
         DetailHost.Children.Add(Section("2", "Grok Build 在干什么", DoingBody(t)));
         DetailHost.Children.Add(Section("3", "交回了什么", ReturnBody(t)));
@@ -974,7 +1144,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         string dir = string.IsNullOrWhiteSpace(t.Workdir) ? "—" : t.Workdir;
         if (!string.IsNullOrWhiteSpace(t.Worktree)) dir += "\nworktree: " + t.Worktree;
         if (!string.IsNullOrWhiteSpace(t.Branch)) dir += "\n分支 " + t.Branch;
-        string who = PartyName(t.Dispatcher, t.DispatcherDisplay);
+        string who = FlowFrom(t);
         string exe = PartyName(t.Executor, null);
         string own = "会话 " + t.SessionId + " · " + who + " → " + exe;
         return Kv(
@@ -1182,75 +1352,17 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
 
     // ====================== 小控件 ======================
 
-    UIElement CheckRow(string mark, string name, bool? ok, string detail)
-    {
-        var g = new Grid();
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        g.Children.Add(CheckBadge(ok));
-        var text = new StackPanel { Margin = new Thickness(0, 0, 0, 2) };
-        text.Children.Add(new TextBlock { Text = mark + " " + name, FontWeight = FontWeights.SemiBold, FontSize = 12.5 });
-        text.Children.Add(new TextBlock
-        {
-            Text = detail, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0),
-            Foreground = ok == false ? Freeze("#C4170C") : Res("TextSecondary"),
-        });
-        Grid.SetColumn(text, 1);
-        g.Children.Add(text);
-        return new Border
-        {
-            BorderBrush = Freeze("#F0F0F3"), BorderThickness = new Thickness(0, 0, 0, 1),
-            Padding = new Thickness(0, 8, 0, 8), Child = g,
-        };
-    }
-
-    UIElement CheckBadge(bool? ok)
-    {
-        var badge = new Grid { Width = 18, Height = 18, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 1, 0, 0) };
-        badge.Children.Add(new Ellipse { Fill = ok == true ? Res("Green") : ok == false ? Res("Red") : Res("Gray") });
-        if (ok != null)
-        {
-            badge.Children.Add(new System.Windows.Shapes.Path
-            {
-                Data = (Geometry)FindResource(ok == true ? "Icon.Check" : "Icon.Close"),
-                Stroke = Brushes.White, StrokeThickness = 1.6, Width = 10, Height = 10,
-                Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-                StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round,
-                Fill = Brushes.Transparent,
-            });
-        }
-        return badge;
-    }
-
-    static string JoinReason(LiantiaoCheck c)
-    {
-        if (c.Reason.Length == 0) return c.Fix.Length == 0 ? "未通过" : "修复：" + c.Fix;
-        if (c.Fix.Length == 0) return c.Reason;
-        return c.Reason + " 修复：" + c.Fix;
-    }
-
     static string CountLine(List<LiantiaoTask> tasks)
     {
         var real = tasks.Where(t => !t.IsSelfcheck).ToList();
-        string Bit(string state, string label)
+        string Bit(string state, string label) =>
+            real.Count(t => t.State == state).ToString(CultureInfo.InvariantCulture) + " " + label;
+        string inner = string.Join(" · ", new[]
         {
-            int n = real.Count(t => t.State == state);
-            return n > 0 ? n.ToString(CultureInfo.InvariantCulture) + " " + label : "";
-        }
-        var bits = new[] { Bit("running", "执行中"), Bit("queued", "排队"), Bit("done", "完成"), Bit("failed", "失败"), Bit("interrupted", "中断") }
-            .Where(s => s.Length > 0);
-        string inner = string.Join(" · ", bits);
-        string head = real.Count.ToString(CultureInfo.InvariantCulture) + " 个";
-        return inner.Length == 0 ? head : head + "（" + inner + "）";
-    }
-
-    static string ConnLine(LiantiaoSession s)
-    {
-        string name = PartyName(s.Dispatcher, s.DispatcherDisplay);
-        bool bound = !string.IsNullOrEmpty(s.DispatcherKey);
-        if (string.IsNullOrWhiteSpace(s.ConnTag))
-            return bound ? name + "（已绑定）" : name;
-        return name + "（连接 " + s.ConnTag + (bound ? " · 已绑定" : "") + "）";
+            Bit("queued", "排队"), Bit("running", "执行中"), Bit("done", "完成"),
+            Bit("failed", "失败"), Bit("interrupted", "中断"),
+        });
+        return real.Count.ToString(CultureInfo.InvariantCulture) + " 个 · " + inner;
     }
 
     static string PartyName(string? key, string? display)
@@ -1263,6 +1375,129 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
             "grok_build" => "Grok Build",
             null or "" => "—",
             _ => key,
+        };
+    }
+
+    static string PartyTitle(LiantiaoParty p)
+    {
+        if (!string.IsNullOrWhiteSpace(p.DispatcherDisplay)) return p.DispatcherDisplay;
+        if (!string.IsNullOrWhiteSpace(p.DispatcherName)) return p.DispatcherName;
+        return "未命名派单方";
+    }
+
+    static string ProbeLabel(string? probe) => probe switch
+    {
+        "push" => "可推送",
+        "manual" => "需手动取",
+        "pending" => "探测中",
+        _ => "探测中",
+    };
+
+    static string ProbeKind(string? probe) => probe switch
+    {
+        "push" => "ok",
+        "manual" => "int",
+        "pending" => "run",
+        _ => "q",
+    };
+
+    static string? DecisionLine(LiantiaoParty p)
+    {
+        if (p.Decision == "confirmed") return "已确认放行";
+        if (p.Decision == "rejected") return "已拒绝";
+        if (p.Probe == "manual" && p.Released) return "已确认放行";
+        if (p.ConfirmRequested) return "已请求放行，等待巡检";
+        if (p.RejectRequested) return "已请求拒绝，等待巡检";
+        return null;
+    }
+
+    static bool NeedsDecision(LiantiaoParty p) =>
+        p.Probe == "manual" && !p.Released && p.Decision.Length == 0 && !p.ConfirmRequested && !p.RejectRequested;
+
+    static (string Text, string Kind) SessionStatus(LiantiaoSession s) => s.State switch
+    {
+        "active" or "checking" => ("进行中", "on"),
+        "awaiting_bind" => ("待绑定", "run"),
+        "awaiting_confirm" => ("待确认", "int"),
+        "check_failed" => ("自检未通过", "fail"),
+        "closed" => ("已关闭", "q"),
+        "expired" => ("已过期", "int"),
+        "stopped" => ("已紧急停止", "fail"),
+        _ => (s.StateLabel.Length == 0 ? "未知" : s.StateLabel, "q"),
+    };
+
+    static bool IsLive(LiantiaoSession s) =>
+        s.State is "awaiting_bind" or "awaiting_confirm" or "checking" or "active" or "check_failed";
+
+    static bool InsideButton(DependencyObject src)
+    {
+        for (DependencyObject? d = src; d != null; d = VisualTreeHelper.GetParent(d))
+            if (d is Button) return true;
+        return false;
+    }
+
+    void LoadPartyNames(string sessionId)
+    {
+        _partyByKey.Clear();
+        try
+        {
+            foreach (var p in LiantiaoStore.Parties(sessionId))
+                if (p.DispatcherKey.Length > 0) _partyByKey[p.DispatcherKey] = PartyTitle(p);
+        }
+        catch (Exception ex) { AppLog.Error("联调", ex); }
+    }
+
+    string FlowFrom(LiantiaoTask t)
+    {
+        if (t.DispatcherKey.Length > 0 && _partyByKey.TryGetValue(t.DispatcherKey, out var name) && name.Length > 0)
+            return name;
+        return PartyName(t.Dispatcher, t.DispatcherDisplay);
+    }
+
+    UIElement? FailCallout(LiantiaoTask t)
+    {
+        bool hasReason = !string.IsNullOrWhiteSpace(t.FailReason);
+        bool hasFix = !string.IsNullOrWhiteSpace(t.FailFix);
+        if (!hasReason && !hasFix) return null;
+        var sp = new StackPanel();
+        if (hasReason)
+        {
+            sp.Children.Add(new TextBlock { Text = "失败原因", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = Freeze("#9B1C14") });
+            sp.Children.Add(new TextBlock
+            {
+                Text = t.FailReason.Trim(),
+                FontSize = 12.5,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 0, 0),
+                Foreground = Freeze("#9B1C14"),
+            });
+        }
+        if (hasFix)
+        {
+            sp.Children.Add(new TextBlock
+            {
+                Text = "修复建议",
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Freeze("#9B1C14"),
+                Margin = new Thickness(0, hasReason ? 8 : 0, 0, 0),
+            });
+            sp.Children.Add(new TextBlock
+            {
+                Text = t.FailFix.Trim(),
+                FontSize = 12.5,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 0, 0),
+                Foreground = Freeze("#9B1C14"),
+            });
+        }
+        return new Border
+        {
+            Background = Res("DangerTintBg"),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(10, 8, 10, 8),
+            Margin = new Thickness(0, 0, 0, 12),
+            Child = sp,
         };
     }
 
@@ -1419,12 +1654,34 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
     static string Money(double? v) =>
         v is double n ? "$" + n.ToString("0.00##", CultureInfo.InvariantCulture) : "—";
 
-    sealed class PartyItem
+    sealed class RemainBind
     {
-        public PartyItem(string key, string label) { Key = key; Label = label; }
+        public RemainBind(LiantiaoSession session, Run left, Run total, Border bar, FrameworkElement track)
+        {
+            Session = session;
+            Left = left;
+            Total = total;
+            Bar = bar;
+            Track = track;
+        }
+        public LiantiaoSession Session { get; }
+        public Run Left { get; }
+        public Run Total { get; }
+        public Border Bar { get; }
+        public FrameworkElement Track { get; }
+    }
+
+    sealed class DecisionTag
+    {
+        public DecisionTag(string sessionId, string key, bool accept)
+        {
+            SessionId = sessionId;
+            Key = key;
+            Accept = accept;
+        }
+        public string SessionId { get; }
         public string Key { get; }
-        public string Label { get; }
-        public override string ToString() => Label;
+        public bool Accept { get; }
     }
 
     sealed class SessPick
