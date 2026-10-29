@@ -41,6 +41,8 @@
   <StreamGeometry x:Key="Icon.Overview">M4.5 5.5h15a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17V7a1.5 1.5 0 0 1 1.5-1.5z M7 9.5h4v3H7zM13 9.5h4v3h-4zM7 14h10</StreamGeometry>
   <!-- 权限 · 侧栏·权限；托盘·权限 · grid 24×24 -->
   <StreamGeometry x:Key="Icon.Permissions">M12 3.5l7 3v5.2c0 4.2-2.8 7.1-7 8.8-4.2-1.7-7-4.6-7-8.8V6.5l7-3z M9.2 12.1l1.9 1.9 3.7-3.7</StreamGeometry>
+  <!-- 联调 · 侧栏·联调；托盘·联调 · 两端节点与往返连线 · grid 24×24 -->
+  <StreamGeometry x:Key="Icon.Liantiao">M3.5 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0z M15.5 17a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0z M8.5 7H14a3 3 0 0 1 3 3v4.5 M15.5 17H10a3 3 0 0 1-3-3V9.5</StreamGeometry>
   <!-- 记忆库 · 侧栏·记忆库；托盘·记忆库 · grid 24×24 -->
   <StreamGeometry x:Key="Icon.Memory">M7 5.5h10a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z M8.5 9.5h7M8.5 12.5h7M8.5 15.5h4.5</StreamGeometry>
   <!-- 治理中心 · 侧栏·治理中心；托盘·治理中心 · grid 24×24 -->

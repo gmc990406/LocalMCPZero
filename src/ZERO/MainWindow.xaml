@@ -80,6 +80,21 @@
                         <TextBlock Grid.Column="1" Text="权限" VerticalAlignment="Center"/>
                     </Grid>
                 </RadioButton>
+                <RadioButton x:Name="NavLiantiao" Style="{StaticResource NavItem}" GroupName="MainNav"
+                             Checked="Nav_Checked" Tag="liantiao" AutomationProperties.Name="联调">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Path Style="{StaticResource NavIcon}" Data="{StaticResource Icon.Liantiao}"/>
+                        <TextBlock Grid.Column="1" Text="联调" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="LtBadge" Grid.Column="2" Text="新" FontSize="10" Foreground="White" FontWeight="SemiBold"
+                                   Background="{StaticResource Accent}" Padding="5,1" Margin="8,0,0,0"
+                                   HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                    </Grid>
+                </RadioButton>
                 <RadioButton x:Name="NavMemory" Style="{StaticResource NavItem}" GroupName="MainNav"
                              Checked="Nav_Checked" Tag="memory">
                     <Grid>
@@ -132,6 +147,15 @@
                 </RadioButton>
                     </StackPanel>
                     <StackPanel Grid.Row="1" Margin="0,8,0,2">
+                        <!-- 联调状态：有进行中的会话时显示剩余时间；自检中单独一行；否则显示未开启 -->
+                        <Border x:Name="LtStatus" Padding="10,7" Background="{StaticResource ChipBg}" CornerRadius="8" Margin="0,0,0,6" Visibility="Collapsed">
+                            <DockPanel>
+                                <Path x:Name="LtStatusIcon" Style="{StaticResource ZeroIconFill}" Width="9" Height="9" Fill="{StaticResource Gray}"
+                                      Data="{StaticResource Icon.Circle}" Margin="0,0,8,0" VerticalAlignment="Center" DockPanel.Dock="Left"/>
+                                <TextBlock x:Name="LtStatusText" FontSize="11.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"
+                                           VerticalAlignment="Center" Text="联调未开启"/>
+                            </DockPanel>
+                        </Border>
                         <!-- 视觉操作紧急停止指示：正常为浅灰；生效时变红，点击确认后解除。
                              用按钮实现：可 Tab 聚焦、Enter / 空格触发，悬停 / 按下有明暗变化，键盘焦点显示描边 -->
                         <Button x:Name="EStopIndicator" Padding="10,7" Background="{StaticResource ChipBg}" Cursor="Hand" FocusVisualStyle="{x:Null}"

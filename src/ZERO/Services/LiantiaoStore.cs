@@ -251,6 +251,22 @@ public static class LiantiaoStore
         return list;
     }
 
+    /// <summary>每个会话的正式任务数（不含自检）。历史列表用一次查询，避免逐条再查。</summary>
+    public static Dictionary<string, int> FormalTaskCounts()
+    {
+        var map = new Dictionary<string, int>();
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT session_id, COUNT(*) FROM liantiao_tasks WHERE is_selfcheck=0 GROUP BY session_id";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            string id = S(r, 0);
+            if (id.Length > 0) map[id] = (int)L(r, 1);
+        }
+        return map;
+    }
+
     /// <summary>按会话列出任务，含自检任务。调用方用 CountsInSummary 决定是否计入汇总。</summary>
     public static List<LiantiaoTask> Tasks(string? sessionId)
     {
