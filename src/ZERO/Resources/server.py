@@ -54,7 +54,8 @@ PERM_TOOLS = {
     "browser_read": ("browser_open", "browser_inspect", "browser_close"),
     "browser_control": ("browser_action",),
     "liantiao": (
-        "liantiao_open", "liantiao_dispatch", "liantiao_status", "liantiao_result",
+        "liantiao_bind", "liantiao_probe_ack", "liantiao_confirm",
+        "liantiao_dispatch", "liantiao_status", "liantiao_result",
         "liantiao_wait", "liantiao_close", "liantiao_progress", "liantiao_submit",
     ),
 }
@@ -164,6 +165,7 @@ def _disconnect_failure(name: str, t0: float, done: bool, result=None) -> dict:
         info["tool_outcome"] = "stopped_early" if stopped else "finished"
     return _norm_failure(info, name, t0)
 CLIENT_NAMES: dict = {}     # User-Agent -> 客户端名称（来自 initialize 的 clientInfo）
+CLIENT_META: dict = {}      # User-Agent -> {name, version}，供联调登记派单方
 SID_NAMES: dict = {}        # 会话标识 -> 客户端名称
 
 
@@ -512,8 +514,8 @@ NOTE_HINT = ("\n\n（ZERO 提示：完成本次任务后，请调用 history_not
 
 
 def _hist_value(key, value):
-    """历史参数脱敏。passcode 整段换成 ***，不把口令明文写入 MCP_HISTORY_DB。"""
-    if str(key).replace("-", "_").lower() == "passcode":
+    """历史参数脱敏。协调码、旧口令参数和探测编号整段换成 ***，不写入 MCP_HISTORY_DB。"""
+    if str(key).replace("-", "_").lower() in {"passcode", "code", "nonce"}:
         return "***"
     if isinstance(value, str):
         return redact(value, HIST_ARG_MAX)
@@ -599,8 +601,11 @@ def _actor() -> dict:
         scope, source, identified = sid, "mcp_session", calls >= 2
     else:
         scope, source, identified = "unbound:" + req.get("req_id", uuid.uuid4().hex), "none", False
+    meta = CLIENT_META.get(ua) or {}
     return {"type": "ai", "display": name, "key": f"{MODE}|{scope}", "session": scope, "identified": identified,
-            "source": source, "session_calls": calls, "client": ua}
+            "source": source, "session_calls": calls, "client": ua,
+            "client_name": str(meta.get("name") or "")[:80],
+            "client_version": str(meta.get("version") or "")[:40]}
 
 
 def _session_label(scope: str) -> str:
@@ -2369,7 +2374,9 @@ if LT_TOOLS:
     # 归到 read/memory，不要放进 command：liantiao_wait 最长约 100 秒，不能占命令池名额。
     # wait 另加入 SCHED_BYPASS，轮询期间不占任何调度名额。
     _PARALLEL_KIND.update({
-        "liantiao_open": "memory",
+        "liantiao_bind": "memory",
+        "liantiao_probe_ack": "memory",
+        "liantiao_confirm": "memory",
         "liantiao_dispatch": "memory",
         "liantiao_status": "read",
         "liantiao_result": "read",
@@ -2380,7 +2387,8 @@ if LT_TOOLS:
     })
     SCHED_BYPASS.add("liantiao_wait")
     WRITE_TOOLS.update({
-        "liantiao_open", "liantiao_dispatch", "liantiao_result",
+        "liantiao_bind", "liantiao_probe_ack", "liantiao_confirm",
+        "liantiao_dispatch", "liantiao_result",
         "liantiao_close", "liantiao_progress", "liantiao_submit",
     })
 
@@ -2469,11 +2477,12 @@ def _base_instructions() -> str:
                  "密码框、登录/UAC 等安全窗口和 ZERO 主窗口始终禁止操作" if "ui_action" in TOOL_NAMES else "") + "。")
     if "browser_open" in TOOL_NAMES:
         s += "可用 browser_open / browser_inspect 在隔离的浏览器中查看用户允许的网址（默认只允许本机地址）。"
-    if "liantiao_open" in TOOL_NAMES:
-        s += ("联调默认禁止。只有用户在对话中亲口给出门禁口令才能调用 liantiao_open；"
-              "不得自行猜测、复用或用其他途径索要、获取口令；口令一次有效；"
-              "不在有效会话内不得派活或取结果；执行方交回必须带任务编号和会话编号；"
-              "开启后先用 liantiao_status 看自检，再用 liantiao_result 取回自检任务结果完成放行。")
+    if "liantiao_bind" in TOOL_NAMES:
+        s += ("联调默认禁止。必须由用户在对话里亲口说出协调码才能调用 liantiao_bind；"
+              "不得猜测、复用协调码，也不得从别处获取；协调码一次有效。"
+              "绑定后先做接收能力探测：能接收就放行；不能接收就提示用户，用户确认后才放行。"
+              "不在会话内的请求不得派活、不得取结果。"
+              "执行方交回必须带任务编号和会话编号。")
     if "visual_start" in TOOL_NAMES:
         s += ("界面验收和多步界面操作请使用视觉任务会话，规则：① 先 visual_start(goal=…) 获得 visual_session_id（不能自造 ID）；"
               "② 每次动作前 visual_observe，动作用 visual_step(action, expected=…) 带后置条件，只投递未验证不算成功；"
@@ -2733,6 +2742,10 @@ async def _sniff(receive, info: dict):
                                       "capabilities": p.get("capabilities")}
                     name = " ".join(x for x in (ci.get("name"), ci.get("version")) if x)[:60] or "未知客户端"
                     CLIENT_NAMES[info["ua"]] = name
+                    CLIENT_META[info["ua"]] = {
+                        "name": str(ci.get("name") or "")[:80],
+                        "version": str(ci.get("version") or "")[:40],
+                    }
                     info["init"] = name
                     if MEMORY_DB or GOV_DB:
                         refresh_instructions(force=False)

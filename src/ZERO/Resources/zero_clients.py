@@ -446,11 +446,21 @@ def _refresh():
 
 
 def _in_session(c, key: str) -> bool:
+    live = "('awaiting_bind','awaiting_confirm','checking','active')"
     hit = c.execute(
-        "SELECT 1 FROM liantiao_sessions WHERE dispatcher_key=? AND state IN ('checking','active') LIMIT 1",
+        f"SELECT 1 FROM liantiao_sessions WHERE dispatcher_key=? AND state IN {live} LIMIT 1",
         (key,)).fetchone()
     if hit:
         return True
+    try:
+        hit = c.execute(
+            "SELECT 1 FROM liantiao_parties p JOIN liantiao_sessions s ON s.id=p.session_id"
+            f" WHERE p.dispatcher_key=? AND s.state IN {live} LIMIT 1",
+            (key,)).fetchone()
+        if hit:
+            return True
+    except Exception:
+        pass
     hit = c.execute(
         "SELECT 1 FROM liantiao_tasks WHERE state='running' AND (dispatcher_key=? OR executor=?) LIMIT 1",
         (key, key)).fetchone()

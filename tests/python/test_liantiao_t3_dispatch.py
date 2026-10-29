@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -136,16 +137,50 @@ def _bind(gov: str, actor: dict, repo: Path, job: Path, monkeypatch):
     G.set_policy(gov, "ui.stop", "0")
 
 
-def _activate(gov: str, actor: dict):
-    LT.register_check("mini_task", lambda _sid: {"ok": True, "reason": "自检任务已写回", "fix": ""})
-    sock = _listen()
-    G.set_policy(gov, "liantiao.proxy", f"http://127.0.0.1:{sock.getsockname()[1]}")
-    code, _exp = LT.new_passcode(gov)
-    opened = LT.open_session(actor, code)
-    assert opened["state"] == "checking", opened
-    marked = LT.mark_fetch_ok(opened["id"])
-    assert marked["state"] == "active", marked
-    return opened["id"], code, sock
+def _probe_box():
+    box = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                body = {}
+            box["nonce"] = str(body.get("nonce") or "")
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, fmt, *args):
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, box
+
+
+def _activate(gov: str, actor: dict, proxy_mode: str = "off", proxy_url: str = ""):
+    httpd, box = _probe_box()
+    LT.set_executor_proxy(gov, "grok_build", proxy_mode, proxy_url)
+    _sid, code, _exp = LT.begin_coordination(gov)
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/probe"
+    opened = LT.bind_session(actor, code, url)
+    assert opened.get("ok"), opened.get("code")
+    if opened.get("probe") != "push":
+        assert box.get("nonce"), "回调没有收到探测编号"
+        acked = LT.probe_ack(actor, opened["id"], box["nonce"])
+        assert acked.get("released"), acked.get("code")
+
+    class _Stop:
+        def close(self):
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+            httpd.server_close()
+
+    return opened["id"], code, _Stop()
 
 
 def _wait_row(gov: str, tid: str, states: set[str], timeout: float = 15):
@@ -156,7 +191,10 @@ def _wait_row(gov: str, tid: str, states: set[str], timeout: float = 15):
         if last["state"] in states:
             return last
         time.sleep(0.05)
-    raise AssertionError(f"{tid} 停在 {None if last is None else last['state']}，没有进入 {states}")
+    why = ""
+    if last is not None:
+        why = str(last["fail_reason"] or last["progress_json"] or "")[:240]
+    raise AssertionError(f"{tid} 停在 {None if last is None else last['state']}，没有进入 {states}；{why}")
 
 
 def _progress_text(row) -> str:
@@ -170,10 +208,13 @@ def test_two_tasks_independent_and_result(tmp_path, monkeypatch):
     job = tmp_path / "jobs"
     _bind(gov, actor, repo, job, monkeypatch)
     monkeypatch.setenv("LIANTIAO_FAKE_MODE", "ok")
-    monkeypatch.setenv("LIANTIAO_FAKE_SLEEP", "1.5")
+    monkeypatch.setenv("LIANTIAO_FAKE_SLEEP", "12")
     monkeypatch.setenv("LIANTIAO_FAKE_COST", "0.02")
     monkeypatch.setenv("LIANTIAO_FAKE_DUMP_ENV", "1")
-    sid, code, sock = _activate(gov, actor)
+    gate = _listen()
+    sid, code, sock = _activate(
+        gov, actor, "custom", f"http://127.0.0.1:{gate.getsockname()[1]}",
+    )
     try:
         first = LT.dispatch(actor, sid, "甲", "改甲", str(repo), "甲通过")
         second = LT.dispatch(actor, sid, "乙", "改乙", str(repo), "乙通过")
@@ -184,9 +225,10 @@ def test_two_tasks_independent_and_result(tmp_path, monkeypatch):
         assert LT.report_progress(actor, sid, first["id"], "正在改甲")["ok"]
         assert LT.submit_result(actor, sid, first["id"], "甲完成", ["src/A.cs"], "DONE")["ok"]
         assert LT.submit_result(actor, sid, second["id"], "乙完成", ["src/B.cs"], "FAILED")["ok"]
-        done = _wait_row(gov, first["id"], {"done"})
-        failed = _wait_row(gov, second["id"], {"failed"})
+        done = _wait_row(gov, first["id"], {"done"}, timeout=25)
+        failed = _wait_row(gov, second["id"], {"failed"}, timeout=25)
     finally:
+        gate.close()
         sock.close()
         _stop_runs()
 
@@ -201,7 +243,7 @@ def test_two_tasks_independent_and_result(tmp_path, monkeypatch):
     assert code not in prompt
     assert "正在改甲" in _progress_text(done)
     env = Path(done["worktree"], "env.txt").read_text(encoding="utf-8")
-    proxy = _one(gov, "SELECT value FROM settings WHERE key='liantiao.proxy'")["value"]
+    proxy = _one(gov, "SELECT proxy_url FROM liantiao_executors WHERE name='grok_build'")["proxy_url"]
     assert f"HTTP_PROXY={proxy}" in env and f"HTTPS_PROXY={proxy}" in env
     assert "NO_PROXY=localhost,127.0.0.1" in env
 
@@ -374,56 +416,6 @@ def test_stop_interrupts_like_close(tmp_path, monkeypatch):
         assert not created or not zvfix_env.pid_alive(parent, created)
         denied = LT.dispatch(actor, sid, "再", "再", str(repo), "过")
         assert denied["ok"] is False
-    finally:
-        sock.close()
-        _stop_runs()
-
-
-def test_selfcheck_fetch_releases_and_hides_result(tmp_path, monkeypatch):
-    gov = _fresh(tmp_path)
-    actor = _actor()
-    repo = _repo(tmp_path / "repo")
-    job = tmp_path / "jobs"
-    _bind(gov, actor, repo, job, monkeypatch)
-    monkeypatch.setenv("LIANTIAO_FAKE_MODE", "ok")
-    monkeypatch.setenv("LIANTIAO_FAKE_SLEEP", "2")
-    monkeypatch.setenv("LIANTIAO_FAKE_COST", "0.01")
-    sock = _listen()
-    G.set_policy(gov, "liantiao.proxy", f"http://127.0.0.1:{sock.getsockname()[1]}")
-
-    def pump():
-        end = time.time() + 20
-        while time.time() < end:
-            rows = _rows(gov, "SELECT id, session_id, state FROM liantiao_tasks WHERE is_selfcheck=1")
-            for row in rows:
-                if row["state"] == "running":
-                    LT.submit_result(
-                        {"key": "exec", "display": "Grok Build", "source": "chat", "type": "ai"},
-                        row["session_id"], row["id"], LT._SELFCHECK_TEXT, [], "DONE",
-                    )
-                    return
-            time.sleep(0.05)
-
-    threading.Thread(target=pump, daemon=True).start()
-    code, _exp = LT.new_passcode(gov)
-    try:
-        opened = LT.open_session(actor, code)
-        assert opened["ok"], opened
-        mini = next(it for it in opened["checks"] if it["key"] == "mini_task")
-        assert mini["ok"] is True, mini
-        assert opened["state"] == "checking"
-        fetched = LT.fetch_selfcheck(actor, opened["id"])
-        assert fetched["ok"] and fetched["released"] is True
-        assert fetched["report"] == LT._SELFCHECK_TEXT
-        assert _one(gov, "SELECT state FROM liantiao_sessions WHERE id=?", (opened["id"],))["state"] == "active"
-        task = _one(gov, "SELECT id FROM liantiao_tasks WHERE is_selfcheck=1")
-        hidden = LT.get_result(actor, opened["id"], task["id"])
-        assert hidden["ok"] is False and hidden["reason"] == "自检任务不能当正式结果取走"
-        status = LT.get_status(actor, opened["id"])
-        assert status["summary"] == {"queued": 0, "running": 0, "done": 0, "failed": 0, "interrupted": 0}
-        assert status["tasks"] and status["tasks"][0]["is_selfcheck"] is True
-        prompt = Path(job, "liantiao", f"{task['id']}.prompt.md").read_text(encoding="utf-8")
-        assert code not in prompt and LT._SELFCHECK_TEXT in prompt
     finally:
         sock.close()
         _stop_runs()

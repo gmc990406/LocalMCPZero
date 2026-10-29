@@ -231,7 +231,7 @@
                                                 <Button x:Name="DurPlus" Style="{StaticResource StepBtn}" Content="+" Click="DurPlus_Click"/>
                                             </StackPanel>
                                         </Border>
-                                        <TextBlock Grid.Column="2" Text="按 30 分钟步进，到期自动关闭，需重新过门禁" FontSize="11.5"
+                                        <TextBlock Grid.Column="2" Text="按 30 分钟步进，到期自动关闭，需重新绑定协调码" FontSize="11.5"
                                                    Foreground="{StaticResource TextTertiary}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="12,0,0,0"/>
                                     </Grid>
                                     <Grid Margin="0,10,0,0">
@@ -266,7 +266,7 @@
                             <Border Style="{StaticResource Card}" Margin="0,0,0,16">
                                 <StackPanel>
                                     <DockPanel Margin="0,0,0,8">
-                                        <TextBlock Style="{StaticResource Caption}" Text="一次性门禁口令" VerticalAlignment="Center"/>
+                                        <TextBlock Style="{StaticResource Caption}" Text="一次性协调码" VerticalAlignment="Center"/>
                                         <Border DockPanel.Dock="Right" Background="{StaticResource ChipBg}" CornerRadius="10" Padding="8,2" HorizontalAlignment="Right">
                                             <TextBlock FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}">
                                                 <Run Text="剩余 "/><Run x:Name="PassLeft" Text="——:——" FontFamily="{StaticResource MonoFont}"/>
@@ -288,7 +288,7 @@
                                     </Grid>
                                     <Border Background="{StaticResource WarnTintBg}" CornerRadius="8" Padding="10,8" Margin="0,10,0,0">
                                         <TextBlock x:Name="PassNote" FontSize="12" Foreground="#8A5300" TextWrapping="Wrap" LineHeight="20"
-                                                   Text="把口令告诉网页端 AI 才能开启联调，用一次即作废。口令 10 分钟内有效，过期后本页不再显示。"/>
+                                                   Text="把协调码告诉网页端 AI 才能绑定会话，用一次即作废。协调码 10 分钟内有效，过期后本页不再显示。"/>
                                     </Border>
                                 </StackPanel>
                             </Border>
@@ -298,9 +298,9 @@
                                     <Border Background="#F7F7F9" CornerRadius="8" Padding="12,10">
                                         <StackPanel>
                                             <TextBlock Text="· 本地必须已安装并登录 Grok Build。" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,6"/>
-                                            <TextBlock Text="· 代理 127.0.0.1:7890 必须可用（Clash Verge）。" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                                            <TextBlock Text="· 会自动使用本机的代理设置。" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,6"/>
                                             <TextBlock Text="· ZERO 与隧道必须在线；隧道地址变化时，Grok Build 的 MCP 配置也要同步更新。" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,6"/>
-                                            <TextBlock Text="· 自检通过才放行；紧急停止始终有效；会话到期自动关闭。" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                                            <TextBlock Text="· 绑定并通过接收探测后即可派活；不能接收时需你确认。紧急停止始终有效；会话到期自动关闭。" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,6"/>
                                             <TextBlock Text="· 不要使用用户自己的交互式 Grok 窗口执行联调任务。" FontSize="12.5" TextWrapping="Wrap"/>
                                         </StackPanel>
                                     </Border>

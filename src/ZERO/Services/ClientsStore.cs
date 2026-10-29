@@ -50,7 +50,8 @@ public static class ClientsStore
         using var cmd = c.CreateCommand();
         cmd.CommandText =
             "SELECT c.key, c.name, c.version, c.kind, c.access, c.first_seen, c.last_seen, c.calls, c.last_state, " +
-            "CASE WHEN EXISTS (SELECT 1 FROM liantiao_sessions s WHERE s.dispatcher_key=c.key AND s.state IN ('checking','active')) " +
+            "CASE WHEN EXISTS (SELECT 1 FROM liantiao_sessions s WHERE s.dispatcher_key=c.key AND s.state IN ('awaiting_bind','awaiting_confirm','checking','active')) " +
+            "OR EXISTS (SELECT 1 FROM liantiao_parties p JOIN liantiao_sessions s2 ON s2.id=p.session_id WHERE p.dispatcher_key=c.key AND s2.state IN ('awaiting_bind','awaiting_confirm','checking','active')) " +
             "OR EXISTS (SELECT 1 FROM liantiao_tasks t WHERE t.state='running' AND (t.dispatcher_key=c.key OR t.executor=c.key)) " +
             "THEN 1 ELSE 0 END " +
             "FROM mcp_clients c ORDER BY c.last_seen DESC";

@@ -1,9 +1,9 @@
-"""联调：设置、门禁口令、会话生命周期、放行自检、拒收。
+"""联调：协调码绑定会话、接收能力探测、多参与方、派活时检查、代理自动获取。
 
-口令只以 sha256(小写 salt 十六进制 + ":" + 口令) 的十六进制写入治理库，明文不进日志、不进文件。
-算法与 Services/LiantiaoStore.cs 的 NewPasscode 一致。
-会话状态只在本模块收尾；界面只写意图（recheck_requested / extend_requested / state=closed 且 closed_at 为空）。
-登录自检不读取凭据内容。
+协调码只以 sha256(小写 salt 十六进制 + ":" + 协调码) 的十六进制写入治理库，明文不进日志、不进文件。
+算法与 Services/LiantiaoStore.cs 的 BeginCoordination 一致。
+会话状态只在本模块收尾；界面只写意图（extend_requested / confirm_requested / reject_requested / state=closed 且 closed_at 为空）。
+登录检查不读取凭据内容。探测编号同样只存哈希。
 """
 from __future__ import annotations
 
@@ -18,10 +18,17 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
 import zero_gov as G
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
 
 NS: dict = {}
 
@@ -34,26 +41,32 @@ _REFRESH_SECONDS = (0, 604800)     # 0 = 定时刷新关闭
 _LOCK_AFTER = 5
 
 
-# 派单方与执行方工具。名称被界面和文档引用，不要改。
+# 派单方与执行方工具。协调码只能由本机界面生成，这里没有“新建协调流程”工具。
 TOOLS = (
-    "liantiao_open", "liantiao_dispatch", "liantiao_status", "liantiao_result",
+    "liantiao_bind", "liantiao_probe_ack", "liantiao_confirm",
+    "liantiao_dispatch", "liantiao_status", "liantiao_result",
     "liantiao_wait", "liantiao_close", "liantiao_progress", "liantiao_submit",
 )
 _WAIT_CAP = 100
 _WAIT_POLL = 2.0
 _SUBMIT_STATUS = {"DONE", "FAILED", "BLOCKED"}
-# 需求 §3.5。每条工具说明都带上，避免模型只读到其中一个工具就漏掉门禁。
+_MANUAL_MSG = "需要你自己去取结果，或者让 AI 来查"
+_PROBE_SEC = 45
+_HTTP_SEC = 8
+# 需求 §2.7。每条工具说明都带上，避免模型只读到其中一个工具就漏掉规则。
 _RULES = (
-    "使用规则：联调默认禁止；只有用户在对话中亲口给出门禁口令才能调用 liantiao_open；"
-    "AI 不得自行猜测、复用、或用其他途径索要/获取口令；口令一次有效；"
-    "不在有效会话内不得派活或取结果；执行方交回必须带任务编号和会话编号；"
-    "开启后先用 liantiao_status 看自检，再用 liantiao_result 取回自检任务结果完成放行。"
+    "使用规则：联调默认禁止；必须由用户在对话里亲口说出协调码才能绑定会话；"
+    "AI 不得猜测、复用协调码，也不得从别处获取；协调码一次有效；"
+    "绑定后先做接收能力探测，能接收就放行，不能接收就提示用户、用户确认后才放行；"
+    "不在会话内的请求不得派活、不得取结果；执行方交回必须带任务编号和会话编号。"
 )
 _DOCS = {
-    "liantiao_open": "开启联调会话。passcode 只能是用户在本次对话里亲口给出的门禁口令。返回会话编号和自检进度。错误信息不会回显口令。",
-    "liantiao_dispatch": "向已放行的会话派活。返回任务编号。workdir 必须在联调工作根目录内。",
-    "liantiao_status": "查看会话或单个任务的进度。不给 task_id 时列出本会话全部任务，并带上自检五项的状态。",
-    "liantiao_result": "取回任务结果（汇报、改动文件、STATUS）。任务若是自检任务，走自检取回路径，通过后放行第 5 项。",
+    "liantiao_bind": "用用户在本次对话里亲口说出的协调码绑定已有会话，并提供回调地址做接收能力探测。协调码一次有效。错误信息不会回显协调码。不能用本工具新建协调流程或自取协调码。",
+    "liantiao_probe_ack": "把回调地址收到的探测编号原样回传。编号相符才算可推送；不相符或超时则需要用户确认后才能派活。",
+    "liantiao_confirm": "本机用户确认或拒绝放行。网页端派单方调用会被拒绝。真正生效的是界面写入的确认意图，由巡检执行。",
+    "liantiao_dispatch": "向已放行的会话派活。executor 指定执行方，空则用 Grok Build。返回任务编号。workdir 必须在联调工作根目录内。执行方当时不可用时，这个任务失败并写明原因，不影响同会话的其他任务。",
+    "liantiao_status": "查看会话或单个任务的进度。不给 task_id 时只列出本派单方在本会话的任务。",
+    "liantiao_result": "取回本派单方自己派的任务结果（汇报、改动文件、STATUS）。其他派单方的任务取不到。",
     "liantiao_wait": "等到任务结束或超时后返回。timeout_sec 默认 60，上限 100（MCP 请求超时约 120 秒）。每 2 秒查一次，不占调度名额。",
     "liantiao_close": "关闭会话。未完成的任务会标为中断，之后不能再向该会话派活。",
     "liantiao_progress": "执行方汇报进度。必须同时带会话编号和任务编号，对不上会被拒收。",
@@ -72,6 +85,7 @@ _STABLE = {
     "缺少 STATUS": "BAD_ARGUMENT",
     "STATUS 无效": "STATUS_INVALID",
     "自检任务不能当正式结果取走": "SELFCHECK_NOT_RESULT",
+    "非本任务派单方": "NOT_TASK_OWNER",
     "紧急停止": "EMERGENCY_STOP",
     "联调总开关已关闭": "LIANTIAO_DISABLED",
     "未配置工作根目录": "WORKROOT_MISSING",
@@ -81,17 +95,22 @@ _STABLE = {
 }
 _HINTS = {
     "LIANTIAO_DISABLED": ["请用户在 ZERO 中打开联调总开关后再试"],
-    "PASSCODE_WRONG": ["请用户在对话中重新给出 ZERO 界面上的门禁口令，不要猜测或复用旧口令"],
-    "PASSCODE_USED": ["口令已使用：请用户在 ZERO 重新生成门禁口令并在对话中告知"],
-    "PASSCODE_EXPIRED": ["口令已过期：请用户在 ZERO 重新生成门禁口令并在对话中告知"],
-    "PASSCODE_NONE": ["请用户在 ZERO 生成门禁口令并在对话中告知后再调用 liantiao_open"],
-    "SESSION_UNBOUND": ["请在请求头提供 x-zero-conversation-id，或保持同一个 MCP 会话后再开启"],
+    "PASSCODE_WRONG": ["请用户在对话中重新说出 ZERO 界面上的协调码，不要猜测或复用旧协调码"],
+    "PASSCODE_USED": ["协调码已使用：请用户在 ZERO 再生成一张协调码并在对话中告知"],
+    "PASSCODE_EXPIRED": ["协调码已过期：请用户在 ZERO 重新生成协调码并在对话中告知"],
+    "PASSCODE_NONE": ["请用户在 ZERO 新建协调流程，并把协调码在对话中告知后再调用 liantiao_bind"],
+    "SESSION_UNBOUND": ["请在请求头提供 x-zero-conversation-id，或保持同一个 MCP 会话后再绑定"],
     "SESSION_BUSY": ["已有进行中的联调会话：先 liantiao_close，或继续使用现有会话"],
     "SESSION_MISMATCH": ["用 liantiao_status 确认会话编号后再试"],
-    "SESSION_NOT_RELEASED": ["先用 liantiao_status 看自检，再用 liantiao_result 取回自检任务结果完成放行"],
-    "SESSION_CLOSED": ["会话已结束：需要用户给出新的门禁口令后重新 liantiao_open"],
-    "SESSION_EXPIRED": ["会话已到期：请用户生成新口令后重新 liantiao_open"],
-    "NOT_DISPATCHER": ["只有本会话绑定的派单方可以查询或取回结果"],
+    "SESSION_NOT_RELEASED": ["绑定后先完成接收能力探测；不能接收时请用户在 ZERO 确认后再派活"],
+    "NOT_RELEASED": ["需要你自己去取结果，或者让 AI 来查。请用户在 ZERO 确认放行后再派活"],
+    "PROBE_PENDING": ["用 liantiao_probe_ack 原样回传回调里收到的探测编号"],
+    "RELEASE_REJECTED": ["用户已拒绝放行，这个派单方不能派活"],
+    "NOT_USER": ["请用户在 ZERO 界面确认或拒绝放行，网页端不能代为确认"],
+    "SESSION_CLOSED": ["会话已结束：需要用户在 ZERO 新建协调流程后再绑定"],
+    "SESSION_EXPIRED": ["会话已到期：请用户新建协调流程后再 liantiao_bind"],
+    "NOT_DISPATCHER": ["只有本会话里绑定的派单方可以查询或取回自己的任务"],
+    "NOT_TASK_OWNER": ["只有派活的那个派单方可以取这个任务的结果"],
     "NOT_READY": ["任务尚未结束：用 liantiao_status 查看进度，或 liantiao_wait 等待"],
     "NOT_FOUND": ["用 liantiao_status 确认任务编号后再试"],
     "TASK_FINISHED": ["任务已结束：用 liantiao_result 取回结果，不要重复交回"],
@@ -104,7 +123,7 @@ _HINTS = {
     "STATUS_INVALID": ["status 只能是 DONE、FAILED 或 BLOCKED"],
     "TIMEOUT": ["用 liantiao_status 查看当前进度，需要的话再调用 liantiao_wait"],
     "CANCELLED": ["先用 liantiao_status 确认状态，不要假定任务已完成"],
-    "CHECK_MISSING": ["先 liantiao_open，再用 liantiao_status 确认自检已经跑过"],
+    "CHECK_MISSING": ["这个会话没有可取回的自检结果"],
     "REVISION_CONFLICT": ["稍后重试这一次调用"],
     "REJECTED": ["按 message 处理；不在有效会话内不要派活或取结果"],
 }
@@ -130,7 +149,7 @@ def register(mcp, ns: dict) -> list:
         return []
     for fn in (liantiao_status, liantiao_wait):
         mcp.tool(annotations=ro)(_with_rules(fn))
-    for fn in (liantiao_open, liantiao_result, liantiao_close, liantiao_progress):
+    for fn in (liantiao_bind, liantiao_probe_ack, liantiao_confirm, liantiao_result, liantiao_close, liantiao_progress):
         mcp.tool(annotations=note)(_with_rules(fn))
     for fn in (liantiao_dispatch, liantiao_submit):
         mcp.tool(annotations=rw)(_with_rules(fn))
@@ -193,10 +212,14 @@ def _human(raw: str, reason: str, detail: str, code: str) -> str:
     else:
         text = {
             "LIANTIAO_DISABLED": "联调总开关已关闭",
-            "PASSCODE_WRONG": "门禁口令错误",
-            "PASSCODE_USED": "门禁口令已使用",
-            "PASSCODE_EXPIRED": "门禁口令已过期",
-            "PASSCODE_NONE": "没有有效的门禁口令",
+            "PASSCODE_WRONG": "协调码错误",
+            "PASSCODE_USED": "协调码已使用",
+            "PASSCODE_EXPIRED": "协调码已过期",
+            "PASSCODE_NONE": "没有有效的协调码",
+            "NOT_RELEASED": _MANUAL_MSG,
+            "PROBE_PENDING": "接收能力探测尚未完成",
+            "RELEASE_REJECTED": "用户已拒绝放行",
+            "NOT_USER": "请用户在 ZERO 界面确认或拒绝",
         }.get(code, "已拒绝")
     if detail and text and detail not in text and any(k in text for k in ("目录", "工作", "代理")):
         text = f"{text}：{detail}"
@@ -227,32 +250,79 @@ def _task_fields(view: dict) -> dict:
     return out
 
 
-def liantiao_open(passcode: str) -> str:
-    """开启联调会话。"""
-    secret = "" if passcode is None else str(passcode)
-    got = open_session(_caller(), secret)
+def liantiao_bind(code: str, callback_url: str = "") -> str:
+    """用协调码绑定会话并开始接收能力探测。"""
+    secret = "" if code is None else str(code)
+    got = bind_session(_caller(), secret, callback_url)
     _fail(got, secret)
     released = bool(got.get("released"))
+    probe = got.get("probe") or ""
+    if released:
+        message = "已绑定，可以接收完成通知，可以直接派活"
+        nxt = ["用 liantiao_dispatch 派活"]
+    elif probe == "pending":
+        message = "已绑定，探测已发到回调地址。请用 liantiao_probe_ack 原样回传编号，不能只说自己能接收。"
+        nxt = ["从回调消息里取出编号，调用 liantiao_probe_ack"]
+    else:
+        message = _MANUAL_MSG
+        nxt = ["请用户在 ZERO 确认放行后再派活；用户拒绝则不能派活"]
     body = {
         "ok": True,
         "session_id": got.get("id") or "",
         "id": got.get("id") or "",
         "state": got.get("state") or "",
         "released": released,
-        "checks": got.get("checks") or [],
-        "message": "会话已开启，自检已通过" if released else "会话已开启，请先看自检再取回自检结果",
-        "next_actions": ["用 liantiao_dispatch 派活"] if released else [
-            "用 liantiao_status 查看自检进度",
-            "自检任务结束后用 liantiao_result 取回自检结果，五项通过后才放行",
-        ],
+        "probe": probe,
+        "message": message,
+        "next_actions": nxt,
     }
     return _dump(body)
 
 
-def liantiao_dispatch(session_id: str, title: str, prompt: str, workdir: str, acceptance: str = "") -> str:
-    """派活。"""
-    got = dispatch(_caller(), session_id, title, prompt, workdir, acceptance)
+def liantiao_probe_ack(session_id: str, nonce: str) -> str:
+    """回传探测编号。"""
+    secret = "" if nonce is None else str(nonce)
+    got = probe_ack(_caller(), session_id, secret)
+    _fail(got, secret)
+    released = bool(got.get("released"))
+    body = {
+        "ok": True,
+        "session_id": got.get("id") or str(session_id or "").strip(),
+        "state": got.get("state") or "",
+        "released": released,
+        "probe": got.get("probe") or "",
+        "message": "可以推送，已放行" if released else (got.get("message") or _MANUAL_MSG),
+        "next_actions": ["用 liantiao_dispatch 派活"] if released else ["请用户在 ZERO 确认放行后再派活"],
+    }
+    return _dump(body)
+
+
+def liantiao_confirm(session_id: str, accept: bool = False) -> str:
+    """本机用户确认或拒绝放行。网页端调用会被拒绝。"""
+    got = confirm_release(_caller(), session_id, bool(accept))
     _fail(got)
+    return _dump({
+        "ok": True,
+        "session_id": got.get("id") or str(session_id or "").strip(),
+        "released": bool(got.get("released")),
+        "state": got.get("state") or "",
+        "message": "已确认放行" if got.get("released") else "已拒绝放行",
+    })
+
+
+def liantiao_dispatch(session_id: str, title: str, prompt: str, workdir: str, acceptance: str = "", executor: str = "") -> str:
+    """派活。"""
+    got = dispatch(_caller(), session_id, title, prompt, workdir, acceptance, executor)
+    _fail(got)
+    failed = (got.get("state") or "") == "failed"
+    reason = got.get("fail_reason") or ""
+    fix = got.get("fail_fix") or ""
+    if failed:
+        message = "这个任务失败了：" + reason if reason else "这个任务失败了"
+        nxt = [fix] if fix else ["看任务卡上的原因和修复办法，修好后重新派一个任务"]
+    else:
+        message = "已派活"
+        nxt = ["用 liantiao_status 查看进度", "用 liantiao_wait 等到结束，再用 liantiao_result 取回"]
     return _dump({
         "ok": True,
         "task_id": got.get("id") or "",
@@ -260,8 +330,11 @@ def liantiao_dispatch(session_id: str, title: str, prompt: str, workdir: str, ac
         "session_id": str(session_id or "").strip(),
         "state": got.get("state") or "",
         "gov_task_id": got.get("gov_task_id") or "",
-        "message": "已派活",
-        "next_actions": ["用 liantiao_status 查看进度", "用 liantiao_wait 等到结束，再用 liantiao_result 取回"],
+        "executor": got.get("executor") or "",
+        "fail_reason": reason,
+        "fail_fix": fix,
+        "message": message,
+        "next_actions": nxt,
     })
 
 
@@ -303,46 +376,17 @@ def liantiao_status(session_id: str, task_id: str = "") -> str:
 
 
 def _take_result(actor, sid: str, task_id: str) -> dict:
-    """自检任务走取回放行；正式任务走 get_result。"""
-    sid_s = str(sid or "").strip()
-    tid = str(task_id or "").strip()
-    gov = _gov()
-    row = _fetch(gov, tid) if gov and tid else None
-    if row and int(row["is_selfcheck"] or 0) and str(row["session_id"] or "") == sid_s:
-        _sess, err = _require_owner(actor, sid_s, "fetch_selfcheck")
-        if err:
-            return err
-        if row["state"] not in ("done", "failed", "interrupted"):
-            return {
-                "ok": False, "ready": False, "code": "NOT_READY", "reason": "自检任务尚未完成",
-                "detail": row["state"] or "", "id": tid, "released": False,
-            }
-        marked = mark_fetch_ok(sid_s)
-        if not marked.get("ok"):
-            return marked
-        view = _view(row)
-        view.update({
-            "ok": True, "ready": True, "code": "", "detail": "",
-            "session_state": marked.get("state") or "",
-            "released": bool(marked.get("released")),
-            "checks": marked.get("checks") or [],
-        })
-        return view
-    return get_result(actor, sid_s, tid)
+    return get_result(actor, str(sid or "").strip(), str(task_id or "").strip())
 
 
 def liantiao_result(session_id: str, task_id: str) -> str:
-    """取结果。自检任务取回后放行。"""
+    """取结果。只有派活的派单方能取到。"""
     got = _take_result(_caller(), session_id, task_id)
     _fail(got)
     body = _task_fields(got)
     body["ok"] = True
-    body["message"] = "已取回自检结果" if body.get("is_selfcheck") else "已取回结果"
-    if body.get("is_selfcheck") and not body.get("released"):
-        body["next_actions"] = ["自检尚未全部通过：看 checks 里失败的一项，修复后重新自检"]
-    elif body.get("is_selfcheck"):
-        body["next_actions"] = ["会话已放行：用 liantiao_dispatch 派活"]
-    elif not body.get("ready", True):
+    body["message"] = "已取回结果"
+    if not body.get("ready", True):
         body["next_actions"] = ["任务尚未结束：用 liantiao_wait 或稍后再 liantiao_result"]
     return _dump(body)
 
@@ -441,7 +485,7 @@ def liantiao_submit(session_id: str, task_id: str, report: str, changed_files: s
 
 
 def sweep(log=None):
-    """执行库里的意图：到期、总开关关闭、紧急停止、界面关闭收尾、延长、重新自检。
+    """执行库里的意图：确认或拒绝放行、探测超时、到期、总开关关闭、紧急停止、界面关闭收尾、延长。
 
     没有治理库、或这一轮没有可做的事，返回 None（与 T1 的占位契约一致）。
     """
@@ -511,7 +555,7 @@ def settings(pol: dict | None) -> dict:
         "passcode_minutes": _as_int(pol.get("liantiao.passcode_minutes", G.DEFAULTS.get("liantiao.passcode_minutes")), "liantiao.passcode_minutes"),
         "workroot": _text(pol, "liantiao.workroot", True),
         "grok_exe": _text(pol, "liantiao.grok_exe", False),
-        "proxy": _text(pol, "liantiao.proxy", False),
+        "proxy": _text(pol, "liantiao.proxy", True),
         "online_minutes": _as_int(pol.get("clients.online_minutes", G.DEFAULTS.get("clients.online_minutes")), "clients.online_minutes"),
         "auto_refresh_seconds": _as_int(pol.get("clients.auto_refresh_seconds", G.DEFAULTS.get("clients.auto_refresh_seconds")), "clients.auto_refresh_seconds"),
     }
@@ -611,7 +655,7 @@ def consume_passcode(gov: str, code, who) -> tuple[bool, str]:
 
 
 # ======================= 会话、自检、拒收 =======================
-_LIVE = ("checking", "active", "check_failed")
+_LIVE = ("awaiting_bind", "awaiting_confirm", "checking", "active", "check_failed")
 _TERMINAL = ("closed", "expired", "stopped")
 _RECHECK = ("checking", "check_failed")
 _HARD_CHECKS = ("grok_exe", "grok_login", "proxy", "mini_task")
@@ -634,10 +678,10 @@ _REASON_TEXT = {
     "LIANTIAO_DISABLED": "联调总开关已关闭",
     "SESSION_BUSY": "已有进行中的联调会话",
     "SESSION_UNBOUND": "无法识别连接，需要保持同一 MCP 会话",
-    "PASSCODE_WRONG": "门禁口令错误",
-    "PASSCODE_EXPIRED": "门禁口令已过期",
-    "PASSCODE_USED": "门禁口令已使用",
-    "PASSCODE_NONE": "没有有效的门禁口令",
+    "PASSCODE_WRONG": "协调码错误",
+    "PASSCODE_EXPIRED": "协调码已过期",
+    "PASSCODE_USED": "协调码已使用",
+    "PASSCODE_NONE": "没有有效的协调码",
     "REVISION_CONFLICT": "会话刚被修改，请重试",
     "SESSION_CLOSED": "会话已结束",
     "SESSION_EXPIRED": "会话已到期",
@@ -669,7 +713,12 @@ def _norm_actor(actor) -> dict:
     display = str(actor.get("display") or "未知连接").strip()[:80] or "未知连接"
     source = str(actor.get("source") or "none").strip()[:40] or "none"
     kind = str(actor.get("type") or "").strip()[:40]
-    return {"key": key, "display": display, "source": source, "type": kind}
+    name = str(actor.get("client_name") or display).strip()[:80] or display
+    version = str(actor.get("client_version") or "").strip()[:40]
+    return {
+        "key": key, "display": display, "source": source, "type": kind,
+        "client_name": name, "client_version": version,
+    }
 
 
 def conn_tag(key: str) -> str:
@@ -843,7 +892,7 @@ def _login_by_file(ms: int) -> dict:
     if name:
         return _item("grok_login", True, f"判定方式：凭据文件存在（{name}，未读取内容）", "", ms)
     return _item("grok_login", False, "判定方式：凭据文件不存在（未读取内容）",
-                 "在终端运行 grok 并完成登录，然后重新自检", ms)
+                 "在终端运行 grok 并完成登录", ms)
 
 
 def _check_login(exe: str) -> tuple[dict, str]:
@@ -859,7 +908,7 @@ def _check_login(exe: str) -> tuple[dict, str]:
                 return _item("grok_login", True, f"判定方式：grok {label}（未记录输出）", "", ms), "command"
             return _item(
                 "grok_login", False, f"判定方式：grok {label} 未通过（未记录输出）",
-                "在终端运行 grok 并完成登录，然后重新自检", ms,
+                "在终端运行 grok 并完成登录", ms,
             ), "command"
     ms = int((time.perf_counter() - t0) * 1000)
     return _login_by_file(ms), "credential_file"
@@ -894,9 +943,9 @@ def _check_proxy(proxy: str) -> dict:
     if not ep:
         ms = int((time.perf_counter() - t0) * 1000)
         return _item("proxy", False, f"代理地址无法解析：{proxy or '（未配置）'}",
-                     "在联调设置中把代理改成 http://127.0.0.1:7890", ms)
+                     "检查该执行方的代理地址，或改成跟随系统、不用代理", ms)
     host, port = ep
-    fix = f"打开 Clash Verge 并确认端口 {port}"
+    fix = "检查本机代理是否已启动，或把该执行方设为不用代理"
     try:
         with socket.create_connection((host, port), timeout=3):
             pass
@@ -1040,18 +1089,194 @@ def _store_checks(gov: str, sid: str, items: list, via: str, trigger: str) -> st
     return new_state
 
 
-def _busy_row(c):
+def _live_row(c):
+    marks = ",".join("?" * len(_LIVE))
     return c.execute(
-        "SELECT id FROM liantiao_sessions WHERE state IN ('checking','active') ORDER BY opened_at DESC LIMIT 1"
+        f"SELECT id FROM liantiao_sessions WHERE state IN ({marks}) ORDER BY opened_at DESC LIMIT 1",
+        _LIVE,
     ).fetchone()
 
 
-def open_session(actor, passcode) -> dict:
-    """开启联调会话。拒绝顺序：总开关、已有 checking/active、无法识别的连接、口令。
+def _mint_code(now: float, minutes: int) -> tuple[str, str, str, float]:
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    salt_hex = secrets.token_bytes(16).hex()
+    return code, salt_hex, _hash(salt_hex, code), now + minutes * 60
 
-    口令在无法识别的连接上不会被消费。前三项自检在本函数里同步跑完；五项里有硬失败则 check_failed，
-    只差网页端取回时保持 checking，五项都过才是 active。
+
+def _insert_code(c, sid: str, now: float, minutes: int) -> tuple[str, float]:
+    """作废所有未使用的码，再写入一张绑定到会话的新协调码。明文只随返回值离开，不写日志。"""
+    code, salt_hex, digest, expires = _mint_code(now, minutes)
+    c.execute("UPDATE liantiao_passcodes SET used_at=?, used_by='superseded' WHERE used_at IS NULL", (now,))
+    c.execute(
+        "INSERT INTO liantiao_passcodes(salt, hash, created_at, expires_at, attempts, session_id) VALUES(?,?,?,?,0,?)",
+        (salt_hex, digest, now, expires, sid),
+    )
+    return code, expires
+
+
+def _open_awaiting(c, now: float, sess_minutes: int) -> str:
+    sid = _next_id(c, datetime.datetime.now())
+    exp = now + sess_minutes * 60
+    c.execute(
+        "INSERT INTO liantiao_sessions(id, state, dispatcher, executor, dispatcher_key, dispatcher_display,"
+        " conn_tag, opened_at, expires_at, closed_at, close_reason, check_json, recheck_requested,"
+        " extend_requested, revision) VALUES(?,?,?,?,?,?,?,?,?,NULL,'','{}',0,0,1)",
+        (sid, "awaiting_bind", "", "", "", "", "", now, exp),
+    )
+    return sid
+
+
+def begin_coordination(gov: str):
+    """本机新建协调流程：没有进行中的会话就建一个 awaiting_bind，并签发一张协调码。
+
+    已有进行中的会话时不另开会话，只在同一会话上再签发一张码（同时作废尚未使用的旧码）。
+    返回 (会话编号, 明文, 到期 unix 秒)。明文不得写入日志。
     """
+    _ready(gov)
+    pol = settings(G.get_policy(gov))
+    now = time.time()
+    with G.tx(gov) as c:
+        live = _live_row(c)
+        sid = live["id"] if live else _open_awaiting(c, now, int(pol["session_minutes"]))
+        code, expires = _insert_code(c, sid, now, int(pol["passcode_minutes"]))
+    return sid, code, expires
+
+
+def issue_code(gov: str, session_id: str):
+    """给一个尚未结束的会话再签发一张协调码。会话不存在或已结束时返回 None。"""
+    _ready(gov)
+    sid = str(session_id or "").strip()
+    pol = settings(G.get_policy(gov))
+    now = time.time()
+    with G.tx(gov) as c:
+        row = c.execute("SELECT state, closed_at FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
+        if not row or row["state"] in _TERMINAL or row["closed_at"] is not None:
+            return None
+        return _insert_code(c, sid, now, int(pol["passcode_minutes"]))
+
+
+def _cell(row, name: str, default=""):
+    try:
+        val = row[name]
+    except (IndexError, KeyError):
+        return default
+    return default if val is None else val
+
+
+def _take_code_c(c, text: str, who_text: str, now: float) -> tuple[bool, str, str]:
+    """消费绑定了会话的协调码。session_id 为空的旧口令行不参与，避免被绑定流程烧掉。"""
+    rows = c.execute(
+        "SELECT id, salt, hash, expires_at, used_at, attempts, session_id FROM liantiao_passcodes ORDER BY id DESC"
+    ).fetchall()
+    coord = [row for row in rows if str(_cell(row, "session_id"))]
+    if not coord:
+        return False, "PASSCODE_NONE", ""
+    matched = None
+    for row in coord:
+        digest = _hash(row["salt"] or "", text)
+        if _eq(digest, (row["hash"] or "").lower()) and matched is None:
+            matched = row
+    if matched is not None:
+        if matched["used_at"]:
+            return False, "PASSCODE_USED", ""
+        if float(matched["expires_at"] or 0) <= now:
+            return False, "PASSCODE_EXPIRED", ""
+        c.execute(
+            "UPDATE liantiao_passcodes SET used_at=?, used_by=? WHERE id=? AND used_at IS NULL",
+            (now, who_text, matched["id"]),
+        )
+        if c.execute("SELECT changes()").fetchone()[0] == 0:
+            return False, "PASSCODE_USED", ""
+        return True, "", str(matched["session_id"] or "")
+    target = next((row for row in coord if not row["used_at"]), None)
+    if target is not None:
+        attempts = int(target["attempts"] or 0) + 1
+        if attempts >= _LOCK_AFTER:
+            c.execute(
+                "UPDATE liantiao_passcodes SET attempts=?, used_at=?, used_by='locked' WHERE id=? AND used_at IS NULL",
+                (attempts, now, target["id"]),
+            )
+        else:
+            c.execute("UPDATE liantiao_passcodes SET attempts=? WHERE id=?", (attempts, target["id"]))
+    return False, "PASSCODE_WRONG", ""
+
+
+def _callback_ok(url: str) -> bool:
+    if not url:
+        return True
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def _promote(c, sid: str) -> str:
+    """有放行的参与方则会话进入 active；已绑定但都没放行则 awaiting_confirm。终态不动。"""
+    row = c.execute("SELECT state, revision, closed_at FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
+    if not row or row["state"] in _TERMINAL or row["closed_at"] is not None:
+        return row["state"] if row else ""
+    released = c.execute(
+        "SELECT COUNT(*) AS n FROM liantiao_parties WHERE session_id=? AND released=1", (sid,),
+    ).fetchone()["n"]
+    parties = c.execute(
+        "SELECT COUNT(*) AS n FROM liantiao_parties WHERE session_id=?", (sid,),
+    ).fetchone()["n"]
+    if int(released or 0) > 0:
+        new = "active"
+    elif int(parties or 0) > 0:
+        new = "awaiting_confirm"
+    else:
+        new = "awaiting_bind"
+    if row["state"] != new:
+        _cas(c, sid, int(row["revision"]), {"state": new})
+    return new
+
+
+def _upsert_party(c, sid: str, actor: dict, url: str, probe: str, salt: str, digest: str, deadline, now: float) -> None:
+    c.execute(
+        "INSERT INTO liantiao_parties(session_id, dispatcher_key, dispatcher_name, dispatcher_version,"
+        " dispatcher_display, conn_tag, callback_url, probe, nonce_salt, nonce_hash, probe_deadline,"
+        " released, confirm_requested, reject_requested, decision, created_at, updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,0,0,0,'',?,?)"
+        " ON CONFLICT(session_id, dispatcher_key) DO UPDATE SET"
+        " dispatcher_name=excluded.dispatcher_name, dispatcher_version=excluded.dispatcher_version,"
+        " dispatcher_display=excluded.dispatcher_display, conn_tag=excluded.conn_tag,"
+        " callback_url=excluded.callback_url, probe=excluded.probe, nonce_salt=excluded.nonce_salt,"
+        " nonce_hash=excluded.nonce_hash, probe_deadline=excluded.probe_deadline, released=0,"
+        " confirm_requested=0, reject_requested=0, decision='', updated_at=excluded.updated_at",
+        (sid, actor["key"], actor["client_name"][:80], actor["client_version"][:40],
+         actor["display"], conn_tag(actor["key"]), url[:500], probe, salt, digest, deadline, now, now),
+    )
+
+
+def _bind_view(sid: str, state: str, released: bool, probe: str, tag: str, message: str = "") -> dict:
+    return {
+        "ok": True, "id": sid, "state": state, "released": bool(released), "probe": probe,
+        "conn_tag": tag, "code": "", "detail": "", "message": message,
+    }
+
+
+def _mark_manual(gov: str, sid: str, key: str) -> None:
+    now = time.time()
+    with G.tx(gov) as c:
+        c.execute(
+            "UPDATE liantiao_parties SET probe='manual', nonce_salt='', nonce_hash='', updated_at=?"
+            " WHERE session_id=? AND dispatcher_key=? AND probe='pending'",
+            (now, sid, key),
+        )
+
+
+def _read_party(gov: str, sid: str, key: str):
+    with G.ro(gov) as c:
+        return c.execute(
+            "SELECT * FROM liantiao_parties WHERE session_id=? AND dispatcher_key=?",
+            (sid, key),
+        ).fetchone()
+
+
+def bind_session(actor, code, callback_url: str = "") -> dict:
+    """用协调码把当前连接登记为会话的派单方，并向回调地址发探测。码在无法识别的连接上不会被消费。"""
     actor = _norm_actor(actor)
     gov = _gov()
     if not gov:
@@ -1059,61 +1284,188 @@ def open_session(actor, passcode) -> dict:
     _ready(gov)
     if not enabled():
         detail = _REASON_TEXT["LIANTIAO_DISABLED"]
-        reject(actor, "open_session", "LIANTIAO_DISABLED", detail)
+        reject(actor, "bind_session", "LIANTIAO_DISABLED", detail)
         return _denied("LIANTIAO_DISABLED", detail)
+    url = "" if callback_url is None else str(callback_url).strip()
+    if not _callback_ok(url):
+        reject(actor, "bind_session", "回调地址无效", "")
+        return {"ok": False, "code": "BAD_ARGUMENT", "reason": "回调地址无效", "detail": "", "id": "", "released": False}
+    if actor["source"] == "none" or not actor["key"]:
+        detail = "无法识别连接，需要保持同一 MCP 会话（请在请求头提供 x-zero-conversation-id，或保持同一个 MCP 会话后再绑定）"
+        reject(actor, "bind_session", "SESSION_UNBOUND", detail)
+        return _denied("SESSION_UNBOUND", detail)
 
-    created = None
+    now = time.time()
+    nonce = secrets.token_hex(16) if url else ""
+    salt = secrets.token_bytes(16).hex() if url else ""
+    digest = _hash(salt, nonce) if url else ""
+    deadline = now + _PROBE_SEC if url else None
+    probe = "pending" if url else "manual"
     denied = None
+    bound = None
     with G.tx(gov) as c:
-        busy = _busy_row(c)
-        if busy:
-            detail = f"已有会话 {busy['id']}"
-            _reject_c(c, actor, "open_session", "SESSION_BUSY", detail)
-            denied = _denied("SESSION_BUSY", detail)
-        elif actor["source"] == "none":
-            detail = "无法识别连接，需要保持同一 MCP 会话（请在请求头提供 x-zero-conversation-id，或保持同一个 MCP 会话后再开启）"
-            _reject_c(c, actor, "open_session", "SESSION_UNBOUND", detail)
-            denied = _denied("SESSION_UNBOUND", detail)
+        text = "" if code is None else str(code).strip()
+        ok, why, sid = _take_code_c(c, text, _source_label(actor)[:200], now)
+        if not ok:
+            detail = _REASON_TEXT.get(why, why)
+            _reject_c(c, actor, "bind_session", why, detail)
+            denied = _denied(why, detail)
         else:
-            now = time.time()
-            text = "" if passcode is None else str(passcode).strip()
-            ok, why = _consume_passcode_c(c, text, _source_label(actor)[:200], now)
-            if not ok:
-                detail = _REASON_TEXT.get(why, why)
-                _reject_c(c, actor, "open_session", why, detail)
-                denied = _denied(why, detail)
+            sess = c.execute("SELECT * FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
+            if not sess or sess["state"] in _TERMINAL or sess["closed_at"] is not None:
+                _reject_c(c, actor, "bind_session", "会话已结束", sid)
+                denied = {"ok": False, "code": "SESSION_CLOSED", "reason": "会话已结束", "detail": sid, "id": sid, "released": False}
+            elif float(sess["expires_at"] or 0) <= now:
+                _reject_c(c, actor, "bind_session", "SESSION_EXPIRED", sid)
+                denied = _denied("SESSION_EXPIRED", "会话已到期", sid)
             else:
-                pol = settings(G.get_policy(gov))
-                sid = _next_id(c, datetime.datetime.now())
-                exp = now + int(pol["session_minutes"]) * 60
-                tag = conn_tag(actor["key"])
-                c.execute(
-                    "INSERT INTO liantiao_sessions(id, state, dispatcher, executor, dispatcher_key, dispatcher_display,"
-                    " conn_tag, opened_at, expires_at, closed_at, close_reason, check_json, recheck_requested,"
-                    " extend_requested, revision) VALUES(?,?,?,?,?,?,?,?,?,NULL,'','{}',0,0,1)",
-                    (sid, "checking", pol["dispatcher"], pol["executor"], actor["key"], actor["display"], tag, now, exp),
-                )
-                created = {"id": sid, "conn_tag": tag}
+                if not (sess["dispatcher_key"] or ""):
+                    c.execute(
+                        "UPDATE liantiao_sessions SET dispatcher=?, dispatcher_key=?, dispatcher_display=?, conn_tag=?,"
+                        " revision=revision+1 WHERE id=? AND dispatcher_key=''",
+                        (actor["client_name"][:80], actor["key"], actor["display"], conn_tag(actor["key"]), sid),
+                    )
+                _upsert_party(c, sid, actor, url, probe, salt, digest, deadline, now)
+                state = _promote(c, sid)
+                bound = (sid, state, conn_tag(actor["key"]))
     if denied is not None:
-        _audit("open_session", denied.get("id") or "", "reject", False, f"{denied['code']} {denied['detail']}")
+        _audit("bind_session", denied.get("id") or "", "reject", False, f"{denied['code']} {denied.get('detail') or ''}")
         return denied
-    sid = created["id"]
-    _audit("liantiao_session", sid, "checking", True, "开启会话")
-    try:
-        items, via = run_checks(sid)
-    except Exception:
-        items, via = ([
-            _item("grok_exe", False, "自检执行失败", "查看 Grok Build 路径后重新自检", 0),
-            _item("grok_login", False, "自检执行失败", "在终端运行 grok 并完成登录，然后重新自检", 0),
-            _item("proxy", False, "自检执行失败", "打开 Clash Verge 并确认代理端口", 0),
-            _item("mini_task", False, "执行引擎未接入", "接入执行引擎后重新自检", 0),
-            _check_fetch(False),
-        ], "")
-    state = _store_checks(gov, sid, items, via, "open") or _read_state(gov, sid) or "checking"
+    sid, state, tag = bound
+    _audit("liantiao_party", sid, "bind", True, "已绑定派单方")
+    if not url:
+        return _bind_view(sid, state, False, "manual", tag, _MANUAL_MSG)
+    posted = _post_json(url, {"type": "liantiao_probe", "session_id": sid, "nonce": nonce})
+    party = _read_party(gov, sid, actor["key"])
+    if party is not None and (party["probe"] or "") == "push":
+        return _bind_view(sid, _read_state(gov, sid) or state, True, "push", tag, "可以推送，已放行")
+    if not posted:
+        _mark_manual(gov, sid, actor["key"])
+        _audit("liantiao_probe", sid, "manual", False, "回调没有接受探测")
+        return _bind_view(sid, _read_state(gov, sid) or "awaiting_confirm", False, "manual", tag, _MANUAL_MSG)
+    return _bind_view(sid, state, False, "pending", tag, "探测已发出，请原样回传编号")
+
+
+def probe_ack(actor, session_id, nonce) -> dict:
+    """派单方回传探测编号。相符才标为可推送并放行。编号不符则改为需手动取，且不再接受迟到的正确编号。"""
+    actor = _norm_actor(actor)
+    sid = str(session_id or "").strip()
+    got = "" if nonce is None else str(nonce).strip()
+    gov = _gov()
+    if not gov:
+        return _denied("LIANTIAO_DISABLED", "没有治理库", sid)
+    _ready(gov)
+    if actor["source"] == "none" or not actor["key"]:
+        detail = "无法识别连接，需要保持同一 MCP 会话"
+        reject(actor, "probe_ack", "SESSION_UNBOUND", detail)
+        return _denied("SESSION_UNBOUND", detail, sid)
+    now = time.time()
+    outcome = None
+    with G.tx(gov) as c:
+        sess = c.execute("SELECT * FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
+        if not sess:
+            _reject_c(c, actor, "probe_ack", "会话编号不匹配", sid)
+            outcome = ("deny", "SESSION_MISMATCH", "会话编号不匹配")
+        elif sess["state"] in _TERMINAL or sess["closed_at"] is not None:
+            _reject_c(c, actor, "probe_ack", "会话已结束", sid)
+            outcome = ("deny", "SESSION_CLOSED", "会话已结束")
+        else:
+            party = c.execute(
+                "SELECT * FROM liantiao_parties WHERE session_id=? AND dispatcher_key=?",
+                (sid, actor["key"]),
+            ).fetchone()
+            if not party:
+                _reject_c(c, actor, "probe_ack", "非本会话派单方", sid)
+                outcome = ("deny", "NOT_DISPATCHER", "非本会话派单方")
+            elif (party["decision"] or "") == "rejected":
+                _reject_c(c, actor, "probe_ack", "RELEASE_REJECTED", sid)
+                outcome = ("deny", "RELEASE_REJECTED", "用户已拒绝放行")
+            elif (party["probe"] or "") == "push" and int(party["released"] or 0) == 1:
+                outcome = ("push",)
+            else:
+                fresh = (party["nonce_hash"] or "") and (not party["probe_deadline"] or float(party["probe_deadline"]) >= now)
+                digest = _hash(party["nonce_salt"] or "", got) if fresh else ""
+                if fresh and _eq(digest, (party["nonce_hash"] or "").lower()):
+                    c.execute(
+                        "UPDATE liantiao_parties SET probe='push', released=1, nonce_salt='', nonce_hash='',"
+                        " updated_at=? WHERE id=?",
+                        (now, party["id"]),
+                    )
+                    state = _promote(c, sid)
+                    outcome = ("acked", state)
+                else:
+                    c.execute(
+                        "UPDATE liantiao_parties SET probe='manual', nonce_salt='', nonce_hash='', updated_at=? WHERE id=?",
+                        (now, party["id"]),
+                    )
+                    state = _promote(c, sid)
+                    outcome = ("manual", state, "编号不符" if fresh else "探测已超时")
+    if outcome is None:
+        return _denied("REVISION_CONFLICT", sid=sid)
+    if outcome[0] == "deny":
+        _audit("probe_ack", sid, "reject", False, outcome[2])
+        return {"ok": False, "code": outcome[1], "reason": outcome[2], "detail": sid, "id": sid, "released": False}
+    if outcome[0] == "push":
+        return _bind_view(sid, _read_state(gov, sid) or "active", True, "push", conn_tag(actor["key"]), "可以推送，已放行")
+    if outcome[0] == "acked":
+        _audit("liantiao_probe", sid, "push", True, "接收能力探测通过")
+        return _bind_view(sid, outcome[1], True, "push", conn_tag(actor["key"]), "可以推送，已放行")
+    _audit("liantiao_probe", sid, "manual", False, outcome[2])
+    return _bind_view(sid, outcome[1], False, "manual", conn_tag(actor["key"]), _MANUAL_MSG)
+
+
+def request_release(gov: str, session_id: str, dispatcher_key: str, accept: bool) -> bool:
+    """只写下确认或拒绝意图。真正放行由 sweep 执行。dispatcher_key 为空时作用于该会话的全部参与方。"""
+    _ready(gov)
+    sid = str(session_id or "").strip()
+    key = "" if dispatcher_key is None else str(dispatcher_key)
+    col = "confirm_requested" if accept else "reject_requested"
+    other = "reject_requested" if accept else "confirm_requested"
+    now = time.time()
+    with G.tx(gov) as c:
+        if key:
+            c.execute(
+                f"UPDATE liantiao_parties SET {col}=1, {other}=0, updated_at=? WHERE session_id=? AND dispatcher_key=?",
+                (now, sid, key),
+            )
+        else:
+            c.execute(
+                f"UPDATE liantiao_parties SET {col}=1, {other}=0, updated_at=? WHERE session_id=?",
+                (now, sid),
+            )
+        return c.execute("SELECT changes()").fetchone()[0] > 0
+
+
+def confirm_release(actor, session_id, accept: bool = False) -> dict:
+    """本机用户确认或拒绝。网页端派单方会被拒绝，不能自己放行。"""
+    actor = _norm_actor(actor)
+    sid = str(session_id or "").strip()
+    gov = _gov()
+    if not gov:
+        return _denied("LIANTIAO_DISABLED", "没有治理库", sid)
+    _ready(gov)
+    if not _is_ui(actor):
+        detail = "请用户在 ZERO 界面确认或拒绝"
+        reject(actor, "confirm_release", "NOT_USER", detail)
+        return _denied("NOT_USER", detail, sid)
+    if not request_release(gov, sid, "", bool(accept)):
+        return _fail_call("会话编号不匹配", sid)
+    sweep()
+    with G.ro(gov) as c:
+        sess = c.execute("SELECT state FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
+        party = c.execute(
+            "SELECT 1 FROM liantiao_parties WHERE session_id=? AND released=1 LIMIT 1", (sid,),
+        ).fetchone()
+    released = party is not None and bool(accept)
     return {
-        "ok": True, "id": sid, "state": state, "released": state == "active",
-        "checks": items, "conn_tag": created["conn_tag"], "code": "", "detail": "",
+        "ok": True, "id": sid, "state": sess["state"] if sess else "",
+        "released": released, "code": "", "detail": "",
     }
+
+
+def open_session(actor, passcode) -> dict:
+    """旧入口。v3 不再在这里建会话或跑自检；没有回调地址时记为需手动取。"""
+    return bind_session(actor, passcode, "")
 
 
 def register_session_end(fn):
@@ -1136,8 +1488,17 @@ def on_session_end(sid: str) -> None:
             _log(None, f"联调会话结束钩子失败：{sid}")
 
 
-def _can_close(actor: dict, row) -> bool:
-    return _is_ui(actor) or _same_dispatcher(actor, row)
+def _can_close_c(c, actor: dict, row) -> bool:
+    if _is_ui(actor) or _same_dispatcher(actor, row):
+        return True
+    key = actor.get("key") or ""
+    if not key:
+        return False
+    hit = c.execute(
+        "SELECT 1 FROM liantiao_parties WHERE session_id=? AND dispatcher_key=? LIMIT 1",
+        (row["id"], key),
+    ).fetchone()
+    return hit is not None
 
 
 def close_session(actor, sid, reason: str = "手动关闭") -> dict:
@@ -1157,7 +1518,7 @@ def close_session(actor, sid, reason: str = "手动关闭") -> dict:
                 _reject_c(c, actor, "close_session", "会话编号不匹配", sid)
                 outcome = ("deny", "SESSION_MISMATCH", "会话编号不匹配")
                 break
-            if not _can_close(actor, row):
+            if not _can_close_c(c, actor, row):
                 _reject_c(c, actor, "close_session", "非本会话派单方", sid)
                 outcome = ("deny", "NOT_DISPATCHER", "非本会话派单方")
                 break
@@ -1183,8 +1544,21 @@ def close_session(actor, sid, reason: str = "手动关闭") -> dict:
     return {"ok": True, "id": sid, "state": "closed", "released": False, "code": "", "detail": why}
 
 
+def _party_gate(party) -> tuple[str, str] | None:
+    """已放行返回 None。否则返回 (错误码, 给人看的原因)。"""
+    if party is None:
+        return "NOT_DISPATCHER", "非本会话派单方"
+    if (party["decision"] or "") == "rejected":
+        return "RELEASE_REJECTED", "用户已拒绝放行"
+    if int(party["released"] or 0) == 1:
+        return None
+    if (party["probe"] or "") == "pending":
+        return "PROBE_PENDING", "接收能力探测尚未完成"
+    return "NOT_RELEASED", _MANUAL_MSG
+
+
 def assert_dispatcher(actor, sid) -> dict:
-    """会话不存在、不是 active、不是绑定的派单方，分别拒收。"""
+    """派活门禁：会话未结束，且当前派单方这一对已经放行。未放行是拒收，不产生失败任务。"""
     actor = _norm_actor(actor)
     sid = str(sid or "").strip()
     gov = _gov()
@@ -1193,23 +1567,38 @@ def assert_dispatcher(actor, sid) -> dict:
     _ready(gov)
     denied = None
     tag = ""
+    state = ""
     with G.tx(gov) as c:
         row = c.execute("SELECT * FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
         if not row:
             _reject_c(c, actor, "assert_dispatcher", "会话编号不匹配", sid)
             denied = ("SESSION_MISMATCH", "会话编号不匹配")
-        elif row["state"] != "active":
-            _reject_c(c, actor, "assert_dispatcher", "会话未放行", sid)
-            denied = ("SESSION_NOT_RELEASED", "会话未放行")
-        elif not _same_dispatcher(actor, row):
-            _reject_c(c, actor, "assert_dispatcher", "非本会话派单方", sid)
-            denied = ("NOT_DISPATCHER", "非本会话派单方")
+        elif row["state"] in _TERMINAL or row["closed_at"] is not None:
+            _reject_c(c, actor, "assert_dispatcher", "会话已结束", sid)
+            denied = ("SESSION_CLOSED", "会话已结束")
+        elif float(row["expires_at"] or 0) <= time.time():
+            _reject_c(c, actor, "assert_dispatcher", "SESSION_EXPIRED", sid)
+            denied = ("SESSION_EXPIRED", "会话已到期")
         else:
-            tag = row["conn_tag"] or ""
+            party = c.execute(
+                "SELECT * FROM liantiao_parties WHERE session_id=? AND dispatcher_key=?",
+                (sid, actor["key"] or ""),
+            ).fetchone()
+            if party is None and row["state"] == "active" and _same_dispatcher(actor, row):
+                tag = row["conn_tag"] or ""
+                state = row["state"] or "active"
+            else:
+                gate = _party_gate(party)
+                if gate:
+                    _reject_c(c, actor, "assert_dispatcher", gate[1], sid)
+                    denied = gate
+                else:
+                    tag = (party["conn_tag"] if party else "") or row["conn_tag"] or ""
+                    state = row["state"] or ""
     if denied:
         _audit("assert_dispatcher", sid, "reject", False, f"{denied[1]} {sid}")
         return {"ok": False, "code": denied[0], "reason": denied[1], "detail": sid, "id": sid, "released": False}
-    return {"ok": True, "id": sid, "state": "active", "released": True, "conn_tag": tag, "code": "", "detail": ""}
+    return {"ok": True, "id": sid, "state": state or "active", "released": True, "conn_tag": tag, "code": "", "detail": ""}
 
 
 def mark_fetch_ok(session_id: str) -> dict:
@@ -1266,6 +1655,58 @@ def _end_fields(state: str, reason: str, now: float) -> dict:
     }
 
 
+def _apply_party_intents(c, now: float) -> list:
+    """先处理用户确认/拒绝，再让探测超时落到需手动取。确认赢过同一轮里的超时。"""
+    events = []
+    rows = c.execute(
+        "SELECT * FROM liantiao_parties WHERE confirm_requested=1 OR reject_requested=1"
+    ).fetchall()
+    for row in rows:
+        sess = c.execute("SELECT state, closed_at FROM liantiao_sessions WHERE id=?", (row["session_id"],)).fetchone()
+        if not sess or sess["state"] in _TERMINAL or sess["closed_at"] is not None:
+            c.execute(
+                "UPDATE liantiao_parties SET confirm_requested=0, reject_requested=0, updated_at=? WHERE id=?",
+                (now, row["id"]),
+            )
+            continue
+        if int(row["confirm_requested"] or 0):
+            probe = "push" if (row["probe"] or "") == "push" else "manual"
+            c.execute(
+                "UPDATE liantiao_parties SET released=1, decision='confirmed', probe=?, confirm_requested=0,"
+                " reject_requested=0, nonce_salt='', nonce_hash='', updated_at=? WHERE id=?",
+                (probe, now, row["id"]),
+            )
+            _promote(c, row["session_id"])
+            events.append(("confirm", row["session_id"]))
+        elif int(row["reject_requested"] or 0):
+            c.execute(
+                "UPDATE liantiao_parties SET released=0, decision='rejected', confirm_requested=0,"
+                " reject_requested=0, updated_at=? WHERE id=?",
+                (now, row["id"]),
+            )
+            _promote(c, row["session_id"])
+            events.append(("reject", row["session_id"]))
+    return events
+
+
+def _expire_probes(c, now: float) -> list:
+    rows = c.execute(
+        "SELECT id, session_id FROM liantiao_parties WHERE probe='pending'"
+        " AND probe_deadline IS NOT NULL AND probe_deadline<?",
+        (now,),
+    ).fetchall()
+    touched = []
+    for row in rows:
+        c.execute(
+            "UPDATE liantiao_parties SET probe='manual', nonce_salt='', nonce_hash='', updated_at=?"
+            " WHERE id=? AND probe='pending'",
+            (now, row["id"]),
+        )
+        if c.execute("SELECT changes()").fetchone()[0]:
+            touched.append(row["session_id"])
+    return touched
+
+
 def _sweep_body(gov: str, log):
     pol = G.get_policy(gov)
     st = settings(pol)
@@ -1273,10 +1714,13 @@ def _sweep_body(gov: str, log):
     now = time.time()
     ended = []
     extended = []
-    rechecks = []
+    party_events = []
+    expired_probes = []
+    marks = ",".join("?" * (len(_LIVE) + 1))
     with G.tx(gov) as c:
         rows = c.execute(
-            "SELECT * FROM liantiao_sessions WHERE state IN ('checking','active','check_failed','closed')"
+            f"SELECT * FROM liantiao_sessions WHERE state IN ({marks})",
+            (*_LIVE, "closed"),
         ).fetchall()
         for row in rows:
             sid = row["id"]
@@ -1302,35 +1746,31 @@ def _sweep_body(gov: str, log):
                 continue
             fields = {}
             note = ""
-            rerun = False
             if int(row["extend_requested"] or 0) > 0:
                 new_exp, note = _extend_expiry(row, now)
                 fields["expires_at"] = new_exp
                 fields["extend_requested"] = 0
             if int(row["recheck_requested"] or 0) > 0:
                 fields["recheck_requested"] = 0
-                rerun = state in _RECHECK
             if not fields:
                 continue
             if not _cas(c, sid, rev, fields):
                 continue
             if "expires_at" in fields:
                 extended.append((sid, note))
-            if rerun:
-                rechecks.append(sid)
+        party_events = _apply_party_intents(c, now)
+        expired_probes = _expire_probes(c, now)
     for sid, state, reason in ended:
         on_session_end(sid)
         _audit("liantiao_session", sid, state, True, reason)
     for sid, note in extended:
         _audit("liantiao_session", sid, "extend", True, note)
-    if ended or extended or rechecks:
-        _log(log, f"联调巡检：结束 {len(ended)}，延长 {len(extended)}，重检 {len(rechecks)}")
-    for sid in rechecks:
-        try:
-            items, via = run_checks(sid)
-            _store_checks(gov, sid, items, via, "recheck")
-        except Exception as exc:
-            _log(log, f"联调重新自检失败 {sid}：{type(exc).__name__}")
+    for kind, sid in party_events:
+        _audit("liantiao_party", sid, kind, kind == "confirm", "用户确认放行" if kind == "confirm" else "用户拒绝放行")
+    for sid in expired_probes:
+        _audit("liantiao_probe", sid, "manual", False, "接收探测超时")
+    if ended or extended or party_events:
+        _log(log, f"联调巡检：结束 {len(ended)}，延长 {len(extended)}，确认 {sum(1 for k, _s in party_events if k == 'confirm')}")
     try:
         _maintain_tasks(gov)
     except Exception as exc:
@@ -1654,17 +2094,230 @@ def _resume(proc) -> bool:
     return ntdll.NtResumeProcess(ctypes.c_void_p(int(proc._handle))) == 0
 
 
-def _popen(pol: dict, prompt: Path, wt: Path, out_path: Path, fmt: str):
+def _canon_executor(name: str) -> str:
+    text = str(name or "").strip()
+    if not text:
+        return "grok_build"
+    folded = text.lower().replace(" ", "_").replace("-", "_")
+    if folded in {"grok_build", "grokbuild"}:
+        return "grok_build"
+    return text[:80]
+
+
+def _normalize_proxy(value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        return "http://" + text
+    return text
+
+
+def parse_proxy_server(raw: str) -> str:
+    """解析 WinINET ProxyServer。裸 host:port 补上 http://；http=…;https=… 优先 https。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if "=" in text:
+        https = ""
+        http = ""
+        for chunk in text.split(";"):
+            if "=" not in chunk:
+                continue
+            key, val = chunk.split("=", 1)
+            key = key.strip().lower()
+            val = val.strip()
+            if key == "https" and val:
+                https = val
+            elif key == "http" and val and not http:
+                http = val
+        return _normalize_proxy(https or http)
+    return _normalize_proxy(text)
+
+
+def read_system_proxy() -> str:
+    """读当前用户的 WinINET 代理。ProxyEnable 为 0 或读不到时返回空，不改注册表。"""
+    if winreg is None or os.name != "nt":
+        return ""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as key:
+            try:
+                enable, _typ = winreg.QueryValueEx(key, "ProxyEnable")
+            except OSError:
+                enable = 0
+            if int(enable or 0) == 0:
+                return ""
+            try:
+                server, _typ = winreg.QueryValueEx(key, "ProxyServer")
+            except OSError:
+                return ""
+            return parse_proxy_server(str(server or ""))
+    except OSError:
+        return ""
+
+
+def executor_proxy(gov: str, name: str) -> dict:
+    """执行方代理。没有记录时默认跟随系统。"""
+    canon = _canon_executor(name)
+    _ready(gov)
+    row = None
+    try:
+        with G.ro(gov) as c:
+            row = c.execute(
+                "SELECT proxy_mode, proxy_url FROM liantiao_executors WHERE name=?", (canon,),
+            ).fetchone()
+    except Exception:
+        row = None
+    if not row:
+        return {"name": canon, "proxy_mode": "system", "proxy_url": ""}
+    mode = str(row["proxy_mode"] or "system").strip().lower()
+    if mode not in {"system", "off", "custom"}:
+        mode = "system"
+    return {"name": canon, "proxy_mode": mode, "proxy_url": str(row["proxy_url"] or "")}
+
+
+def set_executor_proxy(gov: str, name: str, mode: str, url: str = "") -> None:
+    canon = _canon_executor(name)
+    mode_s = str(mode or "system").strip().lower()
+    if mode_s not in {"system", "off", "custom"}:
+        mode_s = "system"
+    _ready(gov)
+    with G.tx(gov) as c:
+        c.execute(
+            "INSERT INTO liantiao_executors(name, proxy_mode, proxy_url, updated_at) VALUES(?,?,?,?)"
+            " ON CONFLICT(name) DO UPDATE SET proxy_mode=excluded.proxy_mode,"
+            " proxy_url=excluded.proxy_url, updated_at=excluded.updated_at",
+            (canon, mode_s, str(url or "")[:500], time.time()),
+        )
+
+
+def resolve_proxy(gov: str, executor: str) -> str:
+    """跟随系统：先 WinINET，再 HTTPS_PROXY / HTTP_PROXY。不用代理或都没有则返回空（直连）。"""
+    row = executor_proxy(gov, executor)
+    mode = row["proxy_mode"]
+    if mode == "off":
+        return ""
+    if mode == "custom":
+        return _normalize_proxy(row["proxy_url"])
+    found = read_system_proxy()
+    if found:
+        return found
+    for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+        val = str(os.environ.get(key) or "").strip()
+        if val:
+            return _normalize_proxy(val)
+    return ""
+
+
+def _post_json(url: str, body: dict, timeout: float = _HTTP_SEC) -> bool:
+    """短超时 POST。本机回调不走代理，避免系统代理把 127.0.0.1 转成 502。失败只返回 False。"""
+    raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=raw, headers={"Content-Type": "application/json; charset=utf-8"}, method="POST",
+    )
+    host = (urlparse(url).hostname or "").lower().strip("[]")
+    try:
+        if host in {"127.0.0.1", "localhost", "::1"}:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp_cm = opener.open(req, timeout=timeout)
+        else:
+            resp_cm = urllib.request.urlopen(req, timeout=timeout)
+        with resp_cm as resp:
+            code = int(getattr(resp, "status", 0) or resp.getcode() or 0)
+            try:
+                resp.read(512)
+            except Exception:
+                pass
+            return 200 <= code < 400
+    except Exception:
+        return False
+
+
+def _notify_later(url: str, payload: dict) -> None:
+    if not url:
+        return
+
+    def run():
+        try:
+            _post_json(url, payload, _HTTP_SEC)
+        except Exception:
+            return
+
+    threading.Thread(target=run, name="liantiao-push", daemon=True).start()
+
+
+def _maybe_push(gov: str, sid: str, tid: str, state: str, status: str) -> None:
+    try:
+        with G.ro(gov) as c:
+            task = c.execute(
+                "SELECT dispatcher_key, is_selfcheck, status FROM liantiao_tasks WHERE id=?", (tid,),
+            ).fetchone()
+            if not task or int(task["is_selfcheck"] or 0):
+                return
+            party = c.execute(
+                "SELECT probe, callback_url FROM liantiao_parties WHERE session_id=? AND dispatcher_key=?",
+                (sid, task["dispatcher_key"] or ""),
+            ).fetchone()
+        if not party or (party["probe"] or "") != "push":
+            return
+        url = str(party["callback_url"] or "")
+        if not url:
+            return
+        _notify_later(url, {
+            "type": "liantiao_done",
+            "session_id": sid,
+            "task_id": tid,
+            "state": state,
+            "status": status or str(task["status"] or ""),
+        })
+    except Exception:
+        return
+
+
+def _executor_ready(gov: str, executor: str) -> tuple[bool, str, str]:
+    canon = _canon_executor(executor)
+    if canon != "grok_build":
+        return False, f"第一期只能启动 Grok Build，不支持执行方 {canon}", "派活时把 executor 设为 grok_build"
+    pol = settings(G.get_policy(gov))
+    exe = _check_exe(pol)
+    if not exe["ok"]:
+        return False, exe["reason"], exe["fix"]
+    login, _via = _check_login(str(pol.get("grok_exe") or ""))
+    if not login["ok"]:
+        return False, login["reason"], login["fix"]
+    pref = executor_proxy(gov, canon)
+    if pref["proxy_mode"] == "custom" and not str(pref["proxy_url"] or "").strip():
+        return False, "自定义代理地址是空的", "填写该执行方的代理地址，或改成跟随系统、不用代理"
+    proxy = resolve_proxy(gov, canon)
+    if proxy:
+        item = _check_proxy(proxy)
+        if not item["ok"]:
+            return False, "网络不通：" + item["reason"], item["fix"]
+    return True, "", ""
+
+
+def _apply_child_proxy(env: dict, proxy: str) -> None:
+    keys = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
+    if proxy:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            env[key] = proxy
+        env.pop("ALL_PROXY", None)
+        env.pop("all_proxy", None)
+    else:
+        for key in keys:
+            env.pop(key, None)
+    env["NO_PROXY"] = "localhost,127.0.0.1"
+    env["no_proxy"] = "localhost,127.0.0.1"
+
+
+def _popen(pol: dict, prompt: Path, wt: Path, out_path: Path, fmt: str, executor: str = ""):
     exe = str(pol.get("grok_exe") or "")
     argv = _argv(exe, [
         "--prompt-file", str(prompt), "--cwd", str(wt), "--output-format", fmt,
         "--no-subagents", "--always-approve",
     ])
     env = os.environ.copy()
-    proxy = str(pol.get("proxy") or "")
-    env["HTTP_PROXY"] = proxy
-    env["HTTPS_PROXY"] = proxy
-    env["NO_PROXY"] = "localhost,127.0.0.1"
+    _apply_child_proxy(env, resolve_proxy(_gov(), executor or "grok_build"))
     fh = open(out_path, "wb")
     job = _new_job()
     flags = 0
@@ -1931,8 +2584,21 @@ def _terminal_locked(gov: str, row, state: str, note: str, exit_code, cost, dura
         changed = c.execute("SELECT changes()").fetchone()[0] == 1
     if not changed:
         return False
+    if state == "failed":
+        try:
+            with G.tx(gov) as c:
+                c.execute(
+                    "UPDATE liantiao_tasks SET fail_reason=CASE WHEN fail_reason='' THEN ? ELSE fail_reason END,"
+                    " fail_fix=CASE WHEN fail_fix='' THEN ? ELSE fail_fix END,"
+                    " report=CASE WHEN report='' THEN ? ELSE report END WHERE id=?",
+                    (str(note)[:400], "查看任务进度里的原因，修好后重新派一个任务",
+                     f"原因：{note}\n修复：查看任务进度里的原因，修好后重新派一个任务", tid),
+                )
+        except Exception:
+            pass
     _gov_note(tid, _phase(state), note)
     _gov_finish(tid, note, state != "done")
+    _maybe_push(gov, str(row["session_id"] or ""), tid, state, str(row["status"] or ""))
     return True
 
 
@@ -1970,7 +2636,7 @@ def _launch_locked(tid: str, force: bool) -> None:
         return
     fmt = _output_format(str(pol.get("grok_exe") or ""))
     try:
-        proc, job, fh = _popen(pol, prompt, wt, out_path, fmt)
+        proc, job, fh = _popen(pol, prompt, wt, out_path, fmt, str(row["executor"] or "grok_build"))
     except Exception as exc:
         _terminal_locked(gov, row, "failed", f"无法启动执行进程：{type(exc).__name__}", None, None, 0.0)
         return
@@ -2115,46 +2781,82 @@ def start_next() -> list:
     return started
 
 
-def _create_task(sid: str, title: str, prompt: str, workdir: str, acceptance: str, selfcheck: bool) -> dict:
+def _owner_released(c, sess, owner) -> bool:
+    if sess["state"] in _TERMINAL or sess["closed_at"] is not None:
+        return False
+    key = (owner or {}).get("key") or ""
+    if key:
+        party = c.execute(
+            "SELECT released, decision FROM liantiao_parties WHERE session_id=? AND dispatcher_key=?",
+            (sess["id"], key),
+        ).fetchone()
+        if party is not None:
+            return int(party["released"] or 0) == 1 and (party["decision"] or "") != "rejected"
+    return sess["state"] == "active" and (not key or (sess["dispatcher_key"] or "") == key)
+
+
+def _create_task(sid: str, title: str, prompt: str, workdir: str, acceptance: str, selfcheck: bool,
+                 executor=None, fail=None, owner=None) -> dict:
     gov = _gov()
+    owner_n = _norm_actor(owner) if owner else None
+    reason, fix = ("", "")
+    if fail:
+        reason, fix = str(fail[0] or "")[:400], str(fail[1] or "")[:400]
     with G.tx(gov) as c:
         sess = c.execute("SELECT * FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
         if not sess:
             return _fail_call("会话编号不匹配", sid)
         if selfcheck and sess["state"] not in ("checking", "check_failed", "active"):
             return _fail_call("会话未放行", sid)
-        if not selfcheck and sess["state"] != "active":
+        if not selfcheck and not _owner_released(c, sess, owner_n):
             return _fail_call("会话未放行", sid)
         tid = _next_task_id(c)
         now = time.time()
-        actor = {
-            "key": sess["dispatcher_key"] or "",
+        dkey = (owner_n or {}).get("key") or (sess["dispatcher_key"] or "")
+        if executor:
+            exec_name = str(executor)[:80]
+        else:
+            exec_name = (sess["executor"] or "") or "grok_build"
+        actor = owner_n or {
+            "key": dkey,
             "display": (sess["dispatcher_display"] or "联调")[:80],
             "source": "system" if selfcheck else "chat",
             "type": "ai",
         }
+        state = "failed" if fail else "queued"
+        status = "FAILED" if fail else ""
+        report = f"原因：{reason}\n修复：{fix}" if fail else ""
+        progress = _append_progress("[]", report if fail else "已入队")
+        finished = now if fail else None
         c.execute(
             "INSERT INTO liantiao_tasks(id, session_id, gov_task_id, title, prompt, workdir, acceptance, worktree, branch,"
             " state, is_selfcheck, dispatcher_key, executor, pid, exit_code, duration_sec, cost_usd, report,"
-            " changed_files_json, status, output_path, progress_json, created_at, started_at, finished_at, revision)"
-            " VALUES(?,?,?,?,?,?,?,'','','queued',?,?,?,NULL,NULL,NULL,NULL,'','[]','','',?,?,NULL,NULL,1)",
+            " changed_files_json, status, output_path, progress_json, created_at, started_at, finished_at, revision,"
+            " fail_reason, fail_fix)"
+            " VALUES(?,?,?,?,?,?,?,'','',?,?,?,?,NULL,NULL,NULL,NULL,?,'[]',?,'',?,?,NULL,?,1,?,?)",
             (tid, sid, "", title[:200], prompt[:100000], workdir[:1000], acceptance[:20000],
-             1 if selfcheck else 0, sess["dispatcher_key"] or "", sess["executor"] or "",
-             _append_progress("[]", "已入队"), now),
+             state, 1 if selfcheck else 0, dkey, exec_name, report, status, progress, now, finished,
+             reason, fix),
         )
     gid, _token = _gov_open(actor, sid, tid, title)
     if gid:
         with G.tx(gov) as c:
             c.execute("UPDATE liantiao_tasks SET gov_task_id=? WHERE id=?", (gid, tid))
-    _gov_note(tid, "排队", "已入队")
-    if selfcheck:
-        _launch_one(tid, True)
+    if fail:
+        _gov_note(tid, "失败", reason or "执行方不可用")
+        _gov_finish(tid, reason or "执行方不可用", True)
+        _maybe_push(gov, sid, tid, "failed", "FAILED")
     else:
-        start_next()
+        _gov_note(tid, "排队", "已入队")
+        if selfcheck:
+            _launch_one(tid, True)
+        else:
+            start_next()
     row = _fetch(gov, tid)
     return {
-        "ok": True, "id": tid, "state": row["state"] if row else "queued",
-        "gov_task_id": gid, "code": "", "detail": "",
+        "ok": True, "id": tid, "state": row["state"] if row else state,
+        "gov_task_id": gid, "code": "", "detail": "", "executor": exec_name,
+        "fail_reason": reason, "fail_fix": fix,
     }
 
 
@@ -2163,14 +2865,15 @@ def _launch_one(tid: str, force: bool) -> None:
         _launch_locked(tid, force)
 
 
-def dispatch(actor, sid, title, prompt, workdir, acceptance) -> dict:
-    """派发正式任务。先确认派单方和 active 会话，工作目录必须落在工作根目录里。返回任务编号。"""
+def dispatch(actor, sid, title, prompt, workdir, acceptance, executor: str = "") -> dict:
+    """派发正式任务。派单方已放行后才检查执行方；执行方不可用时这个任务失败，不拖垮同会话的其他任务。"""
     actor = _norm_actor(actor)
     sid = str(sid or "").strip()
     title = str(title or "").strip()
     prompt = "" if prompt is None else str(prompt)
     acceptance = "" if acceptance is None else str(acceptance)
     workdir = "" if workdir is None else str(workdir).strip()
+    canon = _canon_executor(executor)
     gov = _gov()
     if not gov:
         return _denied("LIANTIAO_DISABLED", "没有治理库", sid)
@@ -2199,7 +2902,16 @@ def dispatch(actor, sid, title, prompt, workdir, acceptance) -> dict:
             reason = "工作目录不在工作根目录内"
         reject(actor, "dispatch", reason, workdir[:300])
         return _fail_call(reason, workdir[:300])
-    return _create_task(sid, title, prompt, str(Path(workdir)), acceptance, False)
+    ready, why, fix = _executor_ready(gov, canon)
+    if not ready:
+        return _create_task(
+            sid, title, prompt, str(Path(workdir)), acceptance, False,
+            executor=canon, fail=(why, fix), owner=actor,
+        )
+    return _create_task(
+        sid, title, prompt, str(Path(workdir)), acceptance, False,
+        executor=canon, owner=actor,
+    )
 
 
 def _require_running(actor: dict, sid: str, task_id: str, action: str):
@@ -2219,7 +2931,26 @@ def _require_running(actor: dict, sid: str, task_id: str, action: str):
     return row, None
 
 
-def _require_owner(actor, sid: str, action: str):
+def _is_member_c(c, actor: dict, row) -> bool:
+    if _is_ui(actor) or _same_dispatcher(actor, row):
+        return True
+    key = actor.get("key") or ""
+    if not key:
+        return False
+    hit = c.execute(
+        "SELECT 1 FROM liantiao_parties WHERE session_id=? AND dispatcher_key=? LIMIT 1",
+        (row["id"], key),
+    ).fetchone()
+    return hit is not None
+
+
+def _task_owned(actor: dict, row) -> bool:
+    if _is_ui(actor):
+        return True
+    return (row["dispatcher_key"] or "") == (actor.get("key") or "")
+
+
+def _require_member(actor, sid: str, action: str):
     actor = _norm_actor(actor)
     sid = str(sid or "").strip()
     gov = _gov()
@@ -2228,13 +2959,18 @@ def _require_owner(actor, sid: str, action: str):
     _ready(gov)
     with G.ro(gov) as c:
         row = c.execute("SELECT * FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
+        member = bool(row) and _is_member_c(c, actor, row)
     if not row:
         reject(actor, action, "会话编号不匹配", sid)
         return None, _fail_call("会话编号不匹配", sid)
-    if not _same_dispatcher(actor, row):
+    if not member:
         reject(actor, action, "非本会话派单方", sid)
         return None, _fail_call("非本会话派单方", sid)
     return row, None
+
+
+def _require_owner(actor, sid: str, action: str):
+    return _require_member(actor, sid, action)
 
 
 def report_progress(actor, sid, task_id, text) -> dict:
@@ -2319,6 +3055,8 @@ def _view(row) -> dict:
         "created_at": row["created_at"],
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
+        "fail_reason": _cell(row, "fail_reason"),
+        "fail_fix": _cell(row, "fail_fix"),
     }
 
 
@@ -2334,8 +3072,9 @@ def _summary(rows) -> dict:
 
 
 def get_status(actor, sid, task_id: str = "") -> dict:
-    """派单方查看会话或单个任务。汇总不计入自检任务。"""
-    _sess, err = _require_owner(actor, sid, "get_status")
+    """派单方查看会话或单个任务。不给任务编号时只列出自己派的任务。汇总不计入自检任务。"""
+    actor = _norm_actor(actor)
+    _sess, err = _require_member(actor, sid, "get_status")
     if err:
         return err
     gov = _gov()
@@ -2349,12 +3088,16 @@ def get_status(actor, sid, task_id: str = "") -> dict:
         if str(row["session_id"] or "") != sid:
             reject(actor, "get_status", "会话编号不匹配", sid)
             return _fail_call("会话编号不匹配", sid)
+        if not _task_owned(actor, row):
+            reject(actor, "get_status", "非本任务派单方", task_id)
+            return _fail_call("非本任务派单方", task_id)
         return {"ok": True, "code": "", "detail": "", **_view(row)}
     with G.ro(gov) as c:
         rows = list(c.execute(
             "SELECT * FROM liantiao_tasks WHERE session_id=? ORDER BY created_at, id",
             (sid,),
         ))
+    rows = [row for row in rows if _task_owned(actor, row)]
     return {
         "ok": True, "id": sid, "code": "", "detail": "",
         "tasks": [_view(row) for row in rows], "summary": _summary(rows),
@@ -2362,8 +3105,9 @@ def get_status(actor, sid, task_id: str = "") -> dict:
 
 
 def get_result(actor, sid, task_id) -> dict:
-    """派单方取正式结果。自检任务不能从这里取走。"""
-    _sess, err = _require_owner(actor, sid, "get_result")
+    """派单方取自己派的正式结果。同会话的其他派单方取不到。自检任务不能从这里取走。"""
+    actor = _norm_actor(actor)
+    _sess, err = _require_member(actor, sid, "get_result")
     if err:
         return err
     gov = _gov()
@@ -2376,6 +3120,9 @@ def get_result(actor, sid, task_id) -> dict:
     if str(row["session_id"] or "") != sid:
         reject(actor, "get_result", "会话编号不匹配", sid)
         return _fail_call("会话编号不匹配", sid)
+    if not _task_owned(actor, row):
+        reject(actor, "get_result", "非本任务派单方", task_id)
+        return _fail_call("非本任务派单方", task_id)
     if int(row["is_selfcheck"] or 0):
         reject(actor, "get_result", "自检任务不能当正式结果取走", task_id)
         return _fail_call("自检任务不能当正式结果取走", task_id)

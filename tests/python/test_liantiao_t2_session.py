@@ -9,6 +9,8 @@ import json
 import socket
 import sqlite3
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -106,8 +108,8 @@ def _no_plain(gov: str, *codes: str):
 
 
 def _open(gov: str, actor: dict):
-    code, _exp = LT.new_passcode(gov)
-    opened = LT.open_session(actor, code)
+    _sid, code, _exp = LT.begin_coordination(gov)
+    opened = LT.bind_session(actor, code, "http://127.0.0.1:1/no")
     return opened, code
 
 
@@ -118,20 +120,48 @@ def _listen():
     return sock
 
 
+def _probe_box():
+    box = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                body = {}
+            box["nonce"] = str(body.get("nonce") or "")
+            box["session_id"] = str(body.get("session_id") or "")
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, fmt, *args):
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, box
+
+
 def _release(gov: str, actor: dict):
-    LT.register_check("mini_task", lambda _sid: {"ok": True, "reason": "自检任务已写回", "fix": ""})
-    sock = _listen()
+    httpd, box = _probe_box()
     try:
-        G.set_policy(gov, "liantiao.proxy", f"http://127.0.0.1:{sock.getsockname()[1]}")
-        opened, code = _open(gov, actor)
-        if opened.get("state") != "checking":
-            raise AssertionError("前四项通过后应停在 checking，等待取回")
-        marked = LT.mark_fetch_ok(opened["id"])
-        if marked.get("state") != "active" or not marked.get("released"):
-            raise AssertionError("取回自检结果后应放行")
-        return opened["id"], code
+        sid, code, _exp = LT.begin_coordination(gov)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/probe"
+        opened = LT.bind_session(actor, code, url)
+        if not opened.get("ok"):
+            raise AssertionError("绑定没有成功")
+        if opened.get("probe") != "push":
+            if not box.get("nonce"):
+                raise AssertionError("回调没有收到探测编号")
+            acked = LT.probe_ack(actor, sid, box["nonce"])
+            if acked.get("probe") != "push" or not acked.get("released"):
+                raise AssertionError("回传探测编号后没有放行")
+        return sid, code
     finally:
-        sock.close()
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def test_disabled_rejects_and_audits(tmp_path, monkeypatch):
@@ -158,12 +188,13 @@ def test_passcode_open_reuse_and_wrong(tmp_path, monkeypatch):
     day = datetime.datetime.now().strftime("%Y%m%d")
     assert opened["ok"] is True
     assert opened["id"].startswith(f"LT-{day}-") and opened["id"].endswith("-01")
-    assert opened["state"] == "check_failed" and opened["released"] is False
+    assert opened["state"] == "awaiting_confirm" and opened["released"] is False
+    assert opened["probe"] == "manual"
     row = _one(gov, "SELECT * FROM liantiao_sessions")
     assert row["dispatcher_key"] == actor["key"]
     assert row["dispatcher_display"] == "Grok Bot"
     assert row["conn_tag"] == "#" + hashlib.sha256(actor["key"].encode("utf-8")).hexdigest()[:4]
-    assert row["state"] == "check_failed"
+    assert row["state"] == "awaiting_confirm"
     assert abs(float(row["expires_at"]) - float(row["opened_at"]) - 1800) < 2
     again = LT.open_session(actor, code)
     assert again["ok"] is False and again["code"] == "PASSCODE_USED"
@@ -177,28 +208,6 @@ def test_passcode_open_reuse_and_wrong(tmp_path, monkeypatch):
     _no_plain(gov, code, fresh_code, wrong)
 
 
-def test_proxy_failure_blocks_release(tmp_path, monkeypatch):
-    gov = _fresh(tmp_path)
-    actor = _actor()
-    _bind(gov, actor, _fake_grok(tmp_path), monkeypatch)
-    opened, code = _open(gov, actor)
-    checks = opened["checks"]
-    assert [c["key"] for c in checks] == ["grok_exe", "grok_login", "proxy", "mini_task", "fetch_back"]
-    proxy = checks[2]
-    assert proxy["ok"] is False
-    assert proxy["reason"] == "127.0.0.1:1 连接被拒绝"
-    assert proxy["fix"] == "打开 Clash Verge 并确认端口 1"
-    assert "ms" in proxy and proxy["name"]
-    assert opened["state"] == "check_failed" and opened["released"] is False
-    stored = json.loads(_one(gov, "SELECT check_json FROM liantiao_sessions")["check_json"])
-    assert stored["items"][2]["reason"] == proxy["reason"]
-    assert stored["items"][2]["fix"] == proxy["fix"]
-    assert stored["login_via"] == "credential_file"
-    mini = next(c for c in checks if c["key"] == "mini_task")
-    assert mini["ok"] is False and mini["reason"] == "执行引擎未接入"
-    _no_plain(gov, code)
-
-
 def test_sources_bind_dispatcher(tmp_path, monkeypatch):
     gov = _fresh(tmp_path)
     exe = _fake_grok(tmp_path)
@@ -209,20 +218,30 @@ def test_sources_bind_dispatcher(tmp_path, monkeypatch):
     )
     _bind(gov, _actor(*pairs[0]), exe, monkeypatch)
     issued = []
+    sid = ""
     for source, key, display in pairs:
         actor = _actor(source, key, display)
         UI.NS["_actor"] = lambda a=actor: dict(a)
         opened, code = _open(gov, actor)
         issued.append(code)
-        assert opened["ok"] is True and opened["state"] == "check_failed"
+        assert opened["ok"] is True and opened["state"] == "awaiting_confirm"
         assert opened["conn_tag"] == LT.conn_tag(key)
-        row = _one(gov, "SELECT dispatcher_key, conn_tag, dispatcher_display FROM liantiao_sessions WHERE id=?", (opened["id"],))
-        assert row["dispatcher_key"] == key and row["conn_tag"] == LT.conn_tag(key)
-        assert row["dispatcher_display"] == display
+        sid = opened["id"]
+        party = _one(
+            gov,
+            "SELECT session_id, conn_tag, dispatcher_display FROM liantiao_parties WHERE dispatcher_key=?",
+            (key,),
+        )
+        assert party["session_id"] == sid and party["conn_tag"] == LT.conn_tag(key)
+        assert party["dispatcher_display"] == display
+    assert len(_rows(gov, "SELECT id FROM liantiao_sessions")) == 1
+    first = pairs[0][1]
+    assert _one(gov, "SELECT dispatcher_key FROM liantiao_sessions WHERE id=?", (sid,))["dispatcher_key"] == first
     none = _actor("none", "full|unbound:1", "未知连接")
-    code, _exp = LT.new_passcode(gov)
+    _same, code, _exp = LT.begin_coordination(gov)
     issued.append(code)
-    denied = LT.open_session(none, code)
+    assert _same == sid
+    denied = LT.bind_session(none, code, "")
     assert denied["ok"] is False and denied["code"] == "SESSION_UNBOUND"
     assert "MCP" in denied["detail"] and "同一" in denied["detail"]
     assert _one(gov, "SELECT used_at FROM liantiao_passcodes ORDER BY id DESC LIMIT 1")["used_at"] is None
@@ -253,7 +272,7 @@ def test_other_actor_rejected_and_close_hook(tmp_path, monkeypatch):
     row = _one(gov, "SELECT state, closed_at, close_reason FROM liantiao_sessions WHERE id=?", (sid,))
     assert row["state"] == "closed" and row["closed_at"] and row["close_reason"] == "手动关闭"
     after = LT.assert_dispatcher(actor, sid)
-    assert after["ok"] is False and after["reason"] == "会话未放行"
+    assert after["ok"] is False and after["reason"] == "会话已结束"
     missing = LT.assert_dispatcher(actor, "LT-20261029-99")
     assert missing["reason"] == "会话编号不匹配"
     _no_plain(gov, code)
@@ -344,7 +363,16 @@ def test_sweep_stop_disable_expire_extend_recheck(tmp_path, monkeypatch):
     exp = float(_one(gov, "SELECT expires_at, extend_requested, state FROM liantiao_sessions WHERE id=?", (sid4,))["expires_at"])
     flag = int(_one(gov, "SELECT extend_requested FROM liantiao_sessions WHERE id=?", (sid4,))["extend_requested"])
     assert abs(exp - (now + 1000 + 1800)) < 1.5 and flag == 0
-    assert _one(gov, "SELECT state FROM liantiao_sessions WHERE id=?", (sid4,))["state"] == "check_failed"
+    assert _one(gov, "SELECT state FROM liantiao_sessions WHERE id=?", (sid4,))["state"] == "awaiting_confirm"
+
+    c = sqlite3.connect(gov)
+    with c:
+        c.execute("UPDATE liantiao_sessions SET recheck_requested=1 WHERE id=?", (sid4,))
+    c.close()
+    assert LT.sweep() is None
+    assert int(_one(gov, "SELECT recheck_requested FROM liantiao_sessions WHERE id=?", (sid4,))["recheck_requested"]) == 0
+    assert _one(gov, "SELECT state FROM liantiao_sessions WHERE id=?", (sid4,))["state"] == "awaiting_confirm"
+    assert LT.close_session(actor, sid4)["ok"] is True
 
     opened5, code5 = _open(gov, actor)
     sid5 = opened5["id"]
@@ -369,21 +397,6 @@ def test_sweep_stop_disable_expire_extend_recheck(tmp_path, monkeypatch):
     assert abs(again - capped) < 1.5
     assert int(_one(gov, "SELECT extend_requested FROM liantiao_sessions WHERE id=?", (sid5,))["extend_requested"]) == 0
 
-    sock = _listen()
-    try:
-        G.set_policy(gov, "liantiao.proxy", f"http://127.0.0.1:{sock.getsockname()[1]}")
-        c = sqlite3.connect(gov)
-        with c:
-            c.execute("UPDATE liantiao_sessions SET recheck_requested=1 WHERE id=?", (sid4,))
-        c.close()
-        assert LT.sweep() is None
-    finally:
-        sock.close()
-    doc = json.loads(_one(gov, "SELECT check_json, recheck_requested, state FROM liantiao_sessions WHERE id=?", (sid4,))["check_json"])
-    proxy = next(it for it in doc["items"] if it["key"] == "proxy")
-    assert proxy["ok"] is True and "已连通" in proxy["reason"]
-    assert int(_one(gov, "SELECT recheck_requested FROM liantiao_sessions WHERE id=?", (sid4,))["recheck_requested"]) == 0
-    assert _one(gov, "SELECT state FROM liantiao_sessions WHERE id=?", (sid4,))["state"] == "check_failed"
     _no_plain(gov, code, code2, code3, code4, code5)
 
 
@@ -421,10 +434,9 @@ def test_busy_while_active(tmp_path, monkeypatch):
     actor = _actor()
     _bind(gov, actor, _fake_grok(tmp_path), monkeypatch)
     sid, code = _release(gov, actor)
-    fresh, _exp = LT.new_passcode(gov)
-    denied = LT.open_session(actor, fresh)
-    assert denied["ok"] is False and denied["code"] == "SESSION_BUSY"
-    assert sid in denied["detail"]
+    again, fresh, _exp = LT.begin_coordination(gov)
+    assert again == sid
+    assert len(_rows(gov, "SELECT id FROM liantiao_sessions WHERE state NOT IN ('closed','expired','stopped')")) == 1
     assert _one(gov, "SELECT used_at FROM liantiao_passcodes ORDER BY id DESC LIMIT 1")["used_at"] is None
     _no_plain(gov, code, fresh)
 

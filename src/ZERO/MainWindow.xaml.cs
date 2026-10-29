@@ -1486,6 +1486,16 @@ public partial class MainWindow : Window, IServiceHost
                 LtStatusText.Text = "联调自检中…";
                 LtStatusIcon.Fill = (Brush)FindResource("Orange");
             }
+            else if (s?.State == "awaiting_bind")
+            {
+                LtStatusText.Text = "联调待绑定…";
+                LtStatusIcon.Fill = (Brush)FindResource("Orange");
+            }
+            else if (s?.State == "awaiting_confirm")
+            {
+                LtStatusText.Text = "联调待确认…";
+                LtStatusIcon.Fill = (Brush)FindResource("Orange");
+            }
             else
             {
                 LtStatusText.Text = "联调未开启";

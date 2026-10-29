@@ -9,7 +9,7 @@ using Microsoft.Data.Sqlite;
 
 namespace ZERO.Services;
 
-/// <summary>联调设置与门禁口令的界面侧读写。策略键走 GovernanceStore.Get/Set；口令表只存盐和哈希，明文只出现在返回值里。</summary>
+/// <summary>联调设置与协调码的界面侧读写。策略键走 GovernanceStore.Get/Set；协调码只存盐和哈希，明文只出现在返回值里。</summary>
 public sealed record LiantiaoSettings(
     bool Enabled,
     string Dispatcher,
@@ -93,7 +93,9 @@ public sealed record LiantiaoTask(
     double CreatedAt,
     double StartedAt,
     double FinishedAt,
-    long Revision)
+    long Revision,
+    string FailReason,
+    string FailFix)
 {
     public string StateLabel => LiantiaoStore.TaskStateText(State);
     public bool CountsInSummary => !IsSelfcheck;
@@ -119,7 +121,7 @@ public static class LiantiaoStore
         ReadInt("liantiao.passcode_minutes", PassLo, PassHi, 10),
         ReadText("liantiao.workroot", "", true),
         ReadText("liantiao.grok_exe", @"C:\Users\Administrator\.grok\bin\grok.exe", false),
-        ReadText("liantiao.proxy", "http://127.0.0.1:7890", false),
+        ReadText("liantiao.proxy", "", true),
         ReadInt("clients.online_minutes", OnlineLo, OnlineHi, 5),
         ReadInt("clients.auto_refresh_seconds", RefreshLo, RefreshHi, 0));
 
@@ -140,35 +142,98 @@ public static class LiantiaoStore
         GovernanceStore.Set("clients.auto_refresh_seconds", s.AutoRefreshSeconds.ToString(CultureInfo.InvariantCulture));
     }
 
-    /// <summary>生成 6 位口令并作废尚未使用的旧口令。明文只返回给界面，不写日志、不写文件。</summary>
-    public static (string code, DateTime expires) NewPasscode()
+    /// <summary>新建协调流程：没有进行中的会话就建一个，并签发一张协调码。明文只返回给界面，不写日志、不写文件。</summary>
+    public static (string sessionId, string code, DateTime expires) BeginCoordination()
     {
-        int minutes = Settings().PasscodeMinutes;
+        var s = Settings();
         double now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
-        double exp = now + minutes * 60.0;
         string code = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6", CultureInfo.InvariantCulture);
         string saltHex = Hex(RandomNumberGenerator.GetBytes(16));
         string hash = Hash(saltHex, code);
+        double exp = now + s.PasscodeMinutes * 60.0;
         using var c = Open();
         using var tx = c.BeginTransaction();
         try
         {
+            string sid = LiveSessionId(c, tx);
+            if (sid.Length == 0)
+            {
+                sid = NextSessionId(c, tx);
+                double sessExp = now + s.SessionMinutes * 60.0;
+                Exec(c, tx,
+                    "INSERT INTO liantiao_sessions(id, state, dispatcher, executor, dispatcher_key, dispatcher_display," +
+                    " conn_tag, opened_at, expires_at, closed_at, close_reason, check_json, recheck_requested," +
+                    " extend_requested, revision) VALUES($id,'awaiting_bind','','','','','',$o,$e,NULL,'','{}',0,0,1)",
+                    ("$id", sid), ("$o", now), ("$e", sessExp));
+            }
             Exec(c, tx, "UPDATE liantiao_passcodes SET used_at=$n, used_by='superseded' WHERE used_at IS NULL", ("$n", now));
             Exec(c, tx,
-                "INSERT INTO liantiao_passcodes(salt, hash, created_at, expires_at, attempts) VALUES($s,$h,$c,$e,0)",
-                ("$s", saltHex), ("$h", hash), ("$c", now), ("$e", exp));
+                "INSERT INTO liantiao_passcodes(salt, hash, created_at, expires_at, attempts, session_id) VALUES($s,$h,$c,$e,0,$sid)",
+                ("$s", saltHex), ("$h", hash), ("$c", now), ("$e", exp), ("$sid", sid));
             tx.Commit();
+            return (sid, code, MemoryStore.ToLocal(exp));
         }
         catch
         {
             try { tx.Rollback(); } catch (SqliteException) { }
             throw;
         }
-        return (code, MemoryStore.ToLocal(exp));
+    }
+
+    /// <summary>界面「重新生成」仍用这个签名。有进行中的会话时在同一会话上换一张协调码。</summary>
+    public static (string code, DateTime expires) NewPasscode()
+    {
+        var got = BeginCoordination();
+        return (got.code, got.expires);
+    }
+
+    /// <summary>给尚未结束的会话再签发一张协调码。会话不存在或已结束时返回 false，不写明文。</summary>
+    public static bool TryIssueCode(string? sessionId, out string code, out DateTime expires)
+    {
+        code = "";
+        expires = default;
+        if (string.IsNullOrWhiteSpace(sessionId)) return false;
+        var s = Settings();
+        double now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+        string minted = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6", CultureInfo.InvariantCulture);
+        string saltHex = Hex(RandomNumberGenerator.GetBytes(16));
+        string hash = Hash(saltHex, minted);
+        double exp = now + s.PasscodeMinutes * 60.0;
+        using var c = Open();
+        using var tx = c.BeginTransaction();
+        try
+        {
+            using (var read = c.CreateCommand())
+            {
+                read.Transaction = tx;
+                read.CommandText = "SELECT state, closed_at FROM liantiao_sessions WHERE id=$id";
+                read.Parameters.AddWithValue("$id", sessionId.Trim());
+                using var r = read.ExecuteReader();
+                if (!r.Read()) { tx.Rollback(); return false; }
+                string state = S(r, 0);
+                bool closed = !r.IsDBNull(1);
+                if (closed || state is "closed" or "expired" or "stopped") { tx.Rollback(); return false; }
+            }
+            Exec(c, tx, "UPDATE liantiao_passcodes SET used_at=$n, used_by='superseded' WHERE used_at IS NULL", ("$n", now));
+            Exec(c, tx,
+                "INSERT INTO liantiao_passcodes(salt, hash, created_at, expires_at, attempts, session_id) VALUES($s,$h,$c,$e,0,$sid)",
+                ("$s", saltHex), ("$h", hash), ("$c", now), ("$e", exp), ("$sid", sessionId.Trim()));
+            tx.Commit();
+            code = minted;
+            expires = MemoryStore.ToLocal(exp);
+            return true;
+        }
+        catch
+        {
+            try { tx.Rollback(); } catch (SqliteException) { }
+            throw;
+        }
     }
 
     public static string StateText(string? state) => state switch
     {
+        "awaiting_bind" => "待绑定",
+        "awaiting_confirm" => "待确认",
         "checking" => "自检中",
         "active" => "进行中",
         "check_failed" => "自检未通过",
@@ -194,10 +259,13 @@ public static class LiantiaoStore
         "LIANTIAO_DISABLED" => "联调已关闭",
         "SESSION_BUSY" => "已有进行中的联调会话",
         "SESSION_UNBOUND" => "无法识别连接，需要保持同一 MCP 会话",
-        "PASSCODE_WRONG" => "门禁口令错误",
-        "PASSCODE_EXPIRED" => "门禁口令已过期",
-        "PASSCODE_USED" => "门禁口令已使用",
-        "PASSCODE_NONE" => "没有有效的门禁口令",
+        "PASSCODE_WRONG" => "协调码错误",
+        "PASSCODE_EXPIRED" => "协调码已过期",
+        "PASSCODE_USED" => "协调码已使用",
+        "PASSCODE_NONE" => "没有有效的协调码",
+        "NOT_RELEASED" => "需要你自己去取结果，或者让 AI 来查",
+        "PROBE_PENDING" => "接收能力探测尚未完成",
+        "RELEASE_REJECTED" => "用户已拒绝放行",
         _ => reason ?? "",
     };
 
@@ -207,8 +275,8 @@ public static class LiantiaoStore
         using var c = Open();
         using var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT " + SessionCols + @" FROM liantiao_sessions
-            WHERE state IN ('active','checking','check_failed')
-            ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'checking' THEN 1 ELSE 2 END, opened_at DESC
+            WHERE state IN ('active','awaiting_confirm','awaiting_bind','checking','check_failed')
+            ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'awaiting_confirm' THEN 1 WHEN 'awaiting_bind' THEN 2 WHEN 'checking' THEN 3 ELSE 4 END, opened_at DESC
             LIMIT 1";
         using var r = cmd.ExecuteReader();
         return r.Read() ? ReadSession(r) : null;
@@ -298,7 +366,7 @@ public static class LiantiaoStore
         "SELECT t.id, t.session_id, t.gov_task_id, t.title, t.prompt, t.workdir, t.acceptance, t.worktree, t.branch," +
         " t.state, t.is_selfcheck, t.dispatcher_key, t.executor, t.pid, t.exit_code, t.duration_sec, t.cost_usd, t.report," +
         " t.changed_files_json, t.status, t.output_path, t.progress_json, t.created_at, t.started_at, t.finished_at, t.revision," +
-        " s.dispatcher, s.dispatcher_display, s.conn_tag" +
+        " s.dispatcher, s.dispatcher_display, s.conn_tag, t.fail_reason, t.fail_fix" +
         " FROM liantiao_tasks t LEFT JOIN liantiao_sessions s ON s.id=t.session_id";
 
     static LiantiaoTask ReadTask(SqliteDataReader r)
@@ -309,7 +377,7 @@ public static class LiantiaoStore
             S(r, 9), L(r, 10) != 0, S(r, 11), S(r, 26), S(r, 27), S(r, 28), S(r, 12),
             NLong(r, 13), NInt(r, 14), NDouble(r, 15), NDouble(r, 16), S(r, 17),
             ParseFiles(S(r, 18)), S(r, 19), output, OutputTail(output), ParseProgress(S(r, 21)),
-            D(r, 22), D(r, 23), D(r, 24), L(r, 25));
+            D(r, 22), D(r, 23), D(r, 24), L(r, 25), S(r, 29), S(r, 30));
     }
 
     static List<string> ParseFiles(string json)
@@ -391,7 +459,7 @@ public static class LiantiaoStore
     public static bool RequestExtend(string? id, int minutes)
     {
         if (string.IsNullOrWhiteSpace(id) || minutes <= 0 || minutes > 30) return false;
-        return TryMutate(id, state => state is "checking" or "active" or "check_failed",
+        return TryMutate(id, state => state is "awaiting_bind" or "awaiting_confirm" or "checking" or "active" or "check_failed",
             "UPDATE liantiao_sessions SET extend_requested=1, revision=revision+1 WHERE id=$id AND revision=$rev AND state=$state");
     }
 
@@ -401,7 +469,7 @@ public static class LiantiaoStore
         if (string.IsNullOrWhiteSpace(id)) return false;
         string why = string.IsNullOrWhiteSpace(reason) ? "手动关闭" : reason.Trim();
         if (why.Length > 200) why = why[..200];
-        return TryMutate(id, state => state is "checking" or "active" or "check_failed",
+        return TryMutate(id, state => state is "awaiting_bind" or "awaiting_confirm" or "checking" or "active" or "check_failed",
             "UPDATE liantiao_sessions SET state='closed', close_reason=$why, recheck_requested=0, extend_requested=0, revision=revision+1 WHERE id=$id AND revision=$rev AND state=$state",
             ("$why", why));
     }
@@ -554,7 +622,7 @@ public static class LiantiaoStore
         ClampInt(s.PasscodeMinutes, PassLo, PassHi, "liantiao.passcode_minutes", 10),
         string.IsNullOrWhiteSpace(s.Workroot) ? "" : s.Workroot.Trim(),
         string.IsNullOrWhiteSpace(s.GrokExe) ? FallbackText("liantiao.grok_exe", @"C:\Users\Administrator\.grok\bin\grok.exe", false) : s.GrokExe.Trim(),
-        string.IsNullOrWhiteSpace(s.Proxy) ? FallbackText("liantiao.proxy", "http://127.0.0.1:7890", false) : s.Proxy.Trim(),
+        string.IsNullOrWhiteSpace(s.Proxy) ? "" : s.Proxy.Trim(),
         ClampInt(s.OnlineMinutes, OnlineLo, OnlineHi, "clients.online_minutes", 5),
         ClampInt(s.AutoRefreshSeconds, RefreshLo, RefreshHi, "clients.auto_refresh_seconds", 0));
 
@@ -593,6 +661,126 @@ public static class LiantiaoStore
             && value >= lo && value <= hi)
             return value;
         return literal;
+    }
+
+    public sealed record LiantiaoParty(
+        string SessionId,
+        string DispatcherKey,
+        string DispatcherName,
+        string DispatcherVersion,
+        string DispatcherDisplay,
+        string ConnTag,
+        string CallbackUrl,
+        string Probe,
+        bool Released,
+        string Decision);
+
+    public sealed record LiantiaoExecutorProxy(string Name, string Mode, string Url);
+
+    /// <summary>界面确认或拒绝某个派单方。只写意图，由 Python sweep 执行。</summary>
+    public static bool RequestPartyDecision(string? sessionId, string? dispatcherKey, bool accept)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(dispatcherKey)) return false;
+        string col = accept ? "confirm_requested" : "reject_requested";
+        string other = accept ? "reject_requested" : "confirm_requested";
+        double now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "UPDATE liantiao_parties SET " + col + "=1, " + other + "=0, updated_at=$n WHERE session_id=$s AND dispatcher_key=$k";
+        cmd.Parameters.AddWithValue("$n", now);
+        cmd.Parameters.AddWithValue("$s", sessionId.Trim());
+        cmd.Parameters.AddWithValue("$k", dispatcherKey);
+        return cmd.ExecuteNonQuery() > 0;
+    }
+
+    public static List<LiantiaoParty> Parties(string? sessionId)
+    {
+        var list = new List<LiantiaoParty>();
+        if (string.IsNullOrWhiteSpace(sessionId)) return list;
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT session_id, dispatcher_key, dispatcher_name, dispatcher_version, dispatcher_display," +
+            " conn_tag, callback_url, probe, released, decision FROM liantiao_parties WHERE session_id=$s ORDER BY id";
+        cmd.Parameters.AddWithValue("$s", sessionId.Trim());
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new LiantiaoParty(
+                S(r, 0), S(r, 1), S(r, 2), S(r, 3), S(r, 4), S(r, 5), S(r, 6), S(r, 7), L(r, 8) != 0, S(r, 9)));
+        }
+        return list;
+    }
+
+    public static LiantiaoExecutorProxy ExecutorProxy(string? name)
+    {
+        string canon = CanonExecutor(name);
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT proxy_mode, proxy_url FROM liantiao_executors WHERE name=$n";
+        cmd.Parameters.AddWithValue("$n", canon);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return new LiantiaoExecutorProxy(canon, "system", "");
+        string mode = S(r, 0);
+        if (mode is not ("system" or "off" or "custom")) mode = "system";
+        return new LiantiaoExecutorProxy(canon, mode, S(r, 1));
+    }
+
+    public static void SetExecutorProxy(string? name, string? mode, string? url)
+    {
+        string canon = CanonExecutor(name);
+        string modeS = (mode ?? "").Trim().ToLowerInvariant();
+        if (modeS is not ("system" or "off" or "custom")) modeS = "system";
+        double now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+        string stored = url ?? "";
+        if (stored.Length > 500) stored = stored[..500];
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "INSERT INTO liantiao_executors(name, proxy_mode, proxy_url, updated_at) VALUES($n,$m,$u,$t)" +
+            " ON CONFLICT(name) DO UPDATE SET proxy_mode=excluded.proxy_mode, proxy_url=excluded.proxy_url, updated_at=excluded.updated_at";
+        cmd.Parameters.AddWithValue("$n", canon);
+        cmd.Parameters.AddWithValue("$m", modeS);
+        cmd.Parameters.AddWithValue("$u", stored);
+        cmd.Parameters.AddWithValue("$t", now);
+        cmd.ExecuteNonQuery();
+    }
+
+    static string CanonExecutor(string? name)
+    {
+        string text = (name ?? "").Trim();
+        if (text.Length == 0) return "grok_build";
+        string folded = text.ToLowerInvariant().Replace(' ', '_').Replace('-', '_');
+        if (folded is "grok_build" or "grokbuild") return "grok_build";
+        return text.Length > 80 ? text[..80] : text;
+    }
+
+    static string LiveSessionId(SqliteConnection c, SqliteTransaction tx)
+    {
+        using var cmd = c.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT id FROM liantiao_sessions WHERE state IN ('awaiting_bind','awaiting_confirm','checking','active','check_failed') ORDER BY opened_at DESC LIMIT 1";
+        object? got = cmd.ExecuteScalar();
+        return got == null || got is DBNull ? "" : Convert.ToString(got, CultureInfo.InvariantCulture) ?? "";
+    }
+
+    static string NextSessionId(SqliteConnection c, SqliteTransaction tx)
+    {
+        string day = DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        string prefix = "LT-" + day + "-";
+        int best = 0;
+        using var cmd = c.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT id FROM liantiao_sessions WHERE id LIKE $p";
+        cmd.Parameters.AddWithValue("$p", prefix + "%");
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            string id = r.IsDBNull(0) ? "" : r.GetString(0);
+            if (id.Length <= prefix.Length) continue;
+            string tail = id[prefix.Length..];
+            if (int.TryParse(tail, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) && n > best)
+                best = n;
+        }
+        return prefix + (best + 1).ToString("00", CultureInfo.InvariantCulture);
     }
 
     /// <summary>小写十六进制。哈希输入是 UTF-8 的 saltHex + ":" + code，与 zero_liantiao._hash 一致。</summary>

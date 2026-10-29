@@ -270,7 +270,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
             DurValue.Text = FormatMinutes(_sessionMinutes);
             ShowRoot();
             SyncStepButtons();
-            PassNote.Text = "把口令告诉网页端 AI 才能开启联调，用一次即作废。口令 "
+            PassNote.Text = "把协调码告诉网页端 AI 才能绑定会话，用一次即作废。协调码 "
                 + s.PasscodeMinutes.ToString(CultureInfo.InvariantCulture)
                 + " 分钟内有效，过期后本页不再显示。";
         }
@@ -281,7 +281,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
     void ApplyMasterVisual(bool on)
     {
         MasterSub.Text = on
-            ? "已开启：网页端 AI 说出正确门禁口令并通过自检后，才会建立联调会话"
+            ? "已开启：网页端 AI 说出正确协调码并完成接收探测后，才能派活"
             : "已关闭：所有联调工具一律拒绝调用";
         MasterHint.Foreground = on ? Res("TextTertiary") : Freeze("#8A5300");
         MasterHint.FontWeight = on ? FontWeights.Normal : FontWeights.SemiBold;
@@ -416,13 +416,13 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
             _passExp = got.expires;
             _passTotalSec = Math.Max(1, (got.expires - DateTime.Now).TotalSeconds);
             PaintPass();
-            AppLog.Write("联调", "已生成新的门禁口令");
+            AppLog.Write("联调", "已生成新的协调码");
             Hint("");
         }
         catch (Exception ex)
         {
             AppLog.Error("联调", ex);
-            Hint("门禁口令生成失败。");
+            Hint("协调码生成失败。");
         }
         finally
         {
@@ -489,7 +489,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         SessEmpty.Visibility = live ? Visibility.Collapsed : Visibility.Visible;
         SessBody.Visibility = live ? Visibility.Visible : Visibility.Collapsed;
         BtnClose.IsEnabled = live;
-        BtnExtend.IsEnabled = live && s!.State is "checking" or "active" or "check_failed";
+        BtnExtend.IsEnabled = live && s!.State is "awaiting_bind" or "awaiting_confirm" or "checking" or "active" or "check_failed";
         if (!live)
         {
             SessChip.Text = "无会话";
@@ -512,6 +512,8 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         var (text, kind) = s.State switch
         {
             "active" => ("● 进行中", "on"),
+            "awaiting_bind" => ("● 待绑定协调码", "int"),
+            "awaiting_confirm" => ("● 待确认放行", "int"),
             "checking" => ("● 自检中", "int"),
             "check_failed" => ("自检未通过", "fail"),
             _ => (s.StateLabel, "q"),
@@ -1167,6 +1169,8 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
             kind = "q";
         }
         else if (cur?.State == "active") { text = "● 联调已开启 · " + cur.Id; kind = "on"; }
+        else if (cur?.State == "awaiting_bind") { text = "● 待绑定协调码 · " + cur.Id; kind = "int"; }
+        else if (cur?.State == "awaiting_confirm") { text = "● 待确认放行 · " + cur.Id; kind = "int"; }
         else if (cur?.State == "checking") { text = "● 联调自检中 · " + cur.Id; kind = "int"; }
         else if (cur?.State == "check_failed") { text = "○ 自检未通过 · " + cur.Id; kind = "fail"; }
         else { text = "○ 无进行中的会话"; kind = "q"; }

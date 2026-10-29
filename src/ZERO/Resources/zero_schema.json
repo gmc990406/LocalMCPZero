@@ -35,7 +35,7 @@
     ]
   },
   "governance": {
-    "version": 3,
+    "version": 4,
     "base": [],
     "steps": [
       {
@@ -89,6 +89,19 @@
           "CREATE INDEX IF NOT EXISTS ix_mcp_cli_seen ON mcp_clients(last_seen)",
           "CREATE TABLE IF NOT EXISTS mcp_client_calls(id INTEGER PRIMARY KEY AUTOINCREMENT, client_key TEXT NOT NULL, ts REAL NOT NULL, tool TEXT NOT NULL DEFAULT '')",
           "CREATE INDEX IF NOT EXISTS ix_mcp_call_cli ON mcp_client_calls(client_key, ts)"
+        ]
+      },
+      {
+        "v": 4,
+        "note": "联调 v3：协调码绑定会话（口令表加 session_id，不存明文）、参与方与探测、执行方代理、任务失败原因。不改 v3 已有列定义。",
+        "sql": [
+          "ALTER TABLE liantiao_passcodes ADD COLUMN session_id TEXT NOT NULL DEFAULT ''",
+          "CREATE INDEX IF NOT EXISTS ix_lt_pass_sess ON liantiao_passcodes(session_id, used_at)",
+          "ALTER TABLE liantiao_tasks ADD COLUMN fail_reason TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN fail_fix TEXT NOT NULL DEFAULT ''",
+          "CREATE TABLE IF NOT EXISTS liantiao_parties(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, dispatcher_key TEXT NOT NULL DEFAULT '', dispatcher_name TEXT NOT NULL DEFAULT '', dispatcher_version TEXT NOT NULL DEFAULT '', dispatcher_display TEXT NOT NULL DEFAULT '', conn_tag TEXT NOT NULL DEFAULT '', callback_url TEXT NOT NULL DEFAULT '', probe TEXT NOT NULL DEFAULT 'pending', nonce_salt TEXT NOT NULL DEFAULT '', nonce_hash TEXT NOT NULL DEFAULT '', probe_deadline REAL, released INTEGER NOT NULL DEFAULT 0, confirm_requested INTEGER NOT NULL DEFAULT 0, reject_requested INTEGER NOT NULL DEFAULT 0, decision TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL, UNIQUE(session_id, dispatcher_key))",
+          "CREATE INDEX IF NOT EXISTS ix_lt_party_sess ON liantiao_parties(session_id, released)",
+          "CREATE TABLE IF NOT EXISTS liantiao_executors(name TEXT PRIMARY KEY, proxy_mode TEXT NOT NULL DEFAULT 'system', proxy_url TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0)"
         ]
       }
     ]
@@ -154,7 +167,7 @@
     "liantiao.passcode_minutes": "10",
     "liantiao.workroot": "",
     "liantiao.grok_exe": "C:\\Users\\Administrator\\.grok\\bin\\grok.exe",
-    "liantiao.proxy": "http://127.0.0.1:7890",
+    "liantiao.proxy": "",
     "clients.online_minutes": "5",
     "clients.auto_refresh_seconds": "0"
   }

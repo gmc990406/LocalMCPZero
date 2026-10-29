@@ -11,7 +11,9 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,14 +30,14 @@ _NOWIN = 0x08000000
 _SELFCHECK = "LIANTIAO_SELFCHECK_OK"
 _RULE_BITS = (
     "联调默认禁止",
-    "亲口给出",
-    "不得自行猜测",
-    "口令一次有效",
-    "不在有效会话内不得派活或取结果",
+    "亲口说出协调码",
+    "不得猜测",
+    "协调码一次有效",
+    "接收能力探测",
+    "不得派活",
+    "不得取结果",
     "任务编号",
     "会话编号",
-    "liantiao_status",
-    "liantiao_result",
 )
 
 
@@ -90,7 +92,7 @@ def _quiet(inst):
     """隔离副本里若带着生产库的未结束会话，先收成 closed，避免误报会话占用。"""
     inst.gov_write(
         "UPDATE liantiao_sessions SET state='closed', closed_at=?, close_reason='测试隔离' "
-        "WHERE state IN ('checking','active')",
+        "WHERE state IN ('awaiting_bind','awaiting_confirm','checking','active','check_failed')",
         (time.time(),),
     )
 
@@ -176,63 +178,54 @@ def _cs_tools(text: str) -> dict:
     return found
 
 
-async def _feed_selfcheck(inst, session):
-    deadline = time.time() + 50
-    while time.time() < deadline:
-        rows = _rows(
-            inst,
-            "SELECT id, session_id, state, status, report FROM liantiao_tasks "
-            "WHERE is_selfcheck=1 ORDER BY created_at DESC LIMIT 1",
-        )
-        if not rows:
-            await asyncio.sleep(0.1)
-            continue
-        row = rows[0]
-        report = (row.get("report") or "").strip()
-        if row["state"] == "done" and report == _SELFCHECK:
-            return row
-        if row["state"] in ("failed", "interrupted"):
-            raise AssertionError(f"自检任务停在 {row['state']}")
-        if row["state"] == "running" and (row.get("status") or "").upper() != "DONE":
-            result = await _tool(session, "liantiao_submit", {
-                "session_id": row["session_id"],
-                "task_id": row["id"],
-                "report": _SELFCHECK,
-                "changed_files": "[]",
-                "status": "DONE",
-            })
-            body = _body(result)
-            if result.isError or not body.get("ok"):
-                await asyncio.sleep(0.1)
-                continue
-        await asyncio.sleep(0.15)
-    raise AssertionError("自检任务没有在时限内写回")
+def _probe_box():
+    box = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                body = {}
+            box["nonce"] = str(body.get("nonce") or "")
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, fmt, *args):
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, box
 
 
 async def _release(inst, conv: str, secret: str):
-    async with contextlib.AsyncExitStack() as stack:
-        bot = await _open_session(stack, inst, "Grok Bot", conv)
-        helper = await _open_session(stack, inst, "Grok Bot", conv)
-        opening = asyncio.create_task(_tool(bot, "liantiao_open", {"passcode": secret}, timeout=80))
-        feeding = asyncio.create_task(_feed_selfcheck(inst, helper))
-        opened, row = await asyncio.gather(opening, feeding)
-        body = _body(opened)
-        if opened.isError or not body.get("ok") or body.get("state") != "checking":
-            raise AssertionError("开启后没有停在自检待取回：" + _show(body, secret))
-        sid = body["session_id"]
-        listed = _body(await _tool(bot, "liantiao_status", {"session_id": sid}))
-        if not listed.get("ok"):
-            raise AssertionError("自检期间 status 失败：" + _show(listed, secret))
-        tasks = listed.get("tasks") or []
-        if not any(t.get("is_selfcheck") for t in tasks):
-            raise AssertionError("status 没有列出自检任务")
-        if not listed.get("checks"):
-            raise AssertionError("status 没有自检五项")
-        fetched = await _tool(bot, "liantiao_result", {"session_id": sid, "task_id": row["id"]})
-        got = _body(fetched)
-        if fetched.isError or not got.get("ok") or not got.get("released"):
-            raise AssertionError("自检取回没有放行：" + _show(got, secret))
-        return sid
+    httpd, box = _probe_box()
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            bot = await _open_session(stack, inst, "Grok Bot", conv)
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/probe"
+            opened = await _tool(bot, "liantiao_bind", {"code": secret, "callback_url": url}, timeout=30)
+            body = _body(opened)
+            if opened.isError or not body.get("ok") or not body.get("session_id"):
+                raise AssertionError("绑定没有成功：" + _show(body, secret))
+            sid = body["session_id"]
+            if body.get("probe") != "push":
+                deadline = time.time() + 8
+                while time.time() < deadline and not box.get("nonce"):
+                    await asyncio.sleep(0.05)
+                if not box.get("nonce"):
+                    raise AssertionError("回调没有收到探测编号")
+                acked = await _tool(bot, "liantiao_probe_ack", {"session_id": sid, "nonce": box["nonce"]})
+                got = _body(acked)
+                if acked.isError or not got.get("ok") or not got.get("released"):
+                    raise AssertionError("回传探测编号后没有放行：" + _show(got, secret))
+            return sid
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def _arm(inst, repo: Path, home: Path, proxy: str, sleep: str):
@@ -240,7 +233,9 @@ def _arm(inst, repo: Path, home: Path, proxy: str, sleep: str):
     marker = home / ".grok" / "auth.json"
     if not marker.exists():
         marker.write_bytes(b"")
-    code, _exp = LT.new_passcode(str(inst.data / "governance.db"))
+    gov = str(inst.data / "governance.db")
+    LT.set_executor_proxy(gov, "grok_build", "off", "")
+    _sid, code, _exp = LT.begin_coordination(gov)
     return code
 
 
@@ -276,16 +271,16 @@ def test_s71_switch_off_rejects_and_records():
     inst = Z.Isolated("t4_s71", policy={"liantiao.enabled": "0"}).start()
     try:
         names = asyncio.run(_descriptions(inst))
-        assert "liantiao_open" in names
+        assert "liantiao_bind" in names
         for bit in _RULE_BITS:
-            assert bit in names["liantiao_open"], bit
+            assert bit in names["liantiao_bind"], bit
         for tool in LT.TOOLS:
             assert tool in names, tool
             assert "联调默认禁止" in names[tool]
         since = time.time() - 1
         result = inst.call(
-            "liantiao_open",
-            {"passcode": "not-a-real-gate"},
+            "liantiao_bind",
+            {"code": "not-a-real-gate"},
             headers={"x-zero-conversation-id": "t4-s71"},
         )
         body = _body(result)
@@ -320,18 +315,18 @@ def test_s72_passcode_once_and_history_redacts():
     secret = ""
     try:
         _quiet(inst)
-        secret, _exp = LT.new_passcode(str(inst.data / "governance.db"))
+        _sid, secret, _exp = LT.begin_coordination(str(inst.data / "governance.db"))
         hdr = {"x-zero-conversation-id": "t4-s72"}
         since = time.time() - 1
-        first = inst.call("liantiao_open", {"passcode": secret}, headers=hdr)
+        first = inst.call("liantiao_bind", {"code": secret}, headers=hdr)
         body = _body(first)
         assert not first.isError and body.get("ok") and body.get("session_id"), _show(body, secret)
         assert secret not in _show(body)
-        second = inst.call("liantiao_open", {"passcode": secret}, headers=hdr)
+        second = inst.call("liantiao_bind", {"code": secret}, headers=hdr)
         again = _body(second)
         assert second.isError and again.get("ok") is False and again.get("code") == "PASSCODE_USED", _show(again, secret)
         assert again.get("message") and again.get("next_actions")
-        wrong = inst.call("liantiao_open", {"passcode": "wrong-gate"}, headers=hdr)
+        wrong = inst.call("liantiao_bind", {"code": "wrong-gate"}, headers=hdr)
         bad = _body(wrong)
         assert wrong.isError and bad.get("code") == "PASSCODE_WRONG", _show(bad, secret)
         assert "wrong-gate" not in (bad.get("message") or "")
@@ -340,11 +335,12 @@ def test_s72_passcode_once_and_history_redacts():
         assert "PASSCODE_USED" in reasons and "PASSCODE_WRONG" in reasons, reasons
         blob = json.dumps(rej, ensure_ascii=False)
         _assert_secret_absent(blob, secret)
-        rows = _hist(inst, "liantiao_open", since)
+        rows = _hist(inst, "liantiao_bind", since)
         assert len(rows) >= 3, rows
         hist_blob = json.dumps(rows, ensure_ascii=False)
         _assert_secret_absent(hist_blob, secret)
-        assert all('"passcode": "***"' in (r["args"] or "") for r in rows), "口令参数没有脱敏"
+        assert "wrong-gate" not in hist_blob
+        assert all('"code": "***"' in (r["args"] or "") for r in rows), "协调码参数没有脱敏"
     finally:
         inst.stop()
 
