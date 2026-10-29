@@ -57,6 +57,51 @@ public sealed record LiantiaoRejection(long Id, double Ts, string Source, string
     public DateTime When => Ts > 0 ? MemoryStore.ToLocal(Ts) : default;
 }
 
+public sealed record LiantiaoProgress(double T, string Text)
+{
+    public DateTime When => T > 0 ? MemoryStore.ToLocal(T) : default;
+}
+
+/// <summary>看板一行和详情三段。dispatcher_key 只给绑定判断，界面不要把它写进日志。</summary>
+public sealed record LiantiaoTask(
+    string Id,
+    string SessionId,
+    string GovTaskId,
+    string Title,
+    string Prompt,
+    string Workdir,
+    string Acceptance,
+    string Worktree,
+    string Branch,
+    string State,
+    bool IsSelfcheck,
+    string DispatcherKey,
+    string Dispatcher,
+    string DispatcherDisplay,
+    string ConnTag,
+    string Executor,
+    long? Pid,
+    int? ExitCode,
+    double? DurationSec,
+    double? CostUsd,
+    string Report,
+    IReadOnlyList<string> ChangedFiles,
+    string Status,
+    string OutputPath,
+    string OutputTail,
+    IReadOnlyList<LiantiaoProgress> Progress,
+    double CreatedAt,
+    double StartedAt,
+    double FinishedAt,
+    long Revision)
+{
+    public string StateLabel => LiantiaoStore.TaskStateText(State);
+    public bool CountsInSummary => !IsSelfcheck;
+    public DateTime CreatedLocal => CreatedAt > 0 ? MemoryStore.ToLocal(CreatedAt) : default;
+    public DateTime? StartedLocal => StartedAt > 0 ? MemoryStore.ToLocal(StartedAt) : null;
+    public DateTime? FinishedLocal => FinishedAt > 0 ? MemoryStore.ToLocal(FinishedAt) : null;
+}
+
 public static class LiantiaoStore
 {
     const int ParallelLo = 1, ParallelHi = 8;
@@ -133,6 +178,16 @@ public static class LiantiaoStore
         _ => state ?? "",
     };
 
+    public static string TaskStateText(string? state) => state switch
+    {
+        "queued" => "排队",
+        "running" => "执行中",
+        "done" => "完成",
+        "failed" => "失败",
+        "interrupted" => "中断",
+        _ => state ?? "",
+    };
+
     /// <summary>拒收原因码对应的中文。已经是中文的原因（会话编号不匹配等）原样返回。</summary>
     public static string ReasonText(string? reason) => reason switch
     {
@@ -195,6 +250,118 @@ public static class LiantiaoStore
         }
         return list;
     }
+
+    /// <summary>按会话列出任务，含自检任务。调用方用 CountsInSummary 决定是否计入汇总。</summary>
+    public static List<LiantiaoTask> Tasks(string? sessionId)
+    {
+        var list = new List<LiantiaoTask>();
+        string sid = (sessionId ?? "").Trim();
+        if (sid.Length == 0) return list;
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = TaskSelect + " WHERE t.session_id=$sid ORDER BY t.created_at, t.id";
+        cmd.Parameters.AddWithValue("$sid", sid);
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add(ReadTask(r));
+        return list;
+    }
+
+    /// <summary>单个任务的三段详情。最近输出摘要读输出文件末尾，不另存一份。</summary>
+    public static LiantiaoTask? Task(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = TaskSelect + " WHERE t.id=$id";
+        cmd.Parameters.AddWithValue("$id", id.Trim());
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadTask(r) : null;
+    }
+
+    const string TaskSelect =
+        "SELECT t.id, t.session_id, t.gov_task_id, t.title, t.prompt, t.workdir, t.acceptance, t.worktree, t.branch," +
+        " t.state, t.is_selfcheck, t.dispatcher_key, t.executor, t.pid, t.exit_code, t.duration_sec, t.cost_usd, t.report," +
+        " t.changed_files_json, t.status, t.output_path, t.progress_json, t.created_at, t.started_at, t.finished_at, t.revision," +
+        " s.dispatcher, s.dispatcher_display, s.conn_tag" +
+        " FROM liantiao_tasks t LEFT JOIN liantiao_sessions s ON s.id=t.session_id";
+
+    static LiantiaoTask ReadTask(SqliteDataReader r)
+    {
+        string output = S(r, 20);
+        return new LiantiaoTask(
+            S(r, 0), S(r, 1), S(r, 2), S(r, 3), S(r, 4), S(r, 5), S(r, 6), S(r, 7), S(r, 8),
+            S(r, 9), L(r, 10) != 0, S(r, 11), S(r, 26), S(r, 27), S(r, 28), S(r, 12),
+            NLong(r, 13), NInt(r, 14), NDouble(r, 15), NDouble(r, 16), S(r, 17),
+            ParseFiles(S(r, 18)), S(r, 19), output, OutputTail(output), ParseProgress(S(r, 21)),
+            D(r, 22), D(r, 23), D(r, 24), L(r, 25));
+    }
+
+    static List<string> ParseFiles(string json)
+    {
+        var list = new List<string>();
+        if (string.IsNullOrWhiteSpace(json)) return list;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return list;
+            foreach (var el in doc.RootElement.EnumerateArray())
+            {
+                if (el.ValueKind == JsonValueKind.String) list.Add(el.GetString() ?? "");
+                else if (el.ValueKind == JsonValueKind.Object)
+                {
+                    string flag = JStr(el, "status");
+                    string path = JStr(el, "path");
+                    if (path.Length == 0) path = JStr(el, "file");
+                    list.Add(string.IsNullOrEmpty(flag) ? path : flag + " " + path);
+                }
+            }
+        }
+        catch (JsonException) { }
+        return list;
+    }
+
+    static List<LiantiaoProgress> ParseProgress(string json)
+    {
+        var list = new List<LiantiaoProgress>();
+        if (string.IsNullOrWhiteSpace(json)) return list;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return list;
+            foreach (var el in doc.RootElement.EnumerateArray())
+            {
+                if (el.ValueKind != JsonValueKind.Object) continue;
+                double t = 0;
+                if (el.TryGetProperty("t", out var at) && at.ValueKind == JsonValueKind.Number) t = at.GetDouble();
+                list.Add(new LiantiaoProgress(t, JStr(el, "text")));
+            }
+        }
+        catch (JsonException) { }
+        return list;
+    }
+
+    static string OutputTail(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "";
+        try
+        {
+            if (!File.Exists(path)) return "";
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (fs.Length == 0) return "";
+            int take = (int)Math.Min(8192, fs.Length);
+            fs.Seek(-take, SeekOrigin.End);
+            var buf = new byte[take];
+            int n = fs.Read(buf, 0, take);
+            string text = Encoding.UTF8.GetString(buf, 0, n);
+            return text.Length > 4000 ? text[^4000..] : text;
+        }
+        catch (IOException) { return ""; }
+        catch (UnauthorizedAccessException) { return ""; }
+    }
+
+    static long? NLong(SqliteDataReader r, int i) => r.IsDBNull(i) ? null : r.GetInt64(i);
+    static int? NInt(SqliteDataReader r, int i) => r.IsDBNull(i) ? null : r.GetInt32(i);
+    static double? NDouble(SqliteDataReader r, int i) => r.IsDBNull(i) ? null : r.GetDouble(i);
 
     /// <summary>只对自检中或自检失败的会话写下重新自检意图。Python sweep 才会重跑。</summary>
     public static bool RequestRecheck(string? id)

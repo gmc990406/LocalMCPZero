@@ -385,6 +385,8 @@ def requeue_expired(c, grace_minutes: float = GRACE_MINUTES) -> int:
         n += 1
     for r in c.execute("SELECT id, kind, attempts, max_attempts FROM governance_tasks WHERE state IN ('leased','running') AND lease_until>0 AND lease_until<?",
                        (t,)).fetchall():
+        if r["kind"] == "liantiao":
+            continue
         if r["kind"] in SELF_KINDS:
             c.execute("UPDATE governance_tasks SET state='abandoned', updated_at=?, revision=revision+1, last_error=? WHERE id=?",
                       (t, f"LEASE_EXPIRED：执行者超过租约时间没有活动（{grace_minutes:g} 分钟宽限期内仍可用原 task_handle 结束任务）", r["id"]))

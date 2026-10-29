@@ -16,6 +16,7 @@ import re
 import secrets
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -34,10 +35,16 @@ _LOCK_AFTER = 5
 
 
 def register(mcp, ns: dict) -> list:
-    """照 zero_visual.register 的签名。T1 不注册工具。"""
+    """照 zero_visual.register 的签名。T3 在服务进程里接上最小任务；工具注册留给 T4。
+
+    只有带 JOB_DIR 的服务命名空间才挂执行引擎。测试里的轻量 register 不带它，
+    自检仍走「执行引擎未接入」，避免在没有任务目录时去拉起进程。
+    """
     NS.clear()
     NS.update(ns or {})
     NS["mcp"] = mcp
+    if ns and "JOB_DIR" in ns:
+        register_check("mini_task", _engine_mini)
     return []
 
 
@@ -725,7 +732,11 @@ def register_session_end(fn):
 
 
 def on_session_end(sid: str) -> None:
-    """会话进入 closed / expired / stopped 后调用。单个钩子失败不影响其他钩子。"""
+    """会话进入 closed / expired / stopped 后调用。未完成任务标为中断，再跑钩子。"""
+    try:
+        _interrupt_session(sid)
+    except Exception:
+        _log(None, f"联调会话结束中断任务失败：{sid}")
     for fn in list(_END_HOOKS):
         try:
             fn(sid)
@@ -928,3 +939,1145 @@ def _sweep_body(gov: str, log):
             _store_checks(gov, sid, items, via, "recheck")
         except Exception as exc:
             _log(log, f"联调重新自检失败 {sid}：{type(exc).__name__}")
+    try:
+        _maintain_tasks(gov)
+    except Exception as exc:
+        _log(log, f"联调任务调度失败：{type(exc).__name__}")
+
+
+# ======================= 派发与执行 =======================
+_SELFCHECK_TEXT = "LIANTIAO_SELFCHECK_OK"
+_SELFCHECK_SEC = 120
+_LEASE_MINUTES = 7 * 24 * 60
+_TAIL = 4000
+_NOWIN = 0x08000000
+_NEWGRP = 0x00000200
+_SUSPEND = 0x00000004
+_STILL_ACTIVE = 259
+
+_RUN_LOCK = threading.Lock()
+_RUNS: dict = {}
+_HALT: set = set()
+_GOV: dict = {}
+_FORMAT: dict = {}
+
+
+def _fail_call(reason: str, detail: str = "", tid: str = "") -> dict:
+    return {
+        "ok": False, "code": reason, "reason": reason, "detail": detail,
+        "id": tid, "released": False,
+    }
+
+
+def _maintain_tasks(gov: str) -> None:
+    _recover_orphans(gov)
+    if _dispatch_blocked(gov):
+        return
+    start_next()
+
+
+def _dispatch_blocked(gov: str) -> str:
+    pol = G.get_policy(gov)
+    if G.pbool(pol, "ui.stop"):
+        return "紧急停止"
+    if not settings(pol)["enabled"]:
+        return "联调总开关已关闭"
+    return ""
+
+
+def _workroot() -> str:
+    gov = _gov()
+    pol = settings(G.get_policy(gov)) if gov else settings(None)
+    text = str(pol.get("workroot") or "").strip()
+    if text:
+        return text
+    raw = NS.get("WORKSPACE")
+    if raw:
+        return str(raw)
+    return str(os.environ.get("MCP_WORKSPACE") or "").strip()
+
+
+def _job_dir() -> Path:
+    raw = NS.get("JOB_DIR") or ""
+    if not raw:
+        raise RuntimeError("没有任务目录")
+    path = Path(str(raw))
+    (path / "liantiao" / "wt").mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _inside(child: Path, root: Path) -> bool:
+    try:
+        c = os.path.normcase(os.path.abspath(str(child)))
+        r = os.path.normcase(os.path.abspath(str(root)))
+    except OSError:
+        return False
+    if c == r:
+        return True
+    return c.startswith(r.rstrip("\\/") + os.sep)
+
+
+def _phase(state: str) -> str:
+    return {
+        "queued": "排队", "running": "执行中", "done": "完成",
+        "failed": "失败", "interrupted": "中断",
+    }.get(state, state)
+
+
+def _prog(text: str) -> dict:
+    return {"t": round(time.time(), 3), "text": str(text)[:500]}
+
+
+def _append_progress(raw, text: str) -> str:
+    try:
+        items = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        items = []
+    if not isinstance(items, list):
+        items = []
+    items.append(_prog(text))
+    if len(items) > 200:
+        items = items[-200:]
+    return json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+
+
+def _progress_list(raw) -> list:
+    try:
+        items = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(items, list):
+        return []
+    out = []
+    for it in items:
+        if isinstance(it, dict):
+            out.append({"t": it.get("t"), "text": str(it.get("text") or "")})
+    return out
+
+
+def _changed(raw) -> list:
+    try:
+        data = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _files_json(value) -> str:
+    if value is None:
+        items: list = []
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            items = []
+        elif text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                parsed = [text]
+            items = parsed if isinstance(parsed, list) else [str(parsed)]
+        else:
+            items = [line.strip() for line in text.splitlines() if line.strip()]
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        items = [str(value)]
+    out = []
+    for it in items[:200]:
+        if isinstance(it, str):
+            out.append(it[:500])
+        elif isinstance(it, dict):
+            path = str(it.get("path") or it.get("file") or "")
+            flag = str(it.get("status") or it.get("change") or "")
+            out.append(f"{flag} {path}".strip()[:500])
+        else:
+            out.append(str(it)[:500])
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+
+
+def _fetch(gov: str, tid: str):
+    with G.ro(gov) as c:
+        return c.execute("SELECT * FROM liantiao_tasks WHERE id=?", (tid,)).fetchone()
+
+
+def _session_state(gov: str, sid: str) -> str:
+    with G.ro(gov) as c:
+        row = c.execute("SELECT state FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
+    return row["state"] if row else ""
+
+
+def _count_running(gov: str) -> int:
+    with G.ro(gov) as c:
+        return int(c.execute("SELECT COUNT(*) FROM liantiao_tasks WHERE state='running'").fetchone()[0])
+
+
+def _parallel(gov: str) -> int:
+    return int(settings(G.get_policy(gov))["max_parallel"])
+
+
+def _next_task_id(c) -> str:
+    best = 0
+    for row in c.execute("SELECT id FROM liantiao_tasks"):
+        m = re.fullmatch(r"T-(\d+)", str(row["id"] or ""))
+        if m:
+            best = max(best, int(m.group(1)))
+    return f"T-{best + 1:04d}"
+
+
+def _output_format(exe: str) -> str:
+    """帮助里有 streaming-json / stream-json 时用它，方便从输出尾部取摘要。否则用 json。"""
+    key = str(exe or "")
+    cached = _FORMAT.get(key)
+    if cached:
+        return cached
+    low = _help_text(key).lower()
+    if "streaming-json" in low:
+        fmt = "streaming-json"
+    elif "stream-json" in low:
+        fmt = "stream-json"
+    else:
+        fmt = "json"
+    _FORMAT[key] = fmt
+    return fmt
+
+
+def _prompt_text(tid: str, sid: str, title: str, prompt: str, acceptance: str) -> str:
+    return (
+        f"任务编号：{tid}\n"
+        f"会话编号：{sid}\n"
+        "交回规则：汇报进度和交回结果时必须同时带上任务编号和会话编号，对不上会被拒收。\n"
+        f"汇报文件名：{tid}.md\n"
+        "\n"
+        f"# {title}\n\n"
+        f"{str(prompt or '').rstrip()}\n\n"
+        "# 验收要求\n\n"
+        f"{str(acceptance or '').rstrip()}\n"
+    )
+
+
+def _git(repo: str, args: list, timeout: float = 30):
+    flags = _NOWIN if os.name == "nt" else 0
+    return subprocess.run(
+        ["git", "-C", repo, *args],
+        capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, creationflags=flags,
+    )
+
+
+def _prepare_tree(row, pol: dict) -> tuple[Path, str, Path, Path]:
+    job = _job_dir()
+    workdir = str(row["workdir"])
+    top = _git(workdir, ["rev-parse", "--show-toplevel"])
+    if top.returncode != 0:
+        raise RuntimeError("工作目录不在 git 仓库内")
+    repo = top.stdout.decode("utf-8", "replace").strip()
+    tid = row["id"]
+    sid = row["session_id"]
+    wt = job / "liantiao" / "wt" / tid
+    branch = f"liantiao-run/{sid}/{tid}"
+    if wt.exists():
+        raise RuntimeError("worktree 目录已存在")
+    added = _git(repo, ["worktree", "add", str(wt), "-b", branch])
+    if added.returncode != 0:
+        err = (added.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        raise RuntimeError((err[-1] if err else "git worktree add 失败")[:180])
+    prompt = job / "liantiao" / f"{tid}.prompt.md"
+    prompt.write_text(
+        _prompt_text(tid, sid, row["title"], row["prompt"], row["acceptance"]),
+        encoding="utf-8",
+    )
+    return wt, branch, prompt, job / "liantiao" / f"{tid}.out"
+
+
+class _Job:
+    """本模块自己的作业对象。服务进程里若已有 server._TreeJob，优先用那一个。"""
+
+    def __init__(self):
+        self.h = None
+        self.k = None
+        if os.name != "nt":
+            return
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.restype = wintypes.HANDLE
+        k.OpenProcess.restype = wintypes.HANDLE
+        self.k = k
+        self.h = k.CreateJobObjectW(None, None)
+        if not self.h:
+            return
+
+        class _IO(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ulonglong) for n in ("r", "w", "o", "rt", "wt", "ot")]
+
+        class _Basic(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_longlong), ("b", ctypes.c_longlong), ("LimitFlags", wintypes.DWORD),
+                        ("minws", ctypes.c_size_t), ("maxws", ctypes.c_size_t), ("apl", wintypes.DWORD),
+                        ("aff", ctypes.c_size_t), ("pc", wintypes.DWORD), ("sc", wintypes.DWORD)]
+
+        class _Ext(ctypes.Structure):
+            _fields_ = [("Basic", _Basic), ("Io", _IO), ("pml", ctypes.c_size_t), ("jml", ctypes.c_size_t),
+                        ("ppmu", ctypes.c_size_t), ("pjmu", ctypes.c_size_t)]
+
+        info = _Ext()
+        info.Basic.LimitFlags = 0x2000
+        k.SetInformationJobObject(ctypes.c_void_p(self.h), 9, ctypes.byref(info), ctypes.sizeof(info))
+
+    def add(self, pid: int) -> bool:
+        if not self.h or not self.k:
+            return False
+        import ctypes
+        hp = self.k.OpenProcess(0x0001 | 0x0100, False, int(pid))
+        if not hp:
+            return False
+        try:
+            return bool(self.k.AssignProcessToJobObject(ctypes.c_void_p(self.h), ctypes.c_void_p(hp)))
+        finally:
+            self.k.CloseHandle(ctypes.c_void_p(hp))
+
+    def kill(self):
+        if self.h and self.k:
+            import ctypes
+            self.k.TerminateJobObject(ctypes.c_void_p(self.h), 1)
+
+    def close(self):
+        if self.h and self.k:
+            import ctypes
+            self.k.CloseHandle(ctypes.c_void_p(self.h))
+            self.h = None
+
+
+def _new_job():
+    cls = NS.get("_TreeJob")
+    if cls is not None:
+        try:
+            return cls()
+        except Exception:
+            pass
+    return _Job()
+
+
+def _resume(proc) -> bool:
+    import ctypes
+    ntdll = ctypes.WinDLL("ntdll")
+    return ntdll.NtResumeProcess(ctypes.c_void_p(int(proc._handle))) == 0
+
+
+def _popen(pol: dict, prompt: Path, wt: Path, out_path: Path, fmt: str):
+    exe = str(pol.get("grok_exe") or "")
+    argv = _argv(exe, [
+        "--prompt-file", str(prompt), "--cwd", str(wt), "--output-format", fmt,
+        "--no-subagents", "--always-approve",
+    ])
+    env = os.environ.copy()
+    proxy = str(pol.get("proxy") or "")
+    env["HTTP_PROXY"] = proxy
+    env["HTTPS_PROXY"] = proxy
+    env["NO_PROXY"] = "localhost,127.0.0.1"
+    fh = open(out_path, "wb")
+    job = _new_job()
+    flags = 0
+    if os.name == "nt":
+        flags = _NOWIN | _NEWGRP
+        if getattr(job, "h", None):
+            flags |= _SUSPEND
+    try:
+        proc = subprocess.Popen(
+            argv, cwd=str(wt), stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+            env=env, creationflags=flags,
+        )
+    except Exception:
+        fh.close()
+        try:
+            job.close()
+        except Exception:
+            pass
+        raise
+    if os.name == "nt" and flags & _SUSPEND:
+        job.add(proc.pid)
+        if not _resume(proc):
+            _kill_run({"proc": proc, "job": job})
+            fh.close()
+            try:
+                job.close()
+            except Exception:
+                pass
+            raise OSError("无法恢复已挂起的执行进程")
+    elif getattr(job, "h", None):
+        job.add(proc.pid)
+    return proc, job, fh
+
+
+def _kill_run(run: dict) -> None:
+    proc = run.get("proc")
+    job = run.get("job")
+    if job is not None:
+        try:
+            job.kill()
+        except Exception:
+            pass
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    if proc is not None and proc.poll() is None and os.name == "nt" and proc.pid:
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True, timeout=10, stdin=subprocess.DEVNULL, creationflags=_NOWIN,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _cleanup_run(tid: str) -> None:
+    run = _RUNS.pop(tid, None)
+    if not run:
+        return
+    fh = run.get("fh")
+    if fh is not None:
+        try:
+            fh.close()
+        except Exception:
+            pass
+    job = run.get("job")
+    if job is not None:
+        try:
+            job.close()
+        except Exception:
+            pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+    import ctypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = ctypes.c_void_p
+    h = k.OpenProcess(0x1000, False, int(pid))
+    if not h:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        if not k.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)):
+            return False
+        return int(code.value) == _STILL_ACTIVE
+    finally:
+        k.CloseHandle(ctypes.c_void_p(h))
+
+
+def _read_tail(path: str, limit: int) -> str:
+    if not path:
+        return ""
+    p = Path(path)
+    try:
+        if not p.is_file():
+            return ""
+        size = p.stat().st_size
+        with p.open("rb") as fh:
+            if size > limit:
+                fh.seek(size - limit)
+            data = fh.read(limit)
+    except OSError:
+        return ""
+    return data.decode("utf-8", "replace")
+
+
+def _cost_of(path: str):
+    text = _read_tail(path, 2_000_000)
+    if not text:
+        return None
+    totals, costs, usd = [], [], []
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            for key, bucket in (("total_cost_usd", totals), ("cost_usd", costs), ("costUSD", usd)):
+                val = obj.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    bucket.append(float(val))
+            for val in obj.values():
+                walk(val)
+        elif isinstance(obj, list):
+            for val in obj:
+                walk(val)
+
+    blobs = []
+    try:
+        blobs.append(json.loads(text))
+    except json.JSONDecodeError:
+        pass
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line[0] not in "{[":
+            continue
+        try:
+            blobs.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    for blob in blobs:
+        walk(blob)
+    if totals:
+        return totals[-1]
+    if costs:
+        return costs[-1]
+    if usd:
+        return usd[-1]
+    return None
+
+
+def _output_tail(path: str, fmt: str = "") -> str:
+    raw = _read_tail(path, 65536)
+    if not raw:
+        return ""
+    if fmt in ("streaming-json", "stream-json"):
+        bits = []
+        for line in raw.splitlines()[-40:]:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            text = obj.get("text") or obj.get("result") or ""
+            if not text and isinstance(obj.get("message"), dict):
+                content = obj["message"].get("content")
+                if isinstance(content, str):
+                    text = content
+                elif isinstance(content, list):
+                    text = "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+            if text:
+                bits.append(str(text))
+        if bits:
+            return "\n".join(bits)[-_TAIL:]
+    return raw[-_TAIL:]
+
+
+def _remember(tid: str, gid: str, token: str, actor: dict) -> None:
+    _GOV[tid] = {"gid": gid, "token": token, "actor": actor}
+
+
+def _gov_pair(tid: str) -> tuple[str, str, dict]:
+    info = _GOV.get(tid) or {}
+    gid = str(info.get("gid") or "")
+    token = str(info.get("token") or "")
+    actor = info.get("actor") or {"key": "", "display": "联调", "source": "system", "type": "ai"}
+    if gid and token:
+        return gid, token, actor
+    gov = _gov()
+    if not gov:
+        return gid, token, actor
+    with G.ro(gov) as c:
+        row = c.execute("SELECT gov_task_id FROM liantiao_tasks WHERE id=?", (tid,)).fetchone()
+        if not row or not row["gov_task_id"]:
+            return gid, token, actor
+        gid = gid or str(row["gov_task_id"])
+        task = c.execute("SELECT lease_token, state FROM governance_tasks WHERE id=?", (gid,)).fetchone()
+    if task and task["state"] in ("leased", "running", "abandoned") and task["lease_token"]:
+        token = token or str(task["lease_token"])
+    return gid, token, actor
+
+
+def _gov_note(tid: str, phase: str, note: str) -> None:
+    gov = _gov()
+    gid, token, actor = _gov_pair(tid)
+    if not (gov and gid and token):
+        return
+    try:
+        G.task_update(gov, gid, token, NS.get("MODE") or "full", actor, phase, None, str(note)[:500], _LEASE_MINUTES)
+    except Exception:
+        _log(None, f"联调任务池更新失败：{tid}")
+
+
+def _gov_finish(tid: str, result: str, failed: bool) -> None:
+    gov = _gov()
+    gid, token, actor = _gov_pair(tid)
+    _GOV.pop(tid, None)
+    if not (gov and gid and token):
+        return
+    try:
+        G.task_complete(gov, gid, token, NS.get("MODE") or "full", actor, str(result)[:500], "", bool(failed))
+    except Exception:
+        _log(None, f"联调任务池收尾失败：{tid}")
+
+
+def _gov_open(actor: dict, sid: str, tid: str, title: str) -> tuple[str, str]:
+    gov = _gov()
+    if not gov:
+        return "", ""
+    try:
+        row, _created = G.task_create(
+            gov, "liantiao", f"联调-{tid}-{title}", actor, "all",
+            {"session_id": sid, "task_id": tid},
+            self_claim=True, lease_minutes=_LEASE_MINUTES, plan=["排队", "执行", "交回"],
+        )
+    except Exception:
+        _log(None, f"联调任务池登记失败：{tid}")
+        return "", ""
+    _remember(tid, row["id"], row["lease_token"], actor)
+    return row["id"], row["lease_token"]
+
+
+def _terminal_locked(gov: str, row, state: str, note: str, exit_code, cost, duration, finished: float | None = None) -> bool:
+    tid = row["id"]
+    finished = time.time() if finished is None else finished
+    progress = _append_progress(row["progress_json"], note)
+    with G.tx(gov) as c:
+        c.execute(
+            "UPDATE liantiao_tasks SET state=?, exit_code=?, duration_sec=?, cost_usd=?, finished_at=?,"
+            " progress_json=?, revision=revision+1 WHERE id=? AND state IN ('queued','running')",
+            (state, exit_code, duration, cost, finished, progress, tid),
+        )
+        changed = c.execute("SELECT changes()").fetchone()[0] == 1
+    if not changed:
+        return False
+    _gov_note(tid, _phase(state), note)
+    _gov_finish(tid, note, state != "done")
+    return True
+
+
+def _mark_running(gov: str, row, wt: Path, branch: str, out_path: Path, pid: int, started: float) -> None:
+    progress = _append_progress(row["progress_json"], "已启动")
+    with G.tx(gov) as c:
+        c.execute(
+            "UPDATE liantiao_tasks SET state='running', worktree=?, branch=?, output_path=?, pid=?, started_at=?,"
+            " progress_json=?, revision=revision+1 WHERE id=? AND state='queued'",
+            (str(wt), branch, str(out_path), int(pid), started, progress, row["id"]),
+        )
+        if c.execute("SELECT changes()").fetchone()[0] != 1:
+            raise RuntimeError("任务状态已变化")
+
+
+def _launch_locked(tid: str, force: bool) -> None:
+    if tid in _HALT:
+        return
+    gov = _gov()
+    if not gov:
+        return
+    row = _fetch(gov, tid)
+    if not row or row["state"] != "queued":
+        return
+    if not force:
+        if _dispatch_blocked(gov) or _session_state(gov, row["session_id"]) != "active":
+            return
+        if _count_running(gov) >= _parallel(gov):
+            return
+    pol = settings(G.get_policy(gov))
+    try:
+        wt, branch, prompt, out_path = _prepare_tree(row, pol)
+    except Exception as exc:
+        _terminal_locked(gov, row, "failed", f"无法准备执行环境：{exc}", None, None, 0.0)
+        return
+    fmt = _output_format(str(pol.get("grok_exe") or ""))
+    try:
+        proc, job, fh = _popen(pol, prompt, wt, out_path, fmt)
+    except Exception as exc:
+        _terminal_locked(gov, row, "failed", f"无法启动执行进程：{type(exc).__name__}", None, None, 0.0)
+        return
+    started = time.time()
+    try:
+        _mark_running(gov, row, wt, branch, out_path, proc.pid, started)
+    except Exception:
+        _kill_run({"proc": proc, "job": job})
+        try:
+            fh.close()
+        except Exception:
+            pass
+        try:
+            job.close()
+        except Exception:
+            pass
+        fresh = _fetch(gov, tid) or row
+        if fresh["state"] in ("queued", "running"):
+            _terminal_locked(gov, fresh, "failed", "无法写入执行状态", None, None, 0.0)
+        return
+    _RUNS[tid] = {"proc": proc, "job": job, "fh": fh, "out": str(out_path), "started": started, "fmt": fmt}
+    _gov_note(tid, "执行中", "已启动")
+    threading.Thread(target=_run_task, args=(tid,), name=f"liantiao-{tid}", daemon=True).start()
+
+
+def _run_task(tid: str) -> None:
+    """后台线程：等到进程退出，再记退出码、用时和花费。"""
+    run = _RUNS.get(tid) or {}
+    proc = run.get("proc")
+    code = None
+    try:
+        if proc is not None:
+            code = proc.wait()
+    except Exception:
+        code = proc.returncode if proc is not None else None
+    finally:
+        _finalize(tid, code)
+
+
+def _finalize(tid: str, code) -> None:
+    with _RUN_LOCK:
+        gov = _gov()
+        if not gov:
+            _cleanup_run(tid)
+            return
+        row = _fetch(gov, tid)
+        if not row or row["state"] not in ("queued", "running"):
+            _cleanup_run(tid)
+            return
+        out = row["output_path"] or (_RUNS.get(tid) or {}).get("out") or ""
+        cost = _cost_of(str(out))
+        started = float(row["started_at"] or 0) or float((_RUNS.get(tid) or {}).get("started") or 0)
+        now = time.time()
+        duration = round(max(0.0, now - started), 3) if started else 0.0
+        if tid in _HALT:
+            state, note = "interrupted", "会话结束，任务中断"
+        else:
+            status = str(row["status"] or "").strip().upper()
+            if status:
+                state = "done" if status == "DONE" else "failed"
+                note = f"已交回 STATUS={status}"
+            elif code == 0:
+                state, note = "failed", "未交回结果"
+            else:
+                shown = "未知" if code is None else str(code)
+                state, note = "failed", f"进程退出码 {shown}"
+        _terminal_locked(gov, row, state, note, code, cost, duration, now)
+        _cleanup_run(tid)
+        _HALT.discard(tid)
+    start_next()
+
+
+def _interrupt_session(sid: str) -> None:
+    """queued / running 一律中断，并结束仍在本进程里跟踪的进程树。不自动续跑。"""
+    gov = _gov()
+    sid = str(sid or "").strip()
+    if not gov or not sid:
+        return
+    _ready(gov)
+    with _RUN_LOCK:
+        with G.ro(gov) as c:
+            rows = list(c.execute(
+                "SELECT * FROM liantiao_tasks WHERE session_id=? AND state IN ('queued','running')",
+                (sid,),
+            ))
+        for row in rows:
+            tid = row["id"]
+            _HALT.add(tid)
+            run = _RUNS.get(tid)
+            if run:
+                _kill_run(run)
+                continue
+            fresh = _fetch(gov, tid) or row
+            if fresh["state"] in ("queued", "running"):
+                _terminal_locked(gov, fresh, "interrupted", "会话结束，任务中断", fresh["exit_code"], None, 0.0)
+
+
+def _recover_orphans(gov: str) -> None:
+    """重启后：running 但进程已不在，或会话已经结束却还挂着的任务，标为中断。不按进程名结束任何进程。"""
+    with _RUN_LOCK:
+        with G.ro(gov) as c:
+            rows = list(c.execute("SELECT * FROM liantiao_tasks WHERE state IN ('queued','running')"))
+        for row in rows:
+            tid = row["id"]
+            if tid in _RUNS:
+                continue
+            sess = _session_state(gov, row["session_id"])
+            dead = row["state"] == "running" and not _pid_alive(int(row["pid"] or 0))
+            ended = sess in _TERMINAL or not sess
+            if not dead and not ended:
+                continue
+            if row["state"] == "queued" and not ended:
+                continue
+            _HALT.add(tid)
+            note = "进程已不在，任务中断" if dead else "会话结束，任务中断"
+            _terminal_locked(gov, row, "interrupted", note, row["exit_code"], None, float(row["duration_sec"] or 0))
+
+
+def start_next() -> list:
+    """有空位就按创建顺序启动排队中的正式任务。自检任务由引擎直接拉起。"""
+    gov = _gov()
+    if not gov:
+        return []
+    started = []
+    with _RUN_LOCK:
+        if _dispatch_blocked(gov):
+            return []
+        slots = _parallel(gov) - _count_running(gov)
+        if slots <= 0:
+            return []
+        with G.ro(gov) as c:
+            rows = c.execute(
+                "SELECT t.id FROM liantiao_tasks t JOIN liantiao_sessions s ON s.id=t.session_id "
+                "WHERE t.state='queued' AND t.is_selfcheck=0 AND s.state='active' "
+                "ORDER BY t.created_at, t.id LIMIT ?",
+                (int(slots),),
+            ).fetchall()
+        for row in rows:
+            tid = row["id"]
+            _launch_locked(tid, False)
+            started.append(tid)
+    return started
+
+
+def _create_task(sid: str, title: str, prompt: str, workdir: str, acceptance: str, selfcheck: bool) -> dict:
+    gov = _gov()
+    with G.tx(gov) as c:
+        sess = c.execute("SELECT * FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
+        if not sess:
+            return _fail_call("会话编号不匹配", sid)
+        if selfcheck and sess["state"] not in ("checking", "check_failed", "active"):
+            return _fail_call("会话未放行", sid)
+        if not selfcheck and sess["state"] != "active":
+            return _fail_call("会话未放行", sid)
+        tid = _next_task_id(c)
+        now = time.time()
+        actor = {
+            "key": sess["dispatcher_key"] or "",
+            "display": (sess["dispatcher_display"] or "联调")[:80],
+            "source": "system" if selfcheck else "chat",
+            "type": "ai",
+        }
+        c.execute(
+            "INSERT INTO liantiao_tasks(id, session_id, gov_task_id, title, prompt, workdir, acceptance, worktree, branch,"
+            " state, is_selfcheck, dispatcher_key, executor, pid, exit_code, duration_sec, cost_usd, report,"
+            " changed_files_json, status, output_path, progress_json, created_at, started_at, finished_at, revision)"
+            " VALUES(?,?,?,?,?,?,?,'','','queued',?,?,?,NULL,NULL,NULL,NULL,'','[]','','',?,?,NULL,NULL,1)",
+            (tid, sid, "", title[:200], prompt[:100000], workdir[:1000], acceptance[:20000],
+             1 if selfcheck else 0, sess["dispatcher_key"] or "", sess["executor"] or "",
+             _append_progress("[]", "已入队"), now),
+        )
+    gid, _token = _gov_open(actor, sid, tid, title)
+    if gid:
+        with G.tx(gov) as c:
+            c.execute("UPDATE liantiao_tasks SET gov_task_id=? WHERE id=?", (gid, tid))
+    _gov_note(tid, "排队", "已入队")
+    if selfcheck:
+        _launch_one(tid, True)
+    else:
+        start_next()
+    row = _fetch(gov, tid)
+    return {
+        "ok": True, "id": tid, "state": row["state"] if row else "queued",
+        "gov_task_id": gid, "code": "", "detail": "",
+    }
+
+
+def _launch_one(tid: str, force: bool) -> None:
+    with _RUN_LOCK:
+        _launch_locked(tid, force)
+
+
+def dispatch(actor, sid, title, prompt, workdir, acceptance) -> dict:
+    """派发正式任务。先确认派单方和 active 会话，工作目录必须落在工作根目录里。返回任务编号。"""
+    actor = _norm_actor(actor)
+    sid = str(sid or "").strip()
+    title = str(title or "").strip()
+    prompt = "" if prompt is None else str(prompt)
+    acceptance = "" if acceptance is None else str(acceptance)
+    workdir = "" if workdir is None else str(workdir).strip()
+    gov = _gov()
+    if not gov:
+        return _denied("LIANTIAO_DISABLED", "没有治理库", sid)
+    _ready(gov)
+    if not title:
+        reject(actor, "dispatch", "缺少标题", sid)
+        return _fail_call("缺少标题", sid)
+    if not prompt.strip():
+        reject(actor, "dispatch", "缺少任务原文", sid)
+        return _fail_call("缺少任务原文", sid)
+    blocked = _dispatch_blocked(gov)
+    if blocked:
+        reject(actor, "dispatch", blocked, sid)
+        return _fail_call(blocked, sid)
+    gate = assert_dispatcher(actor, sid)
+    if not gate.get("ok"):
+        return gate
+    root = _workroot()
+    path = Path(workdir) if workdir else Path("")
+    if not root or not workdir or not path.is_dir() or not _inside(path, Path(root)):
+        if not root:
+            reason = "未配置工作根目录"
+        elif not workdir or not path.is_dir():
+            reason = "工作目录不存在"
+        else:
+            reason = "工作目录不在工作根目录内"
+        reject(actor, "dispatch", reason, workdir[:300])
+        return _fail_call(reason, workdir[:300])
+    return _create_task(sid, title, prompt, str(Path(workdir)), acceptance, False)
+
+
+def _require_running(actor: dict, sid: str, task_id: str, action: str):
+    gov = _gov()
+    if not gov:
+        return None, _denied("LIANTIAO_DISABLED", "没有治理库", sid)
+    row = _fetch(gov, task_id)
+    if not row:
+        reject(actor, action, "任务不存在", task_id)
+        return None, _fail_call("任务不存在", task_id)
+    if str(row["session_id"] or "") != sid:
+        reject(actor, action, "会话编号不匹配", sid)
+        return None, _fail_call("会话编号不匹配", sid)
+    if row["state"] != "running":
+        reject(actor, action, "任务已结束", task_id)
+        return None, _fail_call("任务已结束", task_id)
+    return row, None
+
+
+def _require_owner(actor, sid: str, action: str):
+    actor = _norm_actor(actor)
+    sid = str(sid or "").strip()
+    gov = _gov()
+    if not gov:
+        return None, _denied("LIANTIAO_DISABLED", "没有治理库", sid)
+    _ready(gov)
+    with G.ro(gov) as c:
+        row = c.execute("SELECT * FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
+    if not row:
+        reject(actor, action, "会话编号不匹配", sid)
+        return None, _fail_call("会话编号不匹配", sid)
+    if not _same_dispatcher(actor, row):
+        reject(actor, action, "非本会话派单方", sid)
+        return None, _fail_call("非本会话派单方", sid)
+    return row, None
+
+
+def report_progress(actor, sid, task_id, text) -> dict:
+    """执行方汇报进度。会话编号和任务编号必须对上，且任务仍在执行。"""
+    actor = _norm_actor(actor)
+    sid = str(sid or "").strip()
+    task_id = str(task_id or "").strip()
+    note = str(text or "").strip()
+    if not note:
+        reject(actor, "report_progress", "进度为空", task_id)
+        return _fail_call("进度为空", task_id)
+    with _RUN_LOCK:
+        row, err = _require_running(actor, sid, task_id, "report_progress")
+        if err:
+            return err
+        gov = _gov()
+        progress = _append_progress(row["progress_json"], note[:500])
+        with G.tx(gov) as c:
+            c.execute(
+                "UPDATE liantiao_tasks SET progress_json=?, revision=revision+1 WHERE id=? AND state='running'",
+                (progress, task_id),
+            )
+        _gov_note(task_id, "执行中", note[:500])
+    return {"ok": True, "id": task_id, "state": "running", "code": "", "detail": ""}
+
+
+def submit_result(actor, sid, task_id, report, changed_files, status) -> dict:
+    """执行方交回结果。进程退出前只记下内容和 STATUS，最终状态在退出时落定。"""
+    actor = _norm_actor(actor)
+    sid = str(sid or "").strip()
+    task_id = str(task_id or "").strip()
+    status_u = str(status or "").strip().upper()
+    if not status_u:
+        reject(actor, "submit_result", "缺少 STATUS", task_id)
+        return _fail_call("缺少 STATUS", task_id)
+    report_s = "" if report is None else str(report)
+    if len(report_s) > 100000:
+        report_s = report_s[:100000]
+    files = _files_json(changed_files)
+    with _RUN_LOCK:
+        row, err = _require_running(actor, sid, task_id, "submit_result")
+        if err:
+            return err
+        gov = _gov()
+        progress = _append_progress(row["progress_json"], f"交回 STATUS={status_u}")
+        with G.tx(gov) as c:
+            c.execute(
+                "UPDATE liantiao_tasks SET report=?, changed_files_json=?, status=?, progress_json=?, revision=revision+1"
+                " WHERE id=? AND state='running'",
+                (report_s, files, status_u[:40], progress, task_id),
+            )
+        _gov_note(task_id, "执行中", f"交回 STATUS={status_u}")
+    return {"ok": True, "id": task_id, "state": "running", "status": status_u, "code": "", "detail": ""}
+
+
+def _view(row) -> dict:
+    run = _RUNS.get(row["id"]) or {}
+    return {
+        "id": row["id"],
+        "session_id": row["session_id"],
+        "gov_task_id": row["gov_task_id"] or "",
+        "title": row["title"] or "",
+        "prompt": row["prompt"] or "",
+        "workdir": row["workdir"] or "",
+        "acceptance": row["acceptance"] or "",
+        "worktree": row["worktree"] or "",
+        "branch": row["branch"] or "",
+        "state": row["state"] or "",
+        "state_label": _phase(row["state"] or ""),
+        "is_selfcheck": bool(row["is_selfcheck"]),
+        "executor": row["executor"] or "",
+        "pid": row["pid"],
+        "exit_code": row["exit_code"],
+        "duration_sec": row["duration_sec"],
+        "cost_usd": row["cost_usd"],
+        "report": row["report"] or "",
+        "changed_files": _changed(row["changed_files_json"]),
+        "status": row["status"] or "",
+        "output_path": row["output_path"] or "",
+        "output_tail": _output_tail(row["output_path"] or "", run.get("fmt") or ""),
+        "progress": _progress_list(row["progress_json"]),
+        "created_at": row["created_at"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+    }
+
+
+def _summary(rows) -> dict:
+    counts = {"queued": 0, "running": 0, "done": 0, "failed": 0, "interrupted": 0}
+    for row in rows:
+        if int(row["is_selfcheck"] or 0):
+            continue
+        state = row["state"] or ""
+        if state in counts:
+            counts[state] += 1
+    return counts
+
+
+def get_status(actor, sid, task_id: str = "") -> dict:
+    """派单方查看会话或单个任务。汇总不计入自检任务。"""
+    _sess, err = _require_owner(actor, sid, "get_status")
+    if err:
+        return err
+    gov = _gov()
+    sid = str(sid or "").strip()
+    task_id = str(task_id or "").strip()
+    if task_id:
+        row = _fetch(gov, task_id)
+        if not row:
+            reject(actor, "get_status", "任务不存在", task_id)
+            return _fail_call("任务不存在", task_id)
+        if str(row["session_id"] or "") != sid:
+            reject(actor, "get_status", "会话编号不匹配", sid)
+            return _fail_call("会话编号不匹配", sid)
+        return {"ok": True, "code": "", "detail": "", **_view(row)}
+    with G.ro(gov) as c:
+        rows = list(c.execute(
+            "SELECT * FROM liantiao_tasks WHERE session_id=? ORDER BY created_at, id",
+            (sid,),
+        ))
+    return {
+        "ok": True, "id": sid, "code": "", "detail": "",
+        "tasks": [_view(row) for row in rows], "summary": _summary(rows),
+    }
+
+
+def get_result(actor, sid, task_id) -> dict:
+    """派单方取正式结果。自检任务不能从这里取走。"""
+    _sess, err = _require_owner(actor, sid, "get_result")
+    if err:
+        return err
+    gov = _gov()
+    sid = str(sid or "").strip()
+    task_id = str(task_id or "").strip()
+    row = _fetch(gov, task_id)
+    if not row:
+        reject(actor, "get_result", "任务不存在", task_id)
+        return _fail_call("任务不存在", task_id)
+    if str(row["session_id"] or "") != sid:
+        reject(actor, "get_result", "会话编号不匹配", sid)
+        return _fail_call("会话编号不匹配", sid)
+    if int(row["is_selfcheck"] or 0):
+        reject(actor, "get_result", "自检任务不能当正式结果取走", task_id)
+        return _fail_call("自检任务不能当正式结果取走", task_id)
+    ready = row["state"] in ("done", "failed", "interrupted")
+    return {"ok": True, "ready": ready, "code": "", "detail": "", **_view(row)}
+
+
+def fetch_selfcheck(actor, sid) -> dict:
+    """自检专用取回。取到已结束的自检任务后标记第 5 项通过。"""
+    _sess, err = _require_owner(actor, sid, "fetch_selfcheck")
+    if err:
+        return err
+    gov = _gov()
+    sid = str(sid or "").strip()
+    with G.ro(gov) as c:
+        row = c.execute(
+            "SELECT * FROM liantiao_tasks WHERE session_id=? AND is_selfcheck=1 ORDER BY created_at DESC LIMIT 1",
+            (sid,),
+        ).fetchone()
+    if not row:
+        reject(actor, "fetch_selfcheck", "任务不存在", sid)
+        return _fail_call("任务不存在", sid)
+    if row["state"] not in ("done", "failed", "interrupted"):
+        return {
+            "ok": False, "ready": False, "code": "NOT_READY", "reason": "自检任务尚未完成",
+            "detail": row["state"], "id": row["id"], "released": False,
+        }
+    marked = mark_fetch_ok(sid)
+    view = _view(row)
+    view.update({
+        "ok": True, "ready": True, "code": "", "detail": "",
+        "session_state": marked.get("state") or "",
+        "released": bool(marked.get("released")),
+    })
+    return view
+
+
+def _engine_mini(session_id: str) -> dict:
+    """自检第 4 项。前置项失败时不启动进程，避免把「执行引擎未接入」的契约拖成一次真实执行。"""
+    gov = _gov()
+    if not gov:
+        return {"ok": False, "reason": "执行引擎未接入", "fix": "接入执行引擎后重新自检"}
+    pol = settings(G.get_policy(gov))
+    if not _check_exe(pol)["ok"] or not _check_proxy(str(pol.get("proxy") or ""))["ok"]:
+        return {"ok": False, "reason": "执行引擎未接入", "fix": "接入执行引擎后重新自检"}
+    root = _workroot()
+    if not root or not Path(root).is_dir():
+        return {"ok": False, "reason": "工作根目录不可用", "fix": "在联调设置中填写一个存在的工作根目录后重新自检"}
+    try:
+        created = _create_task(
+            str(session_id or "").strip(),
+            "自检：最小任务写回",
+            f"这是联调自检。请只交回下面这句固定文本，不要增删：{_SELFCHECK_TEXT}\n交回时 STATUS 必须是 DONE。",
+            root,
+            "交回文本与固定文本完全一致",
+            True,
+        )
+    except Exception:
+        return {"ok": False, "reason": "最小任务未能启动", "fix": "确认工作根目录是 git 仓库后重新自检"}
+    if not created.get("ok"):
+        return {
+            "ok": False,
+            "reason": created.get("detail") or created.get("reason") or "最小任务未能启动",
+            "fix": "确认工作根目录是 git 仓库后重新自检",
+        }
+    tid = created["id"]
+    deadline = time.monotonic() + _SELFCHECK_SEC
+    row = _fetch(gov, tid)
+    while time.monotonic() < deadline:
+        row = _fetch(gov, tid)
+        if row and row["state"] in ("done", "failed", "interrupted"):
+            break
+        time.sleep(0.05)
+    else:
+        with _RUN_LOCK:
+            _HALT.add(tid)
+            run = _RUNS.get(tid)
+            fresh = _fetch(gov, tid)
+            if run:
+                _kill_run(run)
+            elif fresh and fresh["state"] in ("queued", "running"):
+                _terminal_locked(gov, fresh, "failed", "自检超时", None, None, 0.0)
+        for _ in range(40):
+            row = _fetch(gov, tid)
+            if row and row["state"] in ("done", "failed", "interrupted"):
+                break
+            time.sleep(0.05)
+    row = _fetch(gov, tid)
+    report = str(row["report"] or "").strip() if row else ""
+    status = str(row["status"] or "").strip().upper() if row else ""
+    if row and row["state"] == "done" and status == "DONE" and report == _SELFCHECK_TEXT:
+        return {"ok": True, "reason": "自检任务已写回", "fix": ""}
+    return {
+        "ok": False,
+        "reason": "最小任务未在 120 秒内交回固定文本",
+        "fix": "确认 Grok Build 能交回自检文本后重新自检",
+    }
