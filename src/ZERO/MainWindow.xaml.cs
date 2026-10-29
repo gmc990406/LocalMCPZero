@@ -662,6 +662,7 @@ public partial class MainWindow : Window, IServiceHost
     PermissionWindow? _perms;
     GovernanceWindow? _gov;
     VisionWindow? _vision;
+    LiantiaoWindow? _liantiao;
     string _page = "overview";
 
     void Nav_Checked(object s, RoutedEventArgs e)
@@ -681,6 +682,7 @@ public partial class MainWindow : Window, IServiceHost
         {
             "overview" => NavOverview,
             "perms" => NavPerms,
+            "liantiao" => NavLiantiao,
             "memory" => NavMemory,
             "gov" => NavGov,
             "vision" => NavVision,
@@ -699,6 +701,7 @@ public partial class MainWindow : Window, IServiceHost
         UserControl pageCtrl = page switch
         {
             "perms" => EnsurePerms(),
+            "liantiao" => EnsureLiantiao(),
             "memory" => EnsureMemory(),
             "gov" => EnsureGov(),
             "vision" => EnsureVision(),
@@ -717,6 +720,21 @@ public partial class MainWindow : Window, IServiceHost
             ApplySizeTier();
         }
         return _perms;
+    }
+    LiantiaoWindow EnsureLiantiao()
+    {
+        if (_liantiao == null)
+        {
+            _liantiao = new LiantiaoWindow(_settings, OnLiantiaoEmergency, RefreshLiantiaoStatus);
+            ApplySizeTier();
+        }
+        return _liantiao;
+    }
+    void OnLiantiaoEmergency()
+    {
+        RefreshEStop();
+        _vision?.RefreshAfterEmergencyStop();
+        RefreshLiantiaoStatus();
     }
     MemoryWindow EnsureMemory()
     {
@@ -818,6 +836,7 @@ public partial class MainWindow : Window, IServiceHost
             _govReady = true;
             VisionWindow.EmergencyStopChanged += () => Dispatcher.BeginInvoke(RefreshEStop);
             RefreshEStop();
+            RefreshLiantiaoStatus();
         }
         catch (Exception ex)
         {
@@ -836,6 +855,7 @@ public partial class MainWindow : Window, IServiceHost
         try
         {
             RefreshEStop();
+            RefreshLiantiaoStatus();
             _ = NotifyVisionAsync();
             int reqs = GovernanceStore.Requests().Count;
             var o = GovernanceStore.Overview();
@@ -1112,11 +1132,17 @@ public partial class MainWindow : Window, IServiceHost
     void Win_SizeChanged(object s, SizeChangedEventArgs e) => ApplySizeTier();
     public void ApplySizeTierPublic() => ApplySizeTier();
 
-    /// <summary>仅 --snapshot-main 使用：切到治理子页、选审计筛选、或预选记忆标签。</summary>
-    public void ApplySnapshotExtras(string? govTab, string? auditFilter, string? memTagsCsv, bool openTagPopup)
+    /// <summary>仅 --snapshot-main 使用：切到治理子页、选审计筛选、预选记忆标签，或打开联调子页。</summary>
+    public void ApplySnapshotExtras(string? govTab, string? auditFilter, string? memTagsCsv, bool openTagPopup, string? ltTab = null, string? ltTask = null)
     {
         if (!string.IsNullOrEmpty(govTab) || !string.IsNullOrEmpty(auditFilter))
             EnsureGov().SnapshotShow(string.IsNullOrEmpty(govTab) ? "overview" : govTab, auditFilter);
+        if (!string.IsNullOrEmpty(ltTab) || !string.IsNullOrEmpty(ltTask))
+        {
+            var lt = EnsureLiantiao();
+            if (!string.IsNullOrEmpty(ltTab)) lt.SelectTab(ltTab);
+            if (!string.IsNullOrEmpty(ltTask)) lt.SnapshotSelectTask(ltTask);
+        }
         if (!string.IsNullOrEmpty(memTagsCsv))
         {
             var tags = memTagsCsv.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -1266,7 +1292,7 @@ public partial class MainWindow : Window, IServiceHost
 
     void ApplyTierToPages(string tier, double listCol, double visionList, double shotMin, double gap)
     {
-        foreach (var obj in new object?[] { _perms, _memory, _gov, _vision, _history })
+        foreach (var obj in new object?[] { _perms, _memory, _gov, _vision, _history, _liantiao })
         {
             if (obj is ISizeTierAware a) a.ApplySizeTier(tier, listCol, visionList, shotMin, gap);
         }
@@ -1329,6 +1355,7 @@ public partial class MainWindow : Window, IServiceHost
         menu.Items.Add(TrayItem("显示主窗口", "Icon.TrayShow", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("overview"); })));
         menu.Items.Add(TrayItem("总览", "Icon.Overview", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("overview"); })));
         menu.Items.Add(TrayItem("权限", "Icon.Permissions", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("perms"); })));
+        menu.Items.Add(TrayItem("联调", "Icon.Liantiao", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("liantiao"); })));
         menu.Items.Add(TrayItem("记忆库", "Icon.Memory", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("memory"); })));
         menu.Items.Add(TrayItem("治理中心", "Icon.Governance", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("gov"); })));
         menu.Items.Add(TrayItem("视觉工作台", "Icon.Vision", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("vision"); })));
@@ -1431,6 +1458,47 @@ public partial class MainWindow : Window, IServiceHost
             oldImg?.Dispose();
         }
         TrayStopIconKey = _trayStop == null ? "" : _trayStopOn ? "Icon.Play" : "Icon.Stop";
+    }
+
+    /// <summary>侧栏底部联调状态。治理库不可用时藏起来，避免误显示「未开启」。</summary>
+    void RefreshLiantiaoStatus()
+    {
+        if (LtStatus == null) return;
+        if (!_govReady)
+        {
+            LtStatus.Visibility = Visibility.Collapsed;
+            return;
+        }
+        try
+        {
+            var s = LiantiaoStore.CurrentSession();
+            if (s?.State == "active")
+            {
+                var left = s.ExpiresLocal - DateTime.Now;
+                if (left < TimeSpan.Zero) left = TimeSpan.Zero;
+                int mins = (int)left.TotalMinutes;
+                if (mins == 0 && left.TotalSeconds > 0) mins = 1;
+                LtStatusText.Text = "联调会话进行中 · 剩余 " + (mins / 60).ToString(CultureInfo.InvariantCulture) + ":" + (mins % 60).ToString("00");
+                LtStatusIcon.Fill = (Brush)FindResource("Accent");
+            }
+            else if (s?.State == "checking")
+            {
+                LtStatusText.Text = "联调自检中…";
+                LtStatusIcon.Fill = (Brush)FindResource("Orange");
+            }
+            else
+            {
+                LtStatusText.Text = "联调未开启";
+                LtStatusIcon.Fill = (Brush)FindResource("Gray");
+            }
+            LtStatusText.Foreground = (Brush)FindResource("TextSecondary");
+            LtStatus.Visibility = Visibility.Visible;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("联调", ex);
+            LtStatus.Visibility = Visibility.Collapsed;
+        }
     }
 
     void OpenVisionTarget(string target)

@@ -206,6 +206,8 @@ public partial class App : Application
         // 调试用：ZERO.exe --snapshot-main=路径.png [--page=...] [--width=] [--height=]
         // 可选：--gov-tab=overview|review|tasks|audit|policy  --audit-filter=trash|all|log
         //       --memory-tags=tag1,tag2  --memory-tag-popup=1
+        //       --lt-tab=settings|session|board  --lt-task=任务编号
+        // 不占服务端口。治理库用 ZERO_GOV_DB 指向隔离文件，避免写生产数据。
         var mainArg = Array.Find(e.Args, a => a.StartsWith("--snapshot-main="));
         if (mainArg != null)
         {
@@ -216,6 +218,8 @@ public partial class App : Application
             var auditFilter = Array.Find(e.Args, a => a.StartsWith("--audit-filter="))?["--audit-filter=".Length..].Trim('"');
             var memTags = Array.Find(e.Args, a => a.StartsWith("--memory-tags="))?["--memory-tags=".Length..].Trim('"');
             bool memPopup = Array.Exists(e.Args, a => a == "--memory-tag-popup=1" || a == "--memory-tag-popup");
+            var ltTab = Array.Find(e.Args, a => a.StartsWith("--lt-tab="))?["--lt-tab=".Length..].Trim('"');
+            var ltTask = Array.Find(e.Args, a => a.StartsWith("--lt-task="))?["--lt-task=".Length..].Trim('"');
             var w = new MainWindow();
             w.WindowStartupLocation = WindowStartupLocation.Manual;
             w.Left = -4000; w.Top = 0; w.ShowActivated = false; w.ShowInTaskbar = false;
@@ -233,7 +237,7 @@ public partial class App : Application
                 if (step == 0) { w.Navigate(page); step++; return; }
                 if (step == 1)
                 {
-                    w.ApplySnapshotExtras(govTab, auditFilter, memTags, memPopup);
+                    w.ApplySnapshotExtras(govTab, auditFilter, memTags, memPopup, ltTab, ltTask);
                     step++;
                     return;
                 }
