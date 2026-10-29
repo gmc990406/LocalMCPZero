@@ -53,24 +53,28 @@ _SUBMIT_STATUS = {"DONE", "FAILED", "BLOCKED"}
 _MANUAL_MSG = "需要你自己去取结果，或者让 AI 来查"
 _PROBE_SEC = 45
 _HTTP_SEC = 8
-# 需求 §2.7。每条工具说明都带上，避免模型只读到其中一个工具就漏掉规则。
+# 需求 §2.7，加上多会话和关闭权限。每条工具说明都带上，避免模型只读到其中一个工具就漏掉规则。
 _RULES = (
     "使用规则：联调默认禁止；必须由用户在对话里亲口说出协调码才能绑定会话；"
     "AI 不得猜测、复用协调码，也不得从别处获取；协调码一次有效；"
+    "每次新建协调流程都是一个独立会话，新码不会顶掉其他会话，也不会在已有会话上换码；"
+    "可以同时有多个会话，各会话各自计时、各自关闭；派单方只能看到和操作自己所在会话里自己的任务；"
     "绑定后先做接收能力探测，能接收就放行，不能接收就提示用户、用户确认后才放行；"
-    "不在会话内的请求不得派活、不得取结果；执行方交回必须带任务编号和会话编号。"
+    "不在会话内的请求不得派活、不得取结果；执行方交回必须带任务编号和会话编号；"
+    "关闭会话只允许本机界面和该会话里已经绑定的派单方，其他会话的参与方、执行方和未绑定的调用方一律拒绝并记入拒收；"
+    "紧急停止和关闭联调总开关会中断全部进行中的会话。"
 )
 _DOCS = {
-    "liantiao_bind": "用用户在本次对话里亲口说出的协调码绑定已有会话，并提供回调地址做接收能力探测。协调码一次有效。错误信息不会回显协调码。不能用本工具新建协调流程或自取协调码。",
+    "liantiao_bind": "用用户在本次对话里亲口说出的协调码绑定该码所属的会话，并提供回调地址做接收能力探测。每个协调码只属于一个会话，一次有效。新的协调流程不会顶掉其他会话。错误信息不会回显协调码。不能用本工具新建协调流程、自取协调码，或在已有会话上换码。",
     "liantiao_probe_ack": "把回调地址收到的探测编号原样回传。编号相符才算可推送；不相符或超时则需要用户确认后才能派活。",
     "liantiao_confirm": "本机用户确认或拒绝放行。网页端派单方调用会被拒绝。真正生效的是界面写入的确认意图，由巡检执行。",
-    "liantiao_dispatch": "向已放行的会话派活。executor 指定执行方，空则用 Grok Build。返回任务编号。workdir 必须在联调工作根目录内。执行方当时不可用时，这个任务失败并写明原因，不影响同会话的其他任务。",
-    "liantiao_status": "查看会话或单个任务的进度。不给 task_id 时只列出本派单方在本会话的任务。",
-    "liantiao_result": "取回本派单方自己派的任务结果（汇报、改动文件、STATUS）。其他派单方的任务取不到。",
-    "liantiao_wait": "等到任务结束或超时后返回。timeout_sec 默认 60，上限 100（MCP 请求超时约 120 秒）。每 2 秒查一次，不占调度名额。",
-    "liantiao_close": "关闭会话。未完成的任务会标为中断，之后不能再向该会话派活。",
-    "liantiao_progress": "执行方汇报进度。必须同时带会话编号和任务编号，对不上会被拒收。",
-    "liantiao_submit": "执行方交回结果。必须同时带会话编号和任务编号。status 只能是 DONE、FAILED 或 BLOCKED。",
+    "liantiao_dispatch": "向已放行的本会话派活。executor 指定执行方，空则用 Grok Build。返回任务编号。workdir 必须在联调工作根目录内。执行方当时不可用时，这个任务失败并写明原因，不影响同会话或其他会话的任务。派单方不能向自己没绑定的会话派活。",
+    "liantiao_status": "查看本会话或单个任务的进度。不给 task_id 时只列出本派单方在本会话的任务。其他会话的任务看不到，也不能操作。",
+    "liantiao_result": "取回本派单方在本会话自己派的任务结果（汇报、改动文件、STATUS）。其他派单方和其他会话的任务取不到。",
+    "liantiao_wait": "等到本会话里自己的任务结束或超时后返回。timeout_sec 默认 60，上限 100（MCP 请求超时约 120 秒）。每 2 秒查一次，不占调度名额。其他会话的任务等不到。",
+    "liantiao_close": "关闭本会话。只允许本机界面，以及该会话里已经绑定的派单方。其他会话的参与方、执行方和未绑定的调用方会被拒绝，并写入拒收记录。未完成任务标为中断。不影响其他会话。",
+    "liantiao_progress": "执行方汇报进度。必须同时带会话编号和任务编号，对不上会被拒收。执行方不能关闭会话。",
+    "liantiao_submit": "执行方交回结果。必须同时带会话编号和任务编号。status 只能是 DONE、FAILED 或 BLOCKED。执行方不能关闭会话。",
 }
 # 业务层有的拒绝用中文原因当 code。工具边界收成稳定错误码，message 仍是给人看的原因。
 _STABLE = {
@@ -100,8 +104,10 @@ _HINTS = {
     "PASSCODE_EXPIRED": ["协调码已过期：请用户在 ZERO 重新生成协调码并在对话中告知"],
     "PASSCODE_NONE": ["请用户在 ZERO 新建协调流程，并把协调码在对话中告知后再调用 liantiao_bind"],
     "SESSION_UNBOUND": ["请在请求头提供 x-zero-conversation-id，或保持同一个 MCP 会话后再绑定"],
-    "SESSION_BUSY": ["已有进行中的联调会话：先 liantiao_close，或继续使用现有会话"],
     "SESSION_MISMATCH": ["用 liantiao_status 确认会话编号后再试"],
+    "CLOSE_OTHER_SESSION": ["只能关闭自己已经绑定的那个会话"],
+    "CLOSE_EXECUTOR": ["执行方不能关闭会话，请该会话的派单方或本机界面关闭"],
+    "CLOSE_UNBOUND": ["未绑定的调用方不能关闭会话。请用户在 ZERO 界面关闭，或先绑定该会话"],
     "SESSION_NOT_RELEASED": ["绑定后先完成接收能力探测；不能接收时请用户在 ZERO 确认后再派活"],
     "NOT_RELEASED": ["需要你自己去取结果，或者让 AI 来查。请用户在 ZERO 确认放行后再派活"],
     "PROBE_PENDING": ["用 liantiao_probe_ack 原样回传回调里收到的探测编号"],
@@ -588,7 +594,12 @@ def _ready(gov: str):
 
 
 def new_passcode(gov: str):
-    """生成 6 位口令。库里只写 salt 与哈希；之前未使用的口令记为 superseded。返回 (明文, 到期 unix 秒)。"""
+    """生成 6 位旧口令。库里只写 salt 与哈希。
+
+    只把尚未绑定会话的旧口令（session_id 为空）记为 superseded。
+    不碰进行中会话的协调码，避免一条旧口令把其他会话的码顶掉。
+    返回 (明文, 到期 unix 秒)。
+    """
     _ready(gov)
     minutes = int(settings(G.get_policy(gov))["passcode_minutes"])
     code = f"{secrets.randbelow(1_000_000):06d}"
@@ -597,7 +608,11 @@ def new_passcode(gov: str):
     now = time.time()
     expires = now + minutes * 60
     with G.tx(gov) as c:
-        c.execute("UPDATE liantiao_passcodes SET used_at=?, used_by='superseded' WHERE used_at IS NULL", (now,))
+        c.execute(
+            "UPDATE liantiao_passcodes SET used_at=?, used_by='superseded' "
+            "WHERE used_at IS NULL AND IFNULL(session_id,'')=''",
+            (now,),
+        )
         c.execute(
             "INSERT INTO liantiao_passcodes(salt, hash, created_at, expires_at, attempts) VALUES(?,?,?,?,0)",
             (salt_hex, digest, now, expires),
@@ -1104,9 +1119,8 @@ def _mint_code(now: float, minutes: int) -> tuple[str, str, str, float]:
 
 
 def _insert_code(c, sid: str, now: float, minutes: int) -> tuple[str, float]:
-    """作废所有未使用的码，再写入一张绑定到会话的新协调码。明文只随返回值离开，不写日志。"""
+    """为这个会话追加一张协调码。不把其他会话或本会话尚未使用的码标成 superseded。明文只随返回值离开，不写日志。"""
     code, salt_hex, digest, expires = _mint_code(now, minutes)
-    c.execute("UPDATE liantiao_passcodes SET used_at=?, used_by='superseded' WHERE used_at IS NULL", (now,))
     c.execute(
         "INSERT INTO liantiao_passcodes(salt, hash, created_at, expires_at, attempts, session_id) VALUES(?,?,?,?,0,?)",
         (salt_hex, digest, now, expires, sid),
@@ -1127,23 +1141,25 @@ def _open_awaiting(c, now: float, sess_minutes: int) -> str:
 
 
 def begin_coordination(gov: str):
-    """本机新建协调流程：没有进行中的会话就建一个 awaiting_bind，并签发一张协调码。
+    """本机新建协调流程：每次都新建一个 awaiting_bind 会话，并只给它签发一张协调码。
 
-    已有进行中的会话时不另开会话，只在同一会话上再签发一张码（同时作废尚未使用的旧码）。
+    不复用已有会话，不返回 SESSION_BUSY，也不作废其他会话尚未使用的码。
     返回 (会话编号, 明文, 到期 unix 秒)。明文不得写入日志。
     """
     _ready(gov)
     pol = settings(G.get_policy(gov))
     now = time.time()
     with G.tx(gov) as c:
-        live = _live_row(c)
-        sid = live["id"] if live else _open_awaiting(c, now, int(pol["session_minutes"]))
+        sid = _open_awaiting(c, now, int(pol["session_minutes"]))
         code, expires = _insert_code(c, sid, now, int(pol["passcode_minutes"]))
     return sid, code, expires
 
 
 def issue_code(gov: str, session_id: str):
-    """给一个尚未结束的会话再签发一张协调码。会话不存在或已结束时返回 None。"""
+    """给一个尚未结束的会话再追加一张协调码，不新建会话，也不作废任何未使用的码。
+
+    界面「新建协调流程」不走这里。会话不存在或已结束时返回 None。
+    """
     _ready(gov)
     sid = str(session_id or "").strip()
     pol = settings(G.get_policy(gov))
@@ -1188,7 +1204,9 @@ def _take_code_c(c, text: str, who_text: str, now: float) -> tuple[bool, str, st
         if c.execute("SELECT changes()").fetchone()[0] == 0:
             return False, "PASSCODE_USED", ""
         return True, "", str(matched["session_id"] or "")
-    target = next((row for row in coord if not row["used_at"]), None)
+    # 多张未使用的协调码并存时，错码不能算到其中任意一张上，否则会锁死别的会话。
+    unused = [row for row in coord if not row["used_at"]]
+    target = unused[0] if len(unused) == 1 else None
     if target is not None:
         attempts = int(target["attempts"] or 0) + 1
         if attempts >= _LOCK_AFTER:
@@ -1488,21 +1506,58 @@ def on_session_end(sid: str) -> None:
             _log(None, f"联调会话结束钩子失败：{sid}")
 
 
-def _can_close_c(c, actor: dict, row) -> bool:
-    if _is_ui(actor) or _same_dispatcher(actor, row):
-        return True
-    key = actor.get("key") or ""
-    if not key:
+def _executor_actor(actor: dict) -> bool:
+    for field in ("type", "source", "role"):
+        if str(actor.get(field) or "").strip().lower() == "executor":
+            return True
+    return False
+
+
+def _named_executor(c, actor: dict, sid: str) -> bool:
+    """调用方显示名对得上本会话某条任务的执行方时，按执行方拒绝关闭。空名不当执行方。"""
+    raw = str(actor.get("client_name") or actor.get("display") or "").strip()
+    if not raw:
         return False
-    hit = c.execute(
-        "SELECT 1 FROM liantiao_parties WHERE session_id=? AND dispatcher_key=? LIMIT 1",
-        (row["id"], key),
-    ).fetchone()
-    return hit is not None
+    canon = _canon_executor(raw)
+    rows = c.execute("SELECT executor FROM liantiao_tasks WHERE session_id=?", (sid,)).fetchall()
+    for item in rows:
+        text = str(item["executor"] or "").strip()
+        if text and _canon_executor(text) == canon:
+            return True
+    return False
+
+
+def _close_block(c, actor: dict, row) -> tuple[str, str] | None:
+    """允许关闭时返回 None。否则返回 (稳定错误码, 写入拒收表的原因)。
+
+    允许的只有本机界面，以及该会话里已经绑定的派单方（parties 行，或会话上留下的派单方键）。
+    """
+    if _is_ui(actor):
+        return None
+    key = actor.get("key") or ""
+    sid = row["id"]
+    if key and key == (row["dispatcher_key"] or ""):
+        return None
+    if key:
+        hit = c.execute(
+            "SELECT 1 FROM liantiao_parties WHERE session_id=? AND dispatcher_key=? LIMIT 1",
+            (sid, key),
+        ).fetchone()
+        if hit:
+            return None
+        other = c.execute(
+            "SELECT 1 FROM liantiao_parties WHERE dispatcher_key=? AND session_id<>? LIMIT 1",
+            (key, sid),
+        ).fetchone()
+        if other:
+            return "CLOSE_OTHER_SESSION", "其他会话的参与方不能关闭本会话"
+    if _executor_actor(actor) or _named_executor(c, actor, sid):
+        return "CLOSE_EXECUTOR", "执行方不能关闭会话"
+    return "CLOSE_UNBOUND", "未绑定的调用方不能关闭会话"
 
 
 def close_session(actor, sid, reason: str = "手动关闭") -> dict:
-    """绑定的派单方或界面可以关闭。Python 路径直接写终态并调用结束钩子。"""
+    """本机界面或本会话已绑定的派单方可以关闭。其他调用一律拒收。只结束这一个会话。"""
     actor = _norm_actor(actor)
     sid = str(sid or "").strip()
     why = (reason or "手动关闭").strip()[:200] or "手动关闭"
@@ -1518,9 +1573,10 @@ def close_session(actor, sid, reason: str = "手动关闭") -> dict:
                 _reject_c(c, actor, "close_session", "会话编号不匹配", sid)
                 outcome = ("deny", "SESSION_MISMATCH", "会话编号不匹配")
                 break
-            if not _can_close_c(c, actor, row):
-                _reject_c(c, actor, "close_session", "非本会话派单方", sid)
-                outcome = ("deny", "NOT_DISPATCHER", "非本会话派单方")
+            blocked = _close_block(c, actor, row)
+            if blocked:
+                _reject_c(c, actor, "close_session", blocked[1], sid)
+                outcome = ("deny", blocked[0], blocked[1])
                 break
             if row["state"] in _TERMINAL:
                 outcome = ("terminal", row["state"])

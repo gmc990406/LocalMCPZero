@@ -158,7 +158,7 @@ public static class LiantiaoStore
         GovernanceStore.Set("clients.auto_refresh_seconds", s.AutoRefreshSeconds.ToString(CultureInfo.InvariantCulture));
     }
 
-    /// <summary>新建协调流程：没有进行中的会话就建一个，并签发一张协调码。明文只返回给界面，不写日志、不写文件。</summary>
+    /// <summary>新建协调流程：每次都新建一个 awaiting_bind 会话，并只给它签发一张协调码。不顶掉其他会话的未使用码，也不在已有会话上换码。明文只返回给界面，不写日志、不写文件。</summary>
     public static (string sessionId, string code, DateTime expires) BeginCoordination()
     {
         var s = Settings();
@@ -171,18 +171,13 @@ public static class LiantiaoStore
         using var tx = c.BeginTransaction();
         try
         {
-            string sid = LiveSessionId(c, tx);
-            if (sid.Length == 0)
-            {
-                sid = NextSessionId(c, tx);
-                double sessExp = now + s.SessionMinutes * 60.0;
-                Exec(c, tx,
-                    "INSERT INTO liantiao_sessions(id, state, dispatcher, executor, dispatcher_key, dispatcher_display," +
-                    " conn_tag, opened_at, expires_at, closed_at, close_reason, check_json, recheck_requested," +
-                    " extend_requested, revision) VALUES($id,'awaiting_bind','','','','','',$o,$e,NULL,'','{}',0,0,1)",
-                    ("$id", sid), ("$o", now), ("$e", sessExp));
-            }
-            Exec(c, tx, "UPDATE liantiao_passcodes SET used_at=$n, used_by='superseded' WHERE used_at IS NULL", ("$n", now));
+            string sid = NextSessionId(c, tx);
+            double sessExp = now + s.SessionMinutes * 60.0;
+            Exec(c, tx,
+                "INSERT INTO liantiao_sessions(id, state, dispatcher, executor, dispatcher_key, dispatcher_display," +
+                " conn_tag, opened_at, expires_at, closed_at, close_reason, check_json, recheck_requested," +
+                " extend_requested, revision) VALUES($id,'awaiting_bind','','','','','',$o,$e,NULL,'','{}',0,0,1)",
+                ("$id", sid), ("$o", now), ("$e", sessExp));
             Exec(c, tx,
                 "INSERT INTO liantiao_passcodes(salt, hash, created_at, expires_at, attempts, session_id) VALUES($s,$h,$c,$e,0,$sid)",
                 ("$s", saltHex), ("$h", hash), ("$c", now), ("$e", exp), ("$sid", sid));
@@ -196,14 +191,14 @@ public static class LiantiaoStore
         }
     }
 
-    /// <summary>界面「重新生成」仍用这个签名。有进行中的会话时在同一会话上换一张协调码。</summary>
+    /// <summary>界面「新建协调流程」仍用这个签名。每次调用都会新建会话；协调码明文只在返回值里。</summary>
     public static (string code, DateTime expires) NewPasscode()
     {
         var got = BeginCoordination();
         return (got.code, got.expires);
     }
 
-    /// <summary>给尚未结束的会话再签发一张协调码。会话不存在或已结束时返回 false，不写明文。</summary>
+    /// <summary>给尚未结束的指定会话再追加一张协调码，不新建会话，也不作废任何未使用的码。会话不存在或已结束时返回 false，不写明文。界面按钮不调用它。</summary>
     public static bool TryIssueCode(string? sessionId, out string code, out DateTime expires)
     {
         code = "";
@@ -230,7 +225,6 @@ public static class LiantiaoStore
                 bool closed = !r.IsDBNull(1);
                 if (closed || state is "closed" or "expired" or "stopped") { tx.Rollback(); return false; }
             }
-            Exec(c, tx, "UPDATE liantiao_passcodes SET used_at=$n, used_by='superseded' WHERE used_at IS NULL", ("$n", now));
             Exec(c, tx,
                 "INSERT INTO liantiao_passcodes(salt, hash, created_at, expires_at, attempts, session_id) VALUES($s,$h,$c,$e,0,$sid)",
                 ("$s", saltHex), ("$h", hash), ("$c", now), ("$e", exp), ("$sid", sessionId.Trim()));
@@ -274,6 +268,12 @@ public static class LiantiaoStore
     {
         "LIANTIAO_DISABLED" => "联调已关闭",
         "SESSION_BUSY" => "已有进行中的联调会话",
+        "CLOSE_OTHER_SESSION" => "其他会话的参与方不能关闭本会话",
+        "CLOSE_EXECUTOR" => "执行方不能关闭会话",
+        "CLOSE_UNBOUND" => "未绑定的调用方不能关闭会话",
+        "其他会话的参与方不能关闭本会话" => "其他会话的参与方不能关闭本会话",
+        "执行方不能关闭会话" => "执行方不能关闭会话",
+        "未绑定的调用方不能关闭会话" => "未绑定的调用方不能关闭会话",
         "SESSION_UNBOUND" => "无法识别连接，需要保持同一 MCP 会话",
         "PASSCODE_WRONG" => "协调码错误",
         "PASSCODE_EXPIRED" => "协调码已过期",
@@ -285,7 +285,21 @@ public static class LiantiaoStore
         _ => reason ?? "",
     };
 
-    /// <summary>进行中的会话：active 优先，其次 checking，再其次尚未关闭的自检失败。</summary>
+    /// <summary>全部尚未结束的会话，最近开的在前。卡片列表用它同时显示多个进行中的会话。</summary>
+    public static List<LiantiaoSession> LiveSessions()
+    {
+        var list = new List<LiantiaoSession>();
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT " + SessionCols + @" FROM liantiao_sessions
+            WHERE state IN ('active','awaiting_confirm','awaiting_bind','checking','check_failed')
+            ORDER BY opened_at DESC";
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add(ReadSession(r));
+        return list;
+    }
+
+    /// <summary>进行中的会话：active 优先，其次待确认、待绑定。多个并存时只返回优先级最高的一个，页头计数请用 LiveSessions。</summary>
     public static LiantiaoSession? CurrentSession()
     {
         using var c = Open();
@@ -804,15 +818,6 @@ public static class LiantiaoStore
         string folded = text.ToLowerInvariant().Replace(' ', '_').Replace('-', '_');
         if (folded is "grok_build" or "grokbuild") return "grok_build";
         return text.Length > 80 ? text[..80] : text;
-    }
-
-    static string LiveSessionId(SqliteConnection c, SqliteTransaction tx)
-    {
-        using var cmd = c.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "SELECT id FROM liantiao_sessions WHERE state IN ('awaiting_bind','awaiting_confirm','checking','active','check_failed') ORDER BY opened_at DESC LIMIT 1";
-        object? got = cmd.ExecuteScalar();
-        return got == null || got is DBNull ? "" : Convert.ToString(got, CultureInfo.InvariantCulture) ?? "";
     }
 
     static string NextSessionId(SqliteConnection c, SqliteTransaction tx)

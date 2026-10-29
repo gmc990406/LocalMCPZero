@@ -150,7 +150,7 @@
                                 <TextBlock x:Name="MasterSub" FontSize="12.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="0,3,0,0"
                                            Text="已关闭：所有联调工具一律拒绝调用"/>
                                 <TextBlock x:Name="MasterHint" FontSize="11.5" Foreground="{StaticResource TextTertiary}" TextWrapping="Wrap" Margin="0,4,0,0"
-                                           Text="关闭后所有联调工具一律拒绝调用，进行中的会话立即中断"/>
+                                           Text="关闭后所有联调工具一律拒绝调用，全部进行中的会话立即中断"/>
                             </StackPanel>
                         </Grid>
                     </Border>
@@ -265,9 +265,10 @@
                                         <Border Background="{StaticResource SegmentTrack}" CornerRadius="3"/>
                                         <Border x:Name="CodeBar" HorizontalAlignment="Left" Width="0" Background="{StaticResource Accent}" CornerRadius="3"/>
                                     </Grid>
+                                    <TextBlock x:Name="PassFor" FontSize="12" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="0,8,0,0"/>
                                     <Border Background="{StaticResource WarnTintBg}" CornerRadius="8" Padding="10,8" Margin="0,10,0,0">
                                         <TextBlock x:Name="PassNote" FontSize="12" Foreground="#8A5300" TextWrapping="Wrap" LineHeight="20"
-                                                   Text="把协调码告诉网页端 AI 才能绑定会话，用一次即作废。协调码 10 分钟内有效，过期后本页不再显示。"/>
+                                                   Text="每点一次都新建一个会话，并生成只属于这个会话的协调码。新码不会顶掉其他会话。把码告诉网页端 AI 才能绑定，用一次即作废。协调码 10 分钟内有效，过期或离开本页后不再显示。"/>
                                     </Border>
                                 </StackPanel>
                             </Border>
@@ -303,8 +304,10 @@
                 <StackPanel>
                     <WrapPanel Margin="0,0,0,12">
                         <Button x:Name="BtnStop" Style="{StaticResource PrimaryButton}" Background="{StaticResource RedStrong}" Content="■ 紧急停止" Click="Stop_Click"
-                                ToolTip="立即拒绝界面和网页操作，并中断联调会话。与侧栏、托盘同一开关"/>
+                                ToolTip="立即拒绝界面和网页操作，并中断全部进行中的联调会话。与侧栏、托盘同一开关"/>
                     </WrapPanel>
+                    <TextBlock Text="可以同时有多个进行中的会话。每张卡片各自计时、各自关闭。紧急停止和关闭总开关会中断全部会话。"
+                               FontSize="12.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="0,0,0,12"/>
                     <StackPanel x:Name="SessionHost"/>
                     <TextBlock x:Name="SessionEmpty" Text="还没有联调会话" FontSize="13" Foreground="{StaticResource TextTertiary}" Margin="0,8,0,8" Visibility="Collapsed"/>
                 </StackPanel>
