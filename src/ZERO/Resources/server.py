@@ -53,12 +53,16 @@ PERM_TOOLS = {
     "ui_control": ("ui_action",),
     "browser_read": ("browser_open", "browser_inspect", "browser_close"),
     "browser_control": ("browser_action",),
+    "liantiao": (
+        "liantiao_open", "liantiao_dispatch", "liantiao_status", "liantiao_result",
+        "liantiao_wait", "liantiao_close", "liantiao_progress", "liantiao_submit",
+    ),
 }
 PERM_TEXT = {"file_read": "读取文件", "file_write": "修改文件", "system": "查看系统信息和进程", "screenshot": "截取屏幕",
              "command": "运行命令", "jobs": "后台任务", "history": "查看操作记录", "memory_read": "搜索记忆",
              "memory_write": "保存和修改记忆", "tasks": "登记任务计划", "governance": "处理记忆维护任务",
              "ui_read": "查看窗口和控件", "ui_capture": "窗口截图和录制", "ui_control": "操作窗口控件",
-             "browser_read": "打开和查看网页", "browser_control": "操作网页"}
+             "browser_read": "打开和查看网页", "browser_control": "操作网页", "liantiao": "联调"}
 FULL_ONLY = {"command", "jobs"}     # 命令可以访问工作空间以外的任何文件，有限制模式下始终禁用
 OFF_BY_DEFAULT = {"ui_control", "browser_control"}                          # 修改类交互默认关闭
 RESTRICTED_OFF = {"system", "screenshot", "ui_read", "ui_capture", "browser_read"}
@@ -230,7 +234,9 @@ MIGRATE_V2 = [
 _SECRET_RX = [
     # 先处理 Bearer：否则 "Authorization: Bearer xxx" 会只把 Bearer 一词替换掉而漏掉后面的 Token
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer ***"),
-    (re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|authorization)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)"), r"\1\2***"),
+    (re.compile(r"(?i)\b(password|passwd|pwd|secret|token|passcode|api[_-]?key|access[_-]?key|authorization)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)"), r"\1\2***"),
+    # 历史参数是 JSON：键名 passcode 与冒号之间还有引号，上面的键值正则匹配不到
+    (re.compile(r'(?i)("passcode"\s*:\s*)"(?:[^"\\]|\\.)*"'), r'\1"***"'),
     (re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abp]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"), "***"),
     (re.compile(r"[A-Za-z0-9+/=]{400,}"), lambda m: f"[编码数据 {len(m.group(0))} 字]"),
 ]
@@ -505,6 +511,15 @@ NOTE_HINT = ("\n\n（ZERO 提示：完成本次任务后，请调用 history_not
              "并把值得长期记住的信息写进 memories 参数。）")
 
 
+def _hist_value(key, value):
+    """历史参数脱敏。passcode 整段换成 ***，不把口令明文写入 MCP_HISTORY_DB。"""
+    if str(key).replace("-", "_").lower() == "passcode":
+        return "***"
+    if isinstance(value, str):
+        return redact(value, HIST_ARG_MAX)
+    return value
+
+
 def history_record(tool: str, kwargs: dict, result: str, ok: bool, ms: int) -> bool:
     """写入一条调用记录。返回 True 表示这是该分组的第一条记录（用于提示 AI 写标题）"""
     if not HISTORY_DB:
@@ -512,7 +527,7 @@ def history_record(tool: str, kwargs: dict, result: str, ok: bool, ms: int) -> b
     info = REQ_INFO.get()
     if isinstance(info, dict) and info:
         info["recorded"] = True
-    args = {k: (redact(v, HIST_ARG_MAX) if isinstance(v, str) else v) for k, v in (kwargs or {}).items()}
+    args = {k: _hist_value(k, v) for k, v in (kwargs or {}).items()}
     res = redact(result, HIST_RESULT_MAX)
     now = time.time()
     if HW is None:
@@ -2350,6 +2365,24 @@ try:
 except Exception as _e:
     LT = None
     log(f"联调模块不可用：{_e}")
+if LT_TOOLS:
+    # 归到 read/memory，不要放进 command：liantiao_wait 最长约 100 秒，不能占命令池名额。
+    # wait 另加入 SCHED_BYPASS，轮询期间不占任何调度名额。
+    _PARALLEL_KIND.update({
+        "liantiao_open": "memory",
+        "liantiao_dispatch": "memory",
+        "liantiao_status": "read",
+        "liantiao_result": "read",
+        "liantiao_wait": "read",
+        "liantiao_close": "memory",
+        "liantiao_progress": "memory",
+        "liantiao_submit": "memory",
+    })
+    SCHED_BYPASS.add("liantiao_wait")
+    WRITE_TOOLS.update({
+        "liantiao_open", "liantiao_dispatch", "liantiao_result",
+        "liantiao_close", "liantiao_progress", "liantiao_submit",
+    })
 
 # ---------------- 已接入客户端（只记名称/工具名/时间，不记参数），见 zero_clients.py ----------------
 ZC = None
@@ -2436,6 +2469,11 @@ def _base_instructions() -> str:
                  "密码框、登录/UAC 等安全窗口和 ZERO 主窗口始终禁止操作" if "ui_action" in TOOL_NAMES else "") + "。")
     if "browser_open" in TOOL_NAMES:
         s += "可用 browser_open / browser_inspect 在隔离的浏览器中查看用户允许的网址（默认只允许本机地址）。"
+    if "liantiao_open" in TOOL_NAMES:
+        s += ("联调默认禁止。只有用户在对话中亲口给出门禁口令才能调用 liantiao_open；"
+              "不得自行猜测、复用或用其他途径索要、获取口令；口令一次有效；"
+              "不在有效会话内不得派活或取结果；执行方交回必须带任务编号和会话编号；"
+              "开启后先用 liantiao_status 看自检，再用 liantiao_result 取回自检任务结果完成放行。")
     if "visual_start" in TOOL_NAMES:
         s += ("界面验收和多步界面操作请使用视觉任务会话，规则：① 先 visual_start(goal=…) 获得 visual_session_id（不能自造 ID）；"
               "② 每次动作前 visual_observe，动作用 visual_step(action, expected=…) 带后置条件，只投递未验证不算成功；"

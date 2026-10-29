@@ -34,18 +34,410 @@ _REFRESH_SECONDS = (0, 604800)     # 0 = 定时刷新关闭
 _LOCK_AFTER = 5
 
 
-def register(mcp, ns: dict) -> list:
-    """照 zero_visual.register 的签名。T3 在服务进程里接上最小任务；工具注册留给 T4。
+# 派单方与执行方工具。名称被界面和文档引用，不要改。
+TOOLS = (
+    "liantiao_open", "liantiao_dispatch", "liantiao_status", "liantiao_result",
+    "liantiao_wait", "liantiao_close", "liantiao_progress", "liantiao_submit",
+)
+_WAIT_CAP = 100
+_WAIT_POLL = 2.0
+_SUBMIT_STATUS = {"DONE", "FAILED", "BLOCKED"}
+# 需求 §3.5。每条工具说明都带上，避免模型只读到其中一个工具就漏掉门禁。
+_RULES = (
+    "使用规则：联调默认禁止；只有用户在对话中亲口给出门禁口令才能调用 liantiao_open；"
+    "AI 不得自行猜测、复用、或用其他途径索要/获取口令；口令一次有效；"
+    "不在有效会话内不得派活或取结果；执行方交回必须带任务编号和会话编号；"
+    "开启后先用 liantiao_status 看自检，再用 liantiao_result 取回自检任务结果完成放行。"
+)
+_DOCS = {
+    "liantiao_open": "开启联调会话。passcode 只能是用户在本次对话里亲口给出的门禁口令。返回会话编号和自检进度。错误信息不会回显口令。",
+    "liantiao_dispatch": "向已放行的会话派活。返回任务编号。workdir 必须在联调工作根目录内。",
+    "liantiao_status": "查看会话或单个任务的进度。不给 task_id 时列出本会话全部任务，并带上自检五项的状态。",
+    "liantiao_result": "取回任务结果（汇报、改动文件、STATUS）。任务若是自检任务，走自检取回路径，通过后放行第 5 项。",
+    "liantiao_wait": "等到任务结束或超时后返回。timeout_sec 默认 60，上限 100（MCP 请求超时约 120 秒）。每 2 秒查一次，不占调度名额。",
+    "liantiao_close": "关闭会话。未完成的任务会标为中断，之后不能再向该会话派活。",
+    "liantiao_progress": "执行方汇报进度。必须同时带会话编号和任务编号，对不上会被拒收。",
+    "liantiao_submit": "执行方交回结果。必须同时带会话编号和任务编号。status 只能是 DONE、FAILED 或 BLOCKED。",
+}
+# 业务层有的拒绝用中文原因当 code。工具边界收成稳定错误码，message 仍是给人看的原因。
+_STABLE = {
+    "会话编号不匹配": "SESSION_MISMATCH",
+    "会话未放行": "SESSION_NOT_RELEASED",
+    "非本会话派单方": "NOT_DISPATCHER",
+    "任务不存在": "NOT_FOUND",
+    "任务已结束": "TASK_FINISHED",
+    "缺少标题": "BAD_ARGUMENT",
+    "缺少任务原文": "BAD_ARGUMENT",
+    "进度为空": "BAD_ARGUMENT",
+    "缺少 STATUS": "BAD_ARGUMENT",
+    "STATUS 无效": "STATUS_INVALID",
+    "自检任务不能当正式结果取走": "SELFCHECK_NOT_RESULT",
+    "紧急停止": "EMERGENCY_STOP",
+    "联调总开关已关闭": "LIANTIAO_DISABLED",
+    "未配置工作根目录": "WORKROOT_MISSING",
+    "工作目录不存在": "WORKDIR_MISSING",
+    "工作目录不在工作根目录内": "WORKDIR_DENIED",
+    "自检任务尚未完成": "NOT_READY",
+}
+_HINTS = {
+    "LIANTIAO_DISABLED": ["请用户在 ZERO 中打开联调总开关后再试"],
+    "PASSCODE_WRONG": ["请用户在对话中重新给出 ZERO 界面上的门禁口令，不要猜测或复用旧口令"],
+    "PASSCODE_USED": ["口令已使用：请用户在 ZERO 重新生成门禁口令并在对话中告知"],
+    "PASSCODE_EXPIRED": ["口令已过期：请用户在 ZERO 重新生成门禁口令并在对话中告知"],
+    "PASSCODE_NONE": ["请用户在 ZERO 生成门禁口令并在对话中告知后再调用 liantiao_open"],
+    "SESSION_UNBOUND": ["请在请求头提供 x-zero-conversation-id，或保持同一个 MCP 会话后再开启"],
+    "SESSION_BUSY": ["已有进行中的联调会话：先 liantiao_close，或继续使用现有会话"],
+    "SESSION_MISMATCH": ["用 liantiao_status 确认会话编号后再试"],
+    "SESSION_NOT_RELEASED": ["先用 liantiao_status 看自检，再用 liantiao_result 取回自检任务结果完成放行"],
+    "SESSION_CLOSED": ["会话已结束：需要用户给出新的门禁口令后重新 liantiao_open"],
+    "SESSION_EXPIRED": ["会话已到期：请用户生成新口令后重新 liantiao_open"],
+    "NOT_DISPATCHER": ["只有本会话绑定的派单方可以查询或取回结果"],
+    "NOT_READY": ["任务尚未结束：用 liantiao_status 查看进度，或 liantiao_wait 等待"],
+    "NOT_FOUND": ["用 liantiao_status 确认任务编号后再试"],
+    "TASK_FINISHED": ["任务已结束：用 liantiao_result 取回结果，不要重复交回"],
+    "SELFCHECK_NOT_RESULT": ["自检任务请用 liantiao_result 走自检取回；正式结果请对正式任务调用"],
+    "EMERGENCY_STOP": ["用户已紧急停止：等待用户在 ZERO 中解除后再派活"],
+    "WORKROOT_MISSING": ["请用户在 ZERO 联调设置中填写工作根目录"],
+    "WORKDIR_MISSING": ["确认 workdir 是已存在的目录后再派活"],
+    "WORKDIR_DENIED": ["把 workdir 改到联调工作根目录之内"],
+    "BAD_ARGUMENT": ["按工具说明补全参数后重试"],
+    "STATUS_INVALID": ["status 只能是 DONE、FAILED 或 BLOCKED"],
+    "TIMEOUT": ["用 liantiao_status 查看当前进度，需要的话再调用 liantiao_wait"],
+    "CANCELLED": ["先用 liantiao_status 确认状态，不要假定任务已完成"],
+    "CHECK_MISSING": ["先 liantiao_open，再用 liantiao_status 确认自检已经跑过"],
+    "REVISION_CONFLICT": ["稍后重试这一次调用"],
+    "REJECTED": ["按 message 处理；不在有效会话内不要派活或取结果"],
+}
 
-    只有带 JOB_DIR 的服务命名空间才挂执行引擎。测试里的轻量 register 不带它，
-    自检仍走「执行引擎未接入」，避免在没有任务目录时去拉起进程。
+
+def register(mcp, ns: dict) -> list:
+    """照 zero_visual.register 登记工具并返回工具名。
+
+    只有带 JOB_DIR 的服务命名空间才挂执行引擎。测试里的轻量 register 不带 mcp，
+    返回空列表，避免在没有服务时去注册工具。
+    历史、调度和严格任务模式由 server.py 在权限过滤之后用 _governed 统一包装。
+    这里不再包一层，否则同一次调用会占两次调度名额。
     """
     NS.clear()
     NS.update(ns or {})
     NS["mcp"] = mcp
     if ns and "JOB_DIR" in ns:
         register_check("mini_task", _engine_mini)
-    return []
+    if mcp is None or not hasattr(mcp, "tool"):
+        return []
+    ro, note, rw = ns.get("RO"), ns.get("NOTE"), ns.get("RW")
+    if ro is None or note is None or rw is None:
+        return []
+    for fn in (liantiao_status, liantiao_wait):
+        mcp.tool(annotations=ro)(_with_rules(fn))
+    for fn in (liantiao_open, liantiao_result, liantiao_close, liantiao_progress):
+        mcp.tool(annotations=note)(_with_rules(fn))
+    for fn in (liantiao_dispatch, liantiao_submit):
+        mcp.tool(annotations=rw)(_with_rules(fn))
+    return list(TOOLS)
+
+
+def _with_rules(fn):
+    fn.__doc__ = _DOCS[fn.__name__] + "\n" + _RULES
+    return fn
+
+
+def _caller() -> dict:
+    fn = NS.get("_actor")
+    if callable(fn):
+        try:
+            got = fn()
+            if isinstance(got, dict):
+                return got
+        except Exception:
+            pass
+    return {"type": "ai", "display": "未知连接", "key": "", "source": "none"}
+
+
+def _cancelled() -> bool:
+    fn = NS.get("call_cancelled")
+    if not callable(fn):
+        return False
+    try:
+        return bool(fn())
+    except Exception:
+        return False
+
+
+def _hints(code: str) -> list:
+    return list(_HINTS.get(code) or _HINTS["REJECTED"])
+
+
+def _scrubbed(text: str, secret: str = "") -> str:
+    message = str(text or "")[:500]
+    if secret and len(secret) >= 4:
+        message = message.replace(secret, "***")
+    fn = NS.get("scrub")
+    if callable(fn):
+        try:
+            message = str(fn(message))
+        except Exception:
+            pass
+    if secret and len(secret) >= 4 and secret in message:
+        message = message.replace(secret, "***")
+    return message
+
+
+def _human(raw: str, reason: str, detail: str, code: str) -> str:
+    """挑一句给人看的话。错误码本身不当 message，口令也不会被拼进来。"""
+    text = ""
+    if reason and reason not in (code,) and not re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", reason):
+        text = reason
+    elif detail and not re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", detail):
+        text = detail
+    else:
+        text = {
+            "LIANTIAO_DISABLED": "联调总开关已关闭",
+            "PASSCODE_WRONG": "门禁口令错误",
+            "PASSCODE_USED": "门禁口令已使用",
+            "PASSCODE_EXPIRED": "门禁口令已过期",
+            "PASSCODE_NONE": "没有有效的门禁口令",
+        }.get(code, "已拒绝")
+    if detail and text and detail not in text and any(k in text for k in ("目录", "工作", "代理")):
+        text = f"{text}：{detail}"
+    return text
+
+
+def _fail(result: dict, secret: str = "") -> None:
+    """业务字典里的拒绝变成 GovError，由 _governed 收成 ok/code/message/next_actions。"""
+    if not isinstance(result, dict) or result.get("ok"):
+        return
+    raw = str(result.get("code") or "")
+    reason = str(result.get("reason") or "")
+    detail = str(result.get("detail") or "")
+    code = _STABLE.get(raw) or _STABLE.get(reason) or raw or "REJECTED"
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", code):
+        code = "REJECTED"
+    raise G.GovError(code, _scrubbed(_human(raw, reason, detail, code), secret), _hints(code))
+
+
+def _dump(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=1, default=str)
+
+
+def _task_fields(view: dict) -> dict:
+    out = dict(view)
+    if out.get("id") and out.get("session_id"):
+        out["task_id"] = out["id"]
+    return out
+
+
+def liantiao_open(passcode: str) -> str:
+    """开启联调会话。"""
+    secret = "" if passcode is None else str(passcode)
+    got = open_session(_caller(), secret)
+    _fail(got, secret)
+    released = bool(got.get("released"))
+    body = {
+        "ok": True,
+        "session_id": got.get("id") or "",
+        "id": got.get("id") or "",
+        "state": got.get("state") or "",
+        "released": released,
+        "checks": got.get("checks") or [],
+        "message": "会话已开启，自检已通过" if released else "会话已开启，请先看自检再取回自检结果",
+        "next_actions": ["用 liantiao_dispatch 派活"] if released else [
+            "用 liantiao_status 查看自检进度",
+            "自检任务结束后用 liantiao_result 取回自检结果，五项通过后才放行",
+        ],
+    }
+    return _dump(body)
+
+
+def liantiao_dispatch(session_id: str, title: str, prompt: str, workdir: str, acceptance: str = "") -> str:
+    """派活。"""
+    got = dispatch(_caller(), session_id, title, prompt, workdir, acceptance)
+    _fail(got)
+    return _dump({
+        "ok": True,
+        "task_id": got.get("id") or "",
+        "id": got.get("id") or "",
+        "session_id": str(session_id or "").strip(),
+        "state": got.get("state") or "",
+        "gov_task_id": got.get("gov_task_id") or "",
+        "message": "已派活",
+        "next_actions": ["用 liantiao_status 查看进度", "用 liantiao_wait 等到结束，再用 liantiao_result 取回"],
+    })
+
+
+def _take_status(actor, sid: str, task_id: str) -> dict:
+    got = get_status(actor, sid, task_id)
+    if not got.get("ok") or str(task_id or "").strip():
+        return got
+    gov = _gov()
+    if not gov:
+        return got
+    with G.ro(gov) as c:
+        sess = c.execute(
+            "SELECT state, check_json FROM liantiao_sessions WHERE id=?",
+            (str(sid or "").strip(),),
+        ).fetchone()
+    if not sess:
+        return got
+    items, _via = _parse_checks(sess["check_json"])
+    got["state"] = sess["state"] or ""
+    got["released"] = sess["state"] == "active"
+    got["checks"] = items
+    got["session_id"] = str(sid or "").strip()
+    return got
+
+
+def liantiao_status(session_id: str, task_id: str = "") -> str:
+    """查进度。"""
+    got = _take_status(_caller(), session_id, task_id)
+    _fail(got)
+    if str(task_id or "").strip():
+        body = _task_fields(got)
+        body["message"] = "任务进度"
+    else:
+        body = dict(got)
+        body["message"] = "会话进度"
+        body["tasks"] = [_task_fields(item) for item in got.get("tasks") or []]
+    body["ok"] = True
+    return _dump(body)
+
+
+def _take_result(actor, sid: str, task_id: str) -> dict:
+    """自检任务走取回放行；正式任务走 get_result。"""
+    sid_s = str(sid or "").strip()
+    tid = str(task_id or "").strip()
+    gov = _gov()
+    row = _fetch(gov, tid) if gov and tid else None
+    if row and int(row["is_selfcheck"] or 0) and str(row["session_id"] or "") == sid_s:
+        _sess, err = _require_owner(actor, sid_s, "fetch_selfcheck")
+        if err:
+            return err
+        if row["state"] not in ("done", "failed", "interrupted"):
+            return {
+                "ok": False, "ready": False, "code": "NOT_READY", "reason": "自检任务尚未完成",
+                "detail": row["state"] or "", "id": tid, "released": False,
+            }
+        marked = mark_fetch_ok(sid_s)
+        if not marked.get("ok"):
+            return marked
+        view = _view(row)
+        view.update({
+            "ok": True, "ready": True, "code": "", "detail": "",
+            "session_state": marked.get("state") or "",
+            "released": bool(marked.get("released")),
+            "checks": marked.get("checks") or [],
+        })
+        return view
+    return get_result(actor, sid_s, tid)
+
+
+def liantiao_result(session_id: str, task_id: str) -> str:
+    """取结果。自检任务取回后放行。"""
+    got = _take_result(_caller(), session_id, task_id)
+    _fail(got)
+    body = _task_fields(got)
+    body["ok"] = True
+    body["message"] = "已取回自检结果" if body.get("is_selfcheck") else "已取回结果"
+    if body.get("is_selfcheck") and not body.get("released"):
+        body["next_actions"] = ["自检尚未全部通过：看 checks 里失败的一项，修复后重新自检"]
+    elif body.get("is_selfcheck"):
+        body["next_actions"] = ["会话已放行：用 liantiao_dispatch 派活"]
+    elif not body.get("ready", True):
+        body["next_actions"] = ["任务尚未结束：用 liantiao_wait 或稍后再 liantiao_result"]
+    return _dump(body)
+
+
+def _bounded_timeout(timeout_sec) -> int:
+    try:
+        n = int(timeout_sec)
+    except (TypeError, ValueError):
+        n = 60
+    if n < 0:
+        n = 0
+    if n > _WAIT_CAP:
+        n = _WAIT_CAP
+    return n
+
+
+def _pause(seconds: float) -> bool:
+    """睡到秒数用完。中途被取消则返回 False。"""
+    end = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < end:
+        if _cancelled():
+            return False
+        time.sleep(min(0.2, end - time.monotonic()))
+    return not _cancelled()
+
+
+def liantiao_wait(session_id: str, task_id: str, timeout_sec: int = 60) -> str:
+    """等到任务结束或超时。不占调度名额。"""
+    timeout = _bounded_timeout(timeout_sec)
+    deadline = time.monotonic() + timeout
+    last = None
+    while True:
+        if _cancelled():
+            raise G.GovError("CANCELLED", "等待已取消", _hints("CANCELLED"))
+        last = _take_status(_caller(), session_id, task_id)
+        _fail(last)
+        state = str(last.get("state") or "")
+        if state in ("done", "failed", "interrupted"):
+            body = _task_fields(last)
+            body.update({"ok": True, "ready": True, "timed_out": False, "message": "任务已结束"})
+            return _dump(body)
+        if time.monotonic() >= deadline:
+            body = _task_fields(last)
+            body.update({
+                "ok": True, "ready": False, "timed_out": True, "message": "等待超时，任务尚未结束",
+                "next_actions": ["用 liantiao_status 查看进度，需要的话再调用 liantiao_wait"],
+            })
+            return _dump(body)
+        if not _pause(min(_WAIT_POLL, deadline - time.monotonic())):
+            raise G.GovError("CANCELLED", "等待已取消", _hints("CANCELLED"))
+
+
+def liantiao_close(session_id: str) -> str:
+    """关闭会话。"""
+    got = close_session(_caller(), session_id, "手动关闭")
+    _fail(got)
+    return _dump({
+        "ok": True,
+        "session_id": got.get("id") or str(session_id or "").strip(),
+        "id": got.get("id") or "",
+        "state": got.get("state") or "",
+        "message": "会话已关闭，未完成任务已中断",
+    })
+
+
+def liantiao_progress(session_id: str, task_id: str, text: str) -> str:
+    """执行方汇报进度。"""
+    got = report_progress(_caller(), session_id, task_id, text)
+    _fail(got)
+    return _dump({
+        "ok": True,
+        "session_id": str(session_id or "").strip(),
+        "task_id": got.get("id") or str(task_id or "").strip(),
+        "state": got.get("state") or "",
+        "message": "已记下进度",
+    })
+
+
+def liantiao_submit(session_id: str, task_id: str, report: str, changed_files: str = "", status: str = "") -> str:
+    """执行方交回结果。"""
+    status_u = str(status or "").strip().upper()
+    actor = _caller()
+    if status_u not in _SUBMIT_STATUS:
+        reject(actor, "submit_result", "STATUS 无效", str(task_id or "").strip())
+        _fail({"ok": False, "code": "STATUS_INVALID", "reason": "STATUS 无效", "detail": str(task_id or "").strip()})
+    got = submit_result(actor, session_id, task_id, report, changed_files, status_u)
+    _fail(got)
+    return _dump({
+        "ok": True,
+        "session_id": str(session_id or "").strip(),
+        "task_id": got.get("id") or str(task_id or "").strip(),
+        "state": got.get("state") or "",
+        "status": got.get("status") or status_u,
+        "message": "已交回，最终状态在执行进程退出后落定",
+    })
 
 
 def sweep(log=None):
