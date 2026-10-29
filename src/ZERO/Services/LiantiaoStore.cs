@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace ZERO.Services;
@@ -21,6 +22,40 @@ public sealed record LiantiaoSettings(
     string Proxy,
     int OnlineMinutes,
     int AutoRefreshSeconds);
+
+public sealed record LiantiaoCheck(string Key, string Name, bool Ok, string Reason, string Fix, int Ms);
+
+/// <summary>界面读取的联调会话。dispatcher_key 只给绑定判断用，界面应显示 ConnTag，不要把 key 写进日志。</summary>
+public sealed record LiantiaoSession(
+    string Id,
+    string State,
+    string Dispatcher,
+    string Executor,
+    string DispatcherKey,
+    string DispatcherDisplay,
+    string ConnTag,
+    double OpenedAt,
+    double ExpiresAt,
+    double ClosedAt,
+    string CloseReason,
+    long Revision,
+    bool RecheckRequested,
+    int ExtendRequested,
+    double CheckedAt,
+    string LoginVia,
+    IReadOnlyList<LiantiaoCheck> Checks)
+{
+    public DateTime OpenedLocal => OpenedAt > 0 ? MemoryStore.ToLocal(OpenedAt) : default;
+    public DateTime ExpiresLocal => ExpiresAt > 0 ? MemoryStore.ToLocal(ExpiresAt) : default;
+    public DateTime? ClosedLocal => ClosedAt > 0 ? MemoryStore.ToLocal(ClosedAt) : null;
+    public bool Released => State == "active";
+    public string StateLabel => LiantiaoStore.StateText(State);
+}
+
+public sealed record LiantiaoRejection(long Id, double Ts, string Source, string ConnTag, string Action, string Reason, string Detail)
+{
+    public DateTime When => Ts > 0 ? MemoryStore.ToLocal(Ts) : default;
+}
 
 public static class LiantiaoStore
 {
@@ -86,6 +121,246 @@ public static class LiantiaoStore
         }
         return (code, MemoryStore.ToLocal(exp));
     }
+
+    public static string StateText(string? state) => state switch
+    {
+        "checking" => "自检中",
+        "active" => "进行中",
+        "check_failed" => "自检未通过",
+        "closed" => "已关闭",
+        "expired" => "已过期",
+        "stopped" => "已紧急停止",
+        _ => state ?? "",
+    };
+
+    /// <summary>拒收原因码对应的中文。已经是中文的原因（会话编号不匹配等）原样返回。</summary>
+    public static string ReasonText(string? reason) => reason switch
+    {
+        "LIANTIAO_DISABLED" => "联调已关闭",
+        "SESSION_BUSY" => "已有进行中的联调会话",
+        "SESSION_UNBOUND" => "无法识别连接，需要保持同一 MCP 会话",
+        "PASSCODE_WRONG" => "门禁口令错误",
+        "PASSCODE_EXPIRED" => "门禁口令已过期",
+        "PASSCODE_USED" => "门禁口令已使用",
+        "PASSCODE_NONE" => "没有有效的门禁口令",
+        _ => reason ?? "",
+    };
+
+    /// <summary>进行中的会话：active 优先，其次 checking，再其次尚未关闭的自检失败。</summary>
+    public static LiantiaoSession? CurrentSession()
+    {
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT " + SessionCols + @" FROM liantiao_sessions
+            WHERE state IN ('active','checking','check_failed')
+            ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'checking' THEN 1 ELSE 2 END, opened_at DESC
+            LIMIT 1";
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadSession(r) : null;
+    }
+
+    public static List<LiantiaoSession> Sessions(int limit)
+    {
+        int n = limit < 1 ? 50 : Math.Min(limit, 200);
+        var list = new List<LiantiaoSession>();
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT " + SessionCols + " FROM liantiao_sessions ORDER BY opened_at DESC LIMIT $n";
+        cmd.Parameters.AddWithValue("$n", n);
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) list.Add(ReadSession(r));
+        return list;
+    }
+
+    /// <summary>sessionId 为空时返回最近的拒收。否则按详情、原因、动作里出现的会话编号过滤。</summary>
+    public static List<LiantiaoRejection> Rejections(string? sessionId, int limit)
+    {
+        int n = limit < 1 ? 50 : Math.Min(limit, 500);
+        string sid = (sessionId ?? "").Trim();
+        var list = new List<LiantiaoRejection>();
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT id, ts, source, conn_tag, action, reason, detail FROM liantiao_rejections";
+        if (sid.Length > 0)
+        {
+            cmd.CommandText += " WHERE instr(detail, $sid)>0 OR instr(reason, $sid)>0 OR instr(action, $sid)>0";
+            cmd.Parameters.AddWithValue("$sid", sid);
+        }
+        cmd.CommandText += " ORDER BY id DESC LIMIT $n";
+        cmd.Parameters.AddWithValue("$n", n);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new LiantiaoRejection(L(r, 0), D(r, 1), S(r, 2), S(r, 3), S(r, 4), S(r, 5), S(r, 6)));
+        }
+        return list;
+    }
+
+    /// <summary>只对自检中或自检失败的会话写下重新自检意图。Python sweep 才会重跑。</summary>
+    public static bool RequestRecheck(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return false;
+        return TryMutate(id, state => state is "checking" or "check_failed",
+            "UPDATE liantiao_sessions SET recheck_requested=1, revision=revision+1 WHERE id=$id AND revision=$rev AND state=$state");
+    }
+
+    /// <summary>写下延长意图（extend_requested=1）。minutes 只接受 1–30；sweep 固定加 30 分钟，总时长不超过 12 小时。</summary>
+    public static bool RequestExtend(string? id, int minutes)
+    {
+        if (string.IsNullOrWhiteSpace(id) || minutes <= 0 || minutes > 30) return false;
+        return TryMutate(id, state => state is "checking" or "active" or "check_failed",
+            "UPDATE liantiao_sessions SET extend_requested=1, revision=revision+1 WHERE id=$id AND revision=$rev AND state=$state");
+    }
+
+    /// <summary>把会话标为 closed，不写 closed_at。Python sweep 看到 closed 且 closed_at 为空时才收尾（钩子、审计）。</summary>
+    public static bool CloseSession(string? id, string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return false;
+        string why = string.IsNullOrWhiteSpace(reason) ? "手动关闭" : reason.Trim();
+        if (why.Length > 200) why = why[..200];
+        return TryMutate(id, state => state is "checking" or "active" or "check_failed",
+            "UPDATE liantiao_sessions SET state='closed', close_reason=$why, recheck_requested=0, extend_requested=0, revision=revision+1 WHERE id=$id AND revision=$rev AND state=$state",
+            ("$why", why));
+    }
+
+    const string SessionCols =
+        "id, state, dispatcher, executor, dispatcher_key, dispatcher_display, conn_tag, opened_at, expires_at, closed_at, close_reason, check_json, recheck_requested, extend_requested, revision";
+
+    static bool TryMutate(string id, Func<string, bool> allow, string sql, params (string, object)[] extra)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            using var c = Open();
+            using var tx = c.BeginTransaction();
+            try
+            {
+                string state;
+                long rev;
+                using (var read = c.CreateCommand())
+                {
+                    read.Transaction = tx;
+                    read.CommandText = "SELECT state, revision FROM liantiao_sessions WHERE id=$id";
+                    read.Parameters.AddWithValue("$id", id);
+                    using var r = read.ExecuteReader();
+                    if (!r.Read())
+                    {
+                        tx.Rollback();
+                        return false;
+                    }
+                    state = S(r, 0);
+                    rev = L(r, 1);
+                }
+                if (!allow(state))
+                {
+                    tx.Rollback();
+                    return false;
+                }
+                using var cmd = c.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = sql;
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.Parameters.AddWithValue("$rev", rev);
+                cmd.Parameters.AddWithValue("$state", state);
+                foreach (var (k, v) in extra) cmd.Parameters.AddWithValue(k, v);
+                if (cmd.ExecuteNonQuery() == 1)
+                {
+                    tx.Commit();
+                    return true;
+                }
+                tx.Rollback();
+            }
+            catch
+            {
+                try { tx.Rollback(); } catch (SqliteException) { }
+                throw;
+            }
+        }
+        return false;
+    }
+
+    static LiantiaoSession ReadSession(SqliteDataReader r)
+    {
+        var parsed = ParseChecks(S(r, 11));
+        return new LiantiaoSession(
+            S(r, 0), S(r, 1), S(r, 2), S(r, 3), S(r, 4), S(r, 5), S(r, 6),
+            D(r, 7), D(r, 8), D(r, 9), S(r, 10), L(r, 14),
+            L(r, 12) != 0, (int)L(r, 13), parsed.CheckedAt, parsed.LoginVia, parsed.Items);
+    }
+
+    readonly struct ParsedChecks
+    {
+        public ParsedChecks(IReadOnlyList<LiantiaoCheck> items, double checkedAt, string loginVia)
+        {
+            Items = items;
+            CheckedAt = checkedAt;
+            LoginVia = loginVia;
+        }
+        public IReadOnlyList<LiantiaoCheck> Items { get; }
+        public double CheckedAt { get; }
+        public string LoginVia { get; }
+    }
+
+    static ParsedChecks ParseChecks(string json)
+    {
+        var items = new List<LiantiaoCheck>();
+        if (string.IsNullOrWhiteSpace(json)) return new ParsedChecks(items, 0, "");
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            double checkedAt = 0;
+            string via = "";
+            JsonElement array;
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                array = root;
+            }
+            else if (root.ValueKind == JsonValueKind.Object)
+            {
+                if (root.TryGetProperty("checked_at", out var at) && at.ValueKind == JsonValueKind.Number)
+                    checkedAt = at.GetDouble();
+                if (root.TryGetProperty("login_via", out var login) && login.ValueKind == JsonValueKind.String)
+                    via = login.GetString() ?? "";
+                if (!root.TryGetProperty("items", out array) || array.ValueKind != JsonValueKind.Array)
+                    return new ParsedChecks(items, checkedAt, via);
+            }
+            else
+            {
+                return new ParsedChecks(items, 0, "");
+            }
+            foreach (var el in array.EnumerateArray())
+            {
+                if (el.ValueKind != JsonValueKind.Object) continue;
+                int ms = 0;
+                if (el.TryGetProperty("ms", out var msEl) && msEl.ValueKind == JsonValueKind.Number && msEl.TryGetInt32(out int n))
+                    ms = n;
+                items.Add(new LiantiaoCheck(JStr(el, "key"), JStr(el, "name"), IsOk(el), JStr(el, "reason"), JStr(el, "fix"), ms));
+            }
+            return new ParsedChecks(items, checkedAt, via);
+        }
+        catch (JsonException)
+        {
+            return new ParsedChecks(items, 0, "");
+        }
+    }
+
+    static bool IsOk(JsonElement el)
+    {
+        if (!el.TryGetProperty("ok", out var ok)) return false;
+        if (ok.ValueKind == JsonValueKind.True) return true;
+        if (ok.ValueKind == JsonValueKind.Number && ok.TryGetInt32(out int n)) return n != 0;
+        return false;
+    }
+
+    static string JStr(JsonElement el, string name)
+    {
+        if (!el.TryGetProperty(name, out var value)) return "";
+        return value.ValueKind == JsonValueKind.String ? value.GetString() ?? "" : "";
+    }
+
+    static string S(SqliteDataReader r, int i) => r.IsDBNull(i) ? "" : r.GetString(i);
+    static double D(SqliteDataReader r, int i) => r.IsDBNull(i) ? 0 : r.GetDouble(i);
+    static long L(SqliteDataReader r, int i) => r.IsDBNull(i) ? 0 : r.GetInt64(i);
 
     static LiantiaoSettings Clamp(LiantiaoSettings s) => new(
         s.Enabled,
