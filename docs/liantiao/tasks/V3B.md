@@ -35,3 +35,15 @@
 - 本地提交到 `liantiao/V3B`（不 push）；
 - `docs\liantiao\reports\V3B.md` 最后一行是 STATUS；
 - task_complete 已带 commit 与冒烟结果。
+
+## 补充（来自 V3A 汇报）
+> 本节优先于上文同类条款。
+
+1. **先读 `docs\liantiao\reports\V3A.md`**，所有后端接口（方法名、字段名、状态值）以它为准；与本书措辞不一致时按 V3A 汇报实现，并在 V3B 汇报里注明。
+2. **参与方探测结果**：参与方信息（会话卡片和设置里的参与方列表）显示接收能力探测结果：`push` = 可推送，`manual` = 需手动取，`pending` = 探测中。
+3. **manual 且未决定的参与方**：给出「确认放行 / 拒绝」按钮，按参与方调用 `LiantiaoStore.RequestPartyDecision(sessionId, dispatcherKey, accept)`（accept=true 为确认放行，false 为拒绝）；并在界面上写明提示「需要你自己去取结果，或者让 AI 来查」。已决定的参与方不再显示按钮，只显示结果。
+4. **任务卡**显示 `fail_reason` 和 `fail_fix`（派活时检查失败的原因与修复建议），在卡片详情里可见，空值不显示。
+5. **会话状态**新增 `awaiting_bind`（显示「待绑定」）和 `awaiting_confirm`（显示「待确认」），与原有进行中/已关闭/已过期一起显示，并参与卡片的状态样式。
+6. **代理模式**通过 `SetExecutorProxy` / `ExecutorProxy` 读写，取值 `system`（跟随系统）/ `off`（不用代理）/ `custom`（自定义，需填地址），默认 `system`。
+7. **删掉**界面上旧的五项自检面板和「重新自检」按钮（含相关绑定和死代码）。
+8. **协调码**只保存在内存里，界面上大字显示，带倒计时；规则同 v2 的门禁口令：不写日志、不写库明文、不写文件、不进截图（冒烟截图时用占位或未生成状态），过期后清除显示。
