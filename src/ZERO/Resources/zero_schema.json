@@ -35,7 +35,7 @@
     ]
   },
   "governance": {
-    "version": 2,
+    "version": 3,
     "base": [],
     "steps": [
       {
@@ -70,6 +70,25 @@
           "CREATE TABLE IF NOT EXISTS visual_observations(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, ts REAL NOT NULL, source TEXT DEFAULT '', window_revision INTEGER DEFAULT 0, freshness TEXT DEFAULT '', capture_file TEXT, sha256 TEXT DEFAULT '', width INTEGER DEFAULT 0, height INTEGER DEFAULT 0, bytes INTEGER DEFAULT 0, confidence REAL DEFAULT 0, element_path TEXT DEFAULT '', node_count INTEGER DEFAULT 0, window_json TEXT DEFAULT '{}', detail_json TEXT DEFAULT '{}', pruned_at REAL)",
           "CREATE INDEX IF NOT EXISTS ix_vo_session ON visual_observations(session_id, ts)",
           "CREATE INDEX IF NOT EXISTS ix_vo_ts ON visual_observations(ts)"
+        ]
+      },
+      {
+        "v": 3,
+        "note": "联调：门禁口令、会话、任务、拒收，以及已接入客户端（只追加表；口令不存明文）",
+        "sql": [
+          "CREATE TABLE IF NOT EXISTS liantiao_passcodes(id INTEGER PRIMARY KEY AUTOINCREMENT, salt TEXT NOT NULL, hash TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL, used_at REAL, used_by TEXT, attempts INTEGER NOT NULL DEFAULT 0)",
+          "CREATE INDEX IF NOT EXISTS ix_lt_pass_open ON liantiao_passcodes(used_at, id)",
+          "CREATE TABLE IF NOT EXISTS liantiao_sessions(id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'checking', dispatcher TEXT NOT NULL DEFAULT '', executor TEXT NOT NULL DEFAULT '', dispatcher_key TEXT NOT NULL DEFAULT '', dispatcher_display TEXT NOT NULL DEFAULT '', conn_tag TEXT NOT NULL DEFAULT '', opened_at REAL, expires_at REAL, closed_at REAL, close_reason TEXT NOT NULL DEFAULT '', check_json TEXT NOT NULL DEFAULT '{}', recheck_requested INTEGER NOT NULL DEFAULT 0, extend_requested INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1)",
+          "CREATE INDEX IF NOT EXISTS ix_lt_sess_state ON liantiao_sessions(state, opened_at)",
+          "CREATE TABLE IF NOT EXISTS liantiao_tasks(id TEXT PRIMARY KEY, session_id TEXT NOT NULL DEFAULT '', gov_task_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL DEFAULT '', workdir TEXT NOT NULL DEFAULT '', acceptance TEXT NOT NULL DEFAULT '', worktree TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'queued', is_selfcheck INTEGER NOT NULL DEFAULT 0, dispatcher_key TEXT NOT NULL DEFAULT '', executor TEXT NOT NULL DEFAULT '', pid INTEGER, exit_code INTEGER, duration_sec REAL, cost_usd REAL, report TEXT NOT NULL DEFAULT '', changed_files_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT '', output_path TEXT NOT NULL DEFAULT '', progress_json TEXT NOT NULL DEFAULT '[]', created_at REAL NOT NULL, started_at REAL, finished_at REAL, revision INTEGER NOT NULL DEFAULT 1)",
+          "CREATE INDEX IF NOT EXISTS ix_lt_task_sess ON liantiao_tasks(session_id, state)",
+          "CREATE INDEX IF NOT EXISTS ix_lt_task_created ON liantiao_tasks(created_at)",
+          "CREATE TABLE IF NOT EXISTS liantiao_rejections(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, source TEXT NOT NULL DEFAULT '', conn_tag TEXT NOT NULL DEFAULT '', action TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '')",
+          "CREATE INDEX IF NOT EXISTS ix_lt_rej_ts ON liantiao_rejections(ts)",
+          "CREATE TABLE IF NOT EXISTS mcp_clients(key TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', access TEXT NOT NULL DEFAULT '', first_seen REAL NOT NULL, last_seen REAL NOT NULL, calls INTEGER NOT NULL DEFAULT 0, last_state TEXT NOT NULL DEFAULT '')",
+          "CREATE INDEX IF NOT EXISTS ix_mcp_cli_seen ON mcp_clients(last_seen)",
+          "CREATE TABLE IF NOT EXISTS mcp_client_calls(id INTEGER PRIMARY KEY AUTOINCREMENT, client_key TEXT NOT NULL, ts REAL NOT NULL, tool TEXT NOT NULL DEFAULT '')",
+          "CREATE INDEX IF NOT EXISTS ix_mcp_call_cli ON mcp_client_calls(client_key, ts)"
         ]
       }
     ]
@@ -126,6 +145,17 @@
     "pool.caps": "",
     "pool.queue_per_session": "8",
     "pool.queue_total": "120",
-    "pool.wait_seconds": "20"
+    "pool.wait_seconds": "20",
+    "liantiao.enabled": "0",
+    "liantiao.dispatcher": "grok_bot",
+    "liantiao.executor": "grok_build",
+    "liantiao.max_parallel": "2",
+    "liantiao.session_minutes": "120",
+    "liantiao.passcode_minutes": "10",
+    "liantiao.workroot": "",
+    "liantiao.grok_exe": "C:\\Users\\Administrator\\.grok\\bin\\grok.exe",
+    "liantiao.proxy": "http://127.0.0.1:7890",
+    "clients.online_minutes": "5",
+    "clients.auto_refresh_seconds": "0"
   }
 }

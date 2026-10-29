@@ -2341,6 +2341,16 @@ if VISUAL_TOOLS:
         WRITE_TOOLS.add("visual_step")
         UI_CONTROL_TOOLS.add("visual_step")
 
+# ---------------- 联调（设置与门禁口令；会话 / 派活由后续任务加进同一模块），见 zero_liantiao.py ----------------
+LT = None
+LT_TOOLS: list = []
+try:
+    import zero_liantiao as LT
+    LT_TOOLS = LT.register(mcp, globals())
+except Exception as _e:
+    LT = None
+    log(f"联调模块不可用：{_e}")
+
 
 def _sweeper():
     """后台巡检（与 14 天治理周期无关）：视觉会话心跳/遗弃/紧急停止/截图保留，每 5 秒；
@@ -2351,6 +2361,9 @@ def _sweeper():
         with contextlib.suppress(Exception):
             if V and VISUAL_TOOLS:
                 V.sweep(log)
+        with contextlib.suppress(Exception):
+            if LT is not None:
+                LT.sweep(log)
         with contextlib.suppress(Exception):
             if G and GOV_DB:
                 every = G.pfloat(_policy(), "task.expiry_sweep_seconds") or 30

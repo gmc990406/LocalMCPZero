@@ -63,22 +63,24 @@ def _make_v1(G, path):
 
 
 def _check_upgrade(G, db, label):
+    # 目标版本跟 zero_schema 走（联调把 governance 升到 v3 之后，v1 仍应一次升到最新，并保留 v2 表）
+    target = int(G.SCHEMA["governance"]["version"])
     before = _snap(db)
     assert before["user_version"] == 1 and not set(V2_TABLES) & set(before["tables"])
     logs = []
-    assert G.migrate(str(db), "governance", logs.append) == 2
+    assert G.migrate(str(db), "governance", logs.append) == target
     after = _snap(db)
     bak = db.with_name(db.name + ".bak-v1")
     assert bak.exists(), "升级前必须备份"
     assert _q(bak, "PRAGMA integrity_check")[0][0] == "ok" and _snap(bak) == before, "备份完整且与升级前一致"
     assert _q(db, "PRAGMA integrity_check")[0][0] == "ok"
-    assert after["user_version"] == 2 and set(V2_TABLES) <= set(after["tables"])
+    assert after["user_version"] == target and set(V2_TABLES) <= set(after["tables"])
     assert after["counts"] == before["counts"], "v1 表数据不能变化"
     assert set(before["tables"]) <= set(after["tables"]), "不能删除任何表"
-    assert any("integrity_check=ok" in m for m in logs) and any("已升级到 v2" in m for m in logs)
+    assert any("integrity_check=ok" in m for m in logs) and any(f"已升级到 v{target}" in m for m in logs)
     # 再次迁移：幂等，不重复备份
     mt = bak.stat().st_mtime
-    assert G.migrate(str(db), "governance", logs.append) == 2 and bak.stat().st_mtime == mt
+    assert G.migrate(str(db), "governance", logs.append) == target and bak.stat().st_mtime == mt
     ev = {"label": label, "db": str(db), "backup": str(bak), "before": before, "after": after, "log": logs,
           "backup_integrity": "ok", "migrated_integrity": "ok"}
     Z.save_artifact(f"stage3_migration_{label}.json", ev)
