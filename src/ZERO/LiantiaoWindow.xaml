@@ -240,6 +240,34 @@
                                     <TextBlock Text="留空则使用 MCP 工作区" FontSize="11.5" Foreground="{StaticResource TextTertiary}" Margin="96,4,0,0"/>
                                 </StackPanel>
                             </Border>
+                            <Border Style="{StaticResource Card}" Margin="0,16,0,0">
+                                <StackPanel>
+                                    <TextBlock Style="{StaticResource Caption}" Text="Grok 完成通知" Margin="0,0,0,4"/>
+                                    <TextBlock Text="任务结束后，ZERO 按 Standard Webhooks 签名，把会话编号、任务编号和状态 POST 到这个地址。签名密钥只留在本机，不进代码仓库，界面也不再显示。"
+                                               FontSize="11.5" Foreground="{StaticResource TextTertiary}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                    <TextBlock Text="Webhook 地址" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4"/>
+                                    <TextBox x:Name="HookUrl" MinHeight="32" FontSize="12.5" FontFamily="{StaticResource MonoFont}"
+                                             VerticalContentAlignment="Center">
+                                        <TextBox.Template>
+                                            <ControlTemplate TargetType="TextBox">
+                                                <Border Background="{StaticResource FieldBg}" CornerRadius="7" Padding="10,6">
+                                                    <ScrollViewer x:Name="PART_ContentHost" VerticalScrollBarVisibility="Disabled"/>
+                                                </Border>
+                                            </ControlTemplate>
+                                        </TextBox.Template>
+                                    </TextBox>
+                                    <TextBlock Text="签名密钥" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,10,0,4"/>
+                                    <Border Background="{StaticResource FieldBg}" CornerRadius="7" Padding="10,4">
+                                        <PasswordBox x:Name="HookSecret" MinHeight="24" FontSize="12.5" BorderThickness="0" Background="Transparent"/>
+                                    </Border>
+                                    <TextBlock x:Name="HookState" FontSize="11.5" Foreground="{StaticResource TextTertiary}" TextWrapping="Wrap" Margin="0,6,0,0"
+                                               Text="尚未配置签名密钥。留空表示不改已保存的密钥。"/>
+                                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                        <Button Style="{StaticResource SecondaryButton}" Height="32" Content="保存通知" Click="SaveHook_Click"/>
+                                        <Button Style="{StaticResource SecondaryButton}" Height="32" Content="清除" Margin="8,0,0,0" Click="ClearHook_Click"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
                         <StackPanel x:Name="SetRight" Grid.Column="2">
                             <Border Style="{StaticResource Card}" Margin="0,0,0,16">

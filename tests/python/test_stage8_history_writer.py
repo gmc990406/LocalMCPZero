@@ -250,3 +250,6 @@ def test_writer_module_is_shipped_everywhere():
     assert '"zero_histq.py"' in (root / "src" / "ZERO" / "Services" / "EnvironmentSetup.cs").read_text(encoding="utf-8")
     import zvfix_env
     assert "zero_histq.py" in zvfix_env.SCRIPTS
+    assert 'LogicalName="zero_events.py"' in (root / "src" / "ZERO" / "ZERO.csproj").read_text(encoding="utf-8")
+    assert '"zero_events.py"' in (root / "src" / "ZERO" / "Services" / "EnvironmentSetup.cs").read_text(encoding="utf-8")
+    assert "zero_events.py" in zvfix_env.SCRIPTS

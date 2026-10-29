@@ -35,7 +35,7 @@
     ]
   },
   "governance": {
-    "version": 4,
+    "version": 5,
     "base": [],
     "steps": [
       {
@@ -103,6 +103,20 @@
           "CREATE INDEX IF NOT EXISTS ix_lt_party_sess ON liantiao_parties(session_id, released)",
           "CREATE TABLE IF NOT EXISTS liantiao_executors(name TEXT PRIMARY KEY, proxy_mode TEXT NOT NULL DEFAULT 'system', proxy_url TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0)"
         ]
+      },
+      {
+        "v": 5,
+        "note": "联调事件：验收状态与验收记录、MCP Events 订阅与投递队列、Grok Automation Webhook（密钥只在本机库，不进仓库）。只追加，不改旧列。",
+        "sql": [
+          "ALTER TABLE liantiao_tasks ADD COLUMN acceptance_status TEXT NOT NULL DEFAULT 'PENDING'",
+          "CREATE TABLE IF NOT EXISTS task_reviews(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', reviewer TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', reviewed_at REAL NOT NULL)",
+          "CREATE INDEX IF NOT EXISTS ix_task_reviews_task ON task_reviews(task_id, reviewed_at)",
+          "CREATE TABLE IF NOT EXISTS mcp_event_subscriptions(id TEXT PRIMARY KEY, principal TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '', event_name TEXT NOT NULL, filters_json TEXT NOT NULL DEFAULT '{}', callback_url TEXT NOT NULL, secret TEXT NOT NULL, secret_prev TEXT NOT NULL DEFAULT '', secret_prev_until REAL NOT NULL DEFAULT 0, refresh_before REAL NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'active', created_at REAL NOT NULL, updated_at REAL NOT NULL)",
+          "CREATE INDEX IF NOT EXISTS ix_mcp_sub_state ON mcp_event_subscriptions(state, event_name)",
+          "CREATE TABLE IF NOT EXISTS mcp_event_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, subscription_id TEXT NOT NULL DEFAULT '', channel TEXT NOT NULL DEFAULT 'mcp', session_id TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '', event_name TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, delivery_state TEXT NOT NULL DEFAULT 'pending', next_retry_at REAL NOT NULL DEFAULT 0, last_status INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL, UNIQUE(event_id, subscription_id, channel))",
+          "CREATE INDEX IF NOT EXISTS ix_mcp_out_due ON mcp_event_outbox(delivery_state, next_retry_at)",
+          "CREATE TABLE IF NOT EXISTS liantiao_webhook(id INTEGER PRIMARY KEY CHECK (id=1), url TEXT NOT NULL DEFAULT '', secret TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0)"
+        ]
       }
     ]
   },
@@ -168,6 +182,9 @@
     "liantiao.workroot": "",
     "liantiao.grok_exe": "C:\\Users\\Administrator\\.grok\\bin\\grok.exe",
     "liantiao.proxy": "",
+    "liantiao.max_tasks": "50",
+    "liantiao.event_ttl_seconds": "3600",
+    "liantiao.event_attempts": "5",
     "clients.online_minutes": "5",
     "clients.auto_refresh_seconds": "0"
   }

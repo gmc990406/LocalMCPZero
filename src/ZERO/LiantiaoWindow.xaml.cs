@@ -261,9 +261,57 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
                 + " 分钟内有效，过期或离开本页后不再显示。";
             PaintRegisteredParties();
             PaintProxies();
+            PaintHook();
         }
         finally { _loading = false; }
         PaintPass();
+    }
+
+    void PaintHook()
+    {
+        var (url, secretSet) = LiantiaoStore.Webhook();
+        HookUrl.Text = url;
+        HookSecret.Password = "";
+        HookState.Text = secretSet
+            ? "已保存签名密钥。地址框留空并保存会清掉地址；密钥框留空则保留原密钥。"
+            : "尚未配置签名密钥。密钥框留空表示不改已保存的密钥。";
+    }
+
+    void SaveHook_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (!LiantiaoStore.SaveWebhook(HookUrl.Text, HookSecret.Password, true, out string error))
+            {
+                Hint(string.IsNullOrWhiteSpace(error) ? "通知设置没有写入。" : error);
+                return;
+            }
+            HookSecret.Password = "";
+            PaintHook();
+            Hint("完成通知已保存。");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("联调", ex);
+            Hint("通知设置没有写入。");
+        }
+    }
+
+    void ClearHook_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            LiantiaoStore.ClearWebhook();
+            HookUrl.Text = "";
+            HookSecret.Password = "";
+            PaintHook();
+            Hint("完成通知已清除。");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("联调", ex);
+            Hint("通知设置没有清除。");
+        }
     }
 
     void ApplyMasterVisual(bool on)
@@ -1259,6 +1307,19 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         string sk = status.Equals("DONE", StringComparison.OrdinalIgnoreCase) || status.Equals("OK", StringComparison.OrdinalIgnoreCase) ? "ok"
             : status.Equals("FAILED", StringComparison.OrdinalIgnoreCase) || status.Equals("FAIL", StringComparison.OrdinalIgnoreCase) ? "fail" : "q";
         stats.Children.Add(Chip("STATUS=" + status, sk));
+        if (!t.IsSelfcheck)
+        {
+            string accept = string.IsNullOrWhiteSpace(t.AcceptanceStatus) ? "PENDING" : t.AcceptanceStatus.Trim();
+            string ak = accept == "PASSED" ? "ok" : accept == "REJECTED" ? "fail" : "q";
+            string al = accept switch
+            {
+                "PASSED" => "验收通过",
+                "REJECTED" => "验收未通过",
+                "NEEDS_APPROVAL" => "待批准",
+                _ => "待验收",
+            };
+            stats.Children.Add(Chip(al, ak));
+        }
         sp.Children.Add(stats);
         return sp;
     }
@@ -1375,7 +1436,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         string inner = string.Join(" · ", new[]
         {
             Bit("queued", "排队"), Bit("running", "执行中"), Bit("done", "完成"),
-            Bit("failed", "失败"), Bit("interrupted", "中断"),
+            Bit("failed", "失败"), Bit("blocked", "阻塞"), Bit("interrupted", "中断"),
         });
         return real.Count.ToString(CultureInfo.InvariantCulture) + " 个 · " + inner;
     }
@@ -1528,6 +1589,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         "running" => "run",
         "done" => "ok",
         "failed" => "fail",
+        "blocked" => "fail",
         "interrupted" => "int",
         _ => "q",
     };

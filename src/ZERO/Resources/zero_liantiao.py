@@ -46,6 +46,7 @@ TOOLS = (
     "liantiao_bind", "liantiao_probe_ack", "liantiao_confirm",
     "liantiao_dispatch", "liantiao_status", "liantiao_result",
     "liantiao_wait", "liantiao_close", "liantiao_progress", "liantiao_submit",
+    "liantiao_review",
 )
 _WAIT_CAP = 100
 _WAIT_POLL = 2.0
@@ -63,6 +64,7 @@ _RULES = (
     "不在会话内的请求不得派活、不得取结果；执行方交回必须带任务编号和会话编号；"
     "关闭会话只允许本机界面和该会话里已经绑定的派单方，其他会话的参与方、执行方和未绑定的调用方一律拒绝并记入拒收；"
     "紧急停止和关闭联调总开关会中断全部进行中的会话。"
+    "执行结束不等于验收通过；派单方用 liantiao_review 记录 PASSED、REJECTED 或 NEEDS_APPROVAL。"
 )
 _DOCS = {
     "liantiao_bind": "用用户在本次对话里亲口说出的协调码绑定该码所属的会话，并提供回调地址做接收能力探测。每个协调码只属于一个会话，一次有效。新的协调流程不会顶掉其他会话。错误信息不会回显协调码。不能用本工具新建协调流程、自取协调码，或在已有会话上换码。",
@@ -74,7 +76,8 @@ _DOCS = {
     "liantiao_wait": "等到本会话里自己的任务结束或超时后返回。timeout_sec 默认 60，上限 100（MCP 请求超时约 120 秒）。每 2 秒查一次，不占调度名额。其他会话的任务等不到。",
     "liantiao_close": "关闭本会话。只允许本机界面，以及该会话里已经绑定的派单方。其他会话的参与方、执行方和未绑定的调用方会被拒绝，并写入拒收记录。未完成任务标为中断。不影响其他会话。",
     "liantiao_progress": "执行方汇报进度。必须同时带会话编号和任务编号，对不上会被拒收。执行方不能关闭会话。",
-    "liantiao_submit": "执行方交回结果。必须同时带会话编号和任务编号。status 只能是 DONE、FAILED 或 BLOCKED。执行方不能关闭会话。",
+    "liantiao_submit": "执行方交回结果。必须同时带会话编号和任务编号。status 只能是 DONE、FAILED 或 BLOCKED。执行方不能关闭会话。交回只表示执行结束，不表示验收通过。",
+    "liantiao_review": "派单方记录验收结论。decision 只能是 PASSED、REJECTED 或 NEEDS_APPROVAL。任务必须已经结束。这不会改执行状态，也不会自动再派一个修复任务。",
 }
 # 业务层有的拒绝用中文原因当 code。工具边界收成稳定错误码，message 仍是给人看的原因。
 _STABLE = {
@@ -88,6 +91,8 @@ _STABLE = {
     "进度为空": "BAD_ARGUMENT",
     "缺少 STATUS": "BAD_ARGUMENT",
     "STATUS 无效": "STATUS_INVALID",
+    "验收结论无效": "REVIEW_INVALID",
+    "会话任务已达上限": "TASK_LIMIT",
     "自检任务不能当正式结果取走": "SELFCHECK_NOT_RESULT",
     "非本任务派单方": "NOT_TASK_OWNER",
     "紧急停止": "EMERGENCY_STOP",
@@ -127,6 +132,8 @@ _HINTS = {
     "WORKDIR_DENIED": ["把 workdir 改到联调工作根目录之内"],
     "BAD_ARGUMENT": ["按工具说明补全参数后重试"],
     "STATUS_INVALID": ["status 只能是 DONE、FAILED 或 BLOCKED"],
+    "REVIEW_INVALID": ["decision 只能是 PASSED、REJECTED 或 NEEDS_APPROVAL"],
+    "TASK_LIMIT": ["这个会话的任务数已到上限。先结束会话，或让用户调高 liantiao.max_tasks"],
     "TIMEOUT": ["用 liantiao_status 查看当前进度，需要的话再调用 liantiao_wait"],
     "CANCELLED": ["先用 liantiao_status 确认状态，不要假定任务已完成"],
     "CHECK_MISSING": ["这个会话没有可取回的自检结果"],
@@ -155,7 +162,7 @@ def register(mcp, ns: dict) -> list:
         return []
     for fn in (liantiao_status, liantiao_wait):
         mcp.tool(annotations=ro)(_with_rules(fn))
-    for fn in (liantiao_bind, liantiao_probe_ack, liantiao_confirm, liantiao_result, liantiao_close, liantiao_progress):
+    for fn in (liantiao_bind, liantiao_probe_ack, liantiao_confirm, liantiao_result, liantiao_close, liantiao_progress, liantiao_review):
         mcp.tool(annotations=note)(_with_rules(fn))
     for fn in (liantiao_dispatch, liantiao_submit):
         mcp.tool(annotations=rw)(_with_rules(fn))
@@ -430,7 +437,7 @@ def liantiao_wait(session_id: str, task_id: str, timeout_sec: int = 60) -> str:
         last = _take_status(_caller(), session_id, task_id)
         _fail(last)
         state = str(last.get("state") or "")
-        if state in ("done", "failed", "interrupted"):
+        if state in ("done", "failed", "blocked", "interrupted"):
             body = _task_fields(last)
             body.update({"ok": True, "ready": True, "timed_out": False, "message": "任务已结束"})
             return _dump(body)
@@ -490,6 +497,19 @@ def liantiao_submit(session_id: str, task_id: str, report: str, changed_files: s
     })
 
 
+def liantiao_review(session_id: str, task_id: str, decision: str, note: str = "") -> str:
+    """派单方记录验收。不改变执行状态，也不自动派修复任务。"""
+    got = review_result(_caller(), session_id, task_id, decision, note)
+    _fail(got)
+    return _dump({
+        "ok": True,
+        "session_id": str(session_id or "").strip(),
+        "task_id": got.get("task_id") or str(task_id or "").strip(),
+        "acceptance_status": got.get("acceptance_status") or "",
+        "message": "已记录验收结论。执行状态没有改变。",
+    })
+
+
 def sweep(log=None):
     """执行库里的意图：确认或拒绝放行、探测超时、到期、总开关关闭、紧急停止、界面关闭收尾、延长。
 
@@ -513,6 +533,9 @@ def _bounds(key: str) -> tuple[int, int]:
         "liantiao.passcode_minutes": _PASSCODE_MINUTES,
         "clients.online_minutes": _ONLINE_MINUTES,
         "clients.auto_refresh_seconds": _REFRESH_SECONDS,
+        "liantiao.max_tasks": (1, 200),
+        "liantiao.event_ttl_seconds": (60, 86400),
+        "liantiao.event_attempts": (1, 8),
     }[key]
 
 
@@ -1908,7 +1931,7 @@ def _inside(child: Path, root: Path) -> bool:
 def _phase(state: str) -> str:
     return {
         "queued": "排队", "running": "执行中", "done": "完成",
-        "failed": "失败", "interrupted": "中断",
+        "failed": "失败", "blocked": "阻塞", "interrupted": "中断",
     }.get(state, state)
 
 
@@ -2033,7 +2056,12 @@ def _prompt_text(tid: str, sid: str, title: str, prompt: str, acceptance: str) -
     return (
         f"任务编号：{tid}\n"
         f"会话编号：{sid}\n"
-        "交回规则：汇报进度和交回结果时必须同时带上任务编号和会话编号，对不上会被拒收。\n"
+        "交回规则：你是这个任务的执行方。只在当前工作目录里干活，不要关闭会话，不要新建或猜测协调码。\n"
+        "过程中调用 ZERO 的 MCP 工具 liantiao_progress(session_id, task_id, text) 汇报进度。\n"
+        "结束时必须调用 liantiao_submit(session_id, task_id, report, changed_files, status)。\n"
+        "status 只能是 DONE、FAILED 或 BLOCKED。交回只表示执行结束，不表示验收通过。\n"
+        "汇报进度和交回结果时必须同时带上任务编号和会话编号，对不上会被拒收。\n"
+        f"本任务 session_id={sid} task_id={tid}。\n"
         f"汇报文件名：{tid}.md\n"
         "\n"
         f"# {title}\n\n"
@@ -2640,7 +2668,7 @@ def _terminal_locked(gov: str, row, state: str, note: str, exit_code, cost, dura
         changed = c.execute("SELECT changes()").fetchone()[0] == 1
     if not changed:
         return False
-    if state == "failed":
+    if state in ("failed", "blocked"):
         try:
             with G.tx(gov) as c:
                 c.execute(
@@ -2655,7 +2683,32 @@ def _terminal_locked(gov: str, row, state: str, note: str, exit_code, cost, dura
     _gov_note(tid, _phase(state), note)
     _gov_finish(tid, note, state != "done")
     _maybe_push(gov, str(row["session_id"] or ""), tid, state, str(row["status"] or ""))
+    _emit_terminal(gov, tid)
     return True
+
+
+def _emit_terminal(gov: str, tid: str) -> None:
+    try:
+        import zero_events as ZE
+        ZE.on_terminal(gov, tid)
+    except Exception:
+        _log(None, "联调事件入队失败")
+
+
+def _emit_started(gov: str, tid: str) -> None:
+    try:
+        import zero_events as ZE
+        ZE.on_started(gov, tid)
+    except Exception:
+        _log(None, "联调事件入队失败")
+
+
+def _emit_progress(gov: str, tid: str, text: str) -> None:
+    try:
+        import zero_events as ZE
+        ZE.on_progress(gov, tid, text)
+    except Exception:
+        _log(None, "联调事件入队失败")
 
 
 def _mark_running(gov: str, row, wt: Path, branch: str, out_path: Path, pid: int, started: float) -> None:
@@ -2715,6 +2768,7 @@ def _launch_locked(tid: str, force: bool) -> None:
         return
     _RUNS[tid] = {"proc": proc, "job": job, "fh": fh, "out": str(out_path), "started": started, "fmt": fmt}
     _gov_note(tid, "执行中", "已启动")
+    _emit_started(gov, tid)
     threading.Thread(target=_run_task, args=(tid,), name=f"liantiao-{tid}", daemon=True).start()
 
 
@@ -2751,9 +2805,12 @@ def _finalize(tid: str, code) -> None:
             state, note = "interrupted", "会话结束，任务中断"
         else:
             status = str(row["status"] or "").strip().upper()
-            if status:
-                state = "done" if status == "DONE" else "failed"
-                note = f"已交回 STATUS={status}"
+            if status == "DONE":
+                state, note = "done", "已交回 STATUS=DONE"
+            elif status == "BLOCKED":
+                state, note = "blocked", "已交回 STATUS=BLOCKED"
+            elif status:
+                state, note = "failed", f"已交回 STATUS={status}"
             elif code == 0:
                 state, note = "failed", "未交回结果"
             else:
@@ -2902,6 +2959,7 @@ def _create_task(sid: str, title: str, prompt: str, workdir: str, acceptance: st
         _gov_note(tid, "失败", reason or "执行方不可用")
         _gov_finish(tid, reason or "执行方不可用", True)
         _maybe_push(gov, sid, tid, "failed", "FAILED")
+        _emit_terminal(gov, tid)
     else:
         _gov_note(tid, "排队", "已入队")
         if selfcheck:
@@ -2958,6 +3016,15 @@ def dispatch(actor, sid, title, prompt, workdir, acceptance, executor: str = "")
             reason = "工作目录不在工作根目录内"
         reject(actor, "dispatch", reason, workdir[:300])
         return _fail_call(reason, workdir[:300])
+    cap = _as_int(G.get_policy(gov).get("liantiao.max_tasks", G.DEFAULTS.get("liantiao.max_tasks")), "liantiao.max_tasks")
+    with G.ro(gov) as c:
+        existing = c.execute(
+            "SELECT COUNT(*) AS n FROM liantiao_tasks WHERE session_id=? AND is_selfcheck=0",
+            (sid,),
+        ).fetchone()["n"]
+    if int(existing or 0) >= cap:
+        reject(actor, "dispatch", "会话任务已达上限", sid)
+        return _fail_call("会话任务已达上限", sid)
     ready, why, fix = _executor_ready(gov, canon)
     if not ready:
         return _create_task(
@@ -3050,6 +3117,7 @@ def report_progress(actor, sid, task_id, text) -> dict:
                 (progress, task_id),
             )
         _gov_note(task_id, "执行中", note[:500])
+        _emit_progress(gov, task_id, note[:500])
     return {"ok": True, "id": task_id, "state": "running", "code": "", "detail": ""}
 
 
@@ -3080,6 +3148,24 @@ def submit_result(actor, sid, task_id, report, changed_files, status) -> dict:
             )
         _gov_note(task_id, "执行中", f"交回 STATUS={status_u}")
     return {"ok": True, "id": task_id, "state": "running", "status": status_u, "code": "", "detail": ""}
+
+
+def review_result(actor, sid, task_id, decision, note: str = "") -> dict:
+    """派单方写下验收结论。执行状态保持原样，不自动创建修复任务。"""
+    actor = _norm_actor(actor)
+    sid = str(sid or "").strip()
+    task_id = str(task_id or "").strip()
+    try:
+        import zero_events as ZE
+        got = ZE.record_review(_gov() or "", actor, sid, task_id, decision, note)
+    except Exception:
+        return _fail_call("验收结论无效", task_id)
+    if not got.get("ok"):
+        reason = str(got.get("reason") or "验收结论无效")
+        reject(actor, "review_result", reason, task_id)
+        return _fail_call(reason, task_id)
+    _audit("liantiao_review", task_id, str(got.get("acceptance_status") or ""), True, sid)
+    return {"ok": True, "task_id": task_id, "acceptance_status": got.get("acceptance_status") or "", "code": "", "detail": ""}
 
 
 def _view(row) -> dict:
@@ -3113,11 +3199,12 @@ def _view(row) -> dict:
         "finished_at": row["finished_at"],
         "fail_reason": _cell(row, "fail_reason"),
         "fail_fix": _cell(row, "fail_fix"),
+        "acceptance_status": str(_cell(row, "acceptance_status") or "PENDING"),
     }
 
 
 def _summary(rows) -> dict:
-    counts = {"queued": 0, "running": 0, "done": 0, "failed": 0, "interrupted": 0}
+    counts = {"queued": 0, "running": 0, "done": 0, "failed": 0, "blocked": 0, "interrupted": 0}
     for row in rows:
         if int(row["is_selfcheck"] or 0):
             continue
@@ -3182,7 +3269,7 @@ def get_result(actor, sid, task_id) -> dict:
     if int(row["is_selfcheck"] or 0):
         reject(actor, "get_result", "自检任务不能当正式结果取走", task_id)
         return _fail_call("自检任务不能当正式结果取走", task_id)
-    ready = row["state"] in ("done", "failed", "interrupted")
+    ready = row["state"] in ("done", "failed", "blocked", "interrupted")
     return {"ok": True, "ready": ready, "code": "", "detail": "", **_view(row)}
 
 
@@ -3201,7 +3288,7 @@ def fetch_selfcheck(actor, sid) -> dict:
     if not row:
         reject(actor, "fetch_selfcheck", "任务不存在", sid)
         return _fail_call("任务不存在", sid)
-    if row["state"] not in ("done", "failed", "interrupted"):
+    if row["state"] not in ("done", "failed", "blocked", "interrupted"):
         return {
             "ok": False, "ready": False, "code": "NOT_READY", "reason": "自检任务尚未完成",
             "detail": row["state"], "id": row["id"], "released": False,
@@ -3249,7 +3336,7 @@ def _engine_mini(session_id: str) -> dict:
     row = _fetch(gov, tid)
     while time.monotonic() < deadline:
         row = _fetch(gov, tid)
-        if row and row["state"] in ("done", "failed", "interrupted"):
+        if row and row["state"] in ("done", "failed", "blocked", "interrupted"):
             break
         time.sleep(0.05)
     else:
@@ -3263,7 +3350,7 @@ def _engine_mini(session_id: str) -> dict:
                 _terminal_locked(gov, fresh, "failed", "自检超时", None, None, 0.0)
         for _ in range(40):
             row = _fetch(gov, tid)
-            if row and row["state"] in ("done", "failed", "interrupted"):
+            if row and row["state"] in ("done", "failed", "blocked", "interrupted"):
                 break
             time.sleep(0.05)
     row = _fetch(gov, tid)

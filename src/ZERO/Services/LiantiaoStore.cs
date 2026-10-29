@@ -95,7 +95,8 @@ public sealed record LiantiaoTask(
     double FinishedAt,
     long Revision,
     string FailReason,
-    string FailFix)
+    string FailFix,
+    string AcceptanceStatus)
 {
     public string StateLabel => LiantiaoStore.TaskStateText(State);
     public bool CountsInSummary => !IsSelfcheck;
@@ -259,6 +260,7 @@ public static class LiantiaoStore
         "running" => "执行中",
         "done" => "完成",
         "failed" => "失败",
+        "blocked" => "阻塞",
         "interrupted" => "中断",
         _ => state ?? "",
     };
@@ -396,7 +398,7 @@ public static class LiantiaoStore
         "SELECT t.id, t.session_id, t.gov_task_id, t.title, t.prompt, t.workdir, t.acceptance, t.worktree, t.branch," +
         " t.state, t.is_selfcheck, t.dispatcher_key, t.executor, t.pid, t.exit_code, t.duration_sec, t.cost_usd, t.report," +
         " t.changed_files_json, t.status, t.output_path, t.progress_json, t.created_at, t.started_at, t.finished_at, t.revision," +
-        " s.dispatcher, s.dispatcher_display, s.conn_tag, t.fail_reason, t.fail_fix" +
+        " s.dispatcher, s.dispatcher_display, s.conn_tag, t.fail_reason, t.fail_fix, t.acceptance_status" +
         " FROM liantiao_tasks t LEFT JOIN liantiao_sessions s ON s.id=t.session_id";
 
     static LiantiaoTask ReadTask(SqliteDataReader r)
@@ -407,7 +409,8 @@ public static class LiantiaoStore
             S(r, 9), L(r, 10) != 0, S(r, 11), S(r, 26), S(r, 27), S(r, 28), S(r, 12),
             NLong(r, 13), NInt(r, 14), NDouble(r, 15), NDouble(r, 16), S(r, 17),
             ParseFiles(S(r, 18)), S(r, 19), output, OutputTail(output), ParseProgress(S(r, 21)),
-            D(r, 22), D(r, 23), D(r, 24), L(r, 25), S(r, 29), S(r, 30));
+            D(r, 22), D(r, 23), D(r, 24), L(r, 25), S(r, 29), S(r, 30),
+            string.IsNullOrWhiteSpace(S(r, 31)) ? "PENDING" : S(r, 31));
     }
 
     static List<string> ParseFiles(string json)
@@ -849,6 +852,86 @@ public static class LiantiaoStore
     }
 
     static string Hex(byte[] data) => Convert.ToHexString(data).ToLowerInvariant();
+
+    /// <summary>Grok Automation Webhook。只返回地址和是否已配置密钥，不返回密钥本身。</summary>
+    public static (string Url, bool SecretSet) Webhook()
+    {
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT url, secret FROM liantiao_webhook WHERE id=1";
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return ("", false);
+        string url = r.IsDBNull(0) ? "" : r.GetString(0);
+        string secret = r.IsDBNull(1) ? "" : r.GetString(1);
+        return (url.Trim(), secret.Trim().Length >= 16);
+    }
+
+    /// <summary>保存通知地址。secret 为空且 keepSecret 时保留原密钥。失败原因不含密钥。</summary>
+    public static bool SaveWebhook(string? url, string? secret, bool keepSecret, out string error)
+    {
+        error = "";
+        string urlText = (url ?? "").Trim();
+        string secretText = (secret ?? "").Trim();
+        if (urlText.Length > 0 && !WebhookUrlOk(urlText))
+        {
+            error = "通知地址必须是 https，并且不能是本机或内网地址";
+            return false;
+        }
+        if (secretText.Length > 0 && secretText.Length < 16)
+        {
+            error = "签名密钥太短";
+            return false;
+        }
+        using var c = Open();
+        string stored = secretText;
+        if (stored.Length == 0 && keepSecret)
+        {
+            using var read = c.CreateCommand();
+            read.CommandText = "SELECT secret FROM liantiao_webhook WHERE id=1";
+            stored = read.ExecuteScalar() as string ?? "";
+        }
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "INSERT INTO liantiao_webhook(id, url, secret, updated_at) VALUES(1,$u,$s,$t)" +
+            " ON CONFLICT(id) DO UPDATE SET url=excluded.url, secret=excluded.secret, updated_at=excluded.updated_at";
+        cmd.Parameters.AddWithValue("$u", urlText);
+        cmd.Parameters.AddWithValue("$s", stored);
+        cmd.Parameters.AddWithValue("$t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0);
+        cmd.ExecuteNonQuery();
+        return true;
+    }
+
+    public static void ClearWebhook()
+    {
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "INSERT INTO liantiao_webhook(id, url, secret, updated_at) VALUES(1,'','',$t)" +
+            " ON CONFLICT(id) DO UPDATE SET url='', secret='', updated_at=excluded.updated_at";
+        cmd.Parameters.AddWithValue("$t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0);
+        cmd.ExecuteNonQuery();
+    }
+
+    static bool WebhookUrlOk(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+        if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
+        string host = uri.Host.Trim().Trim('[', ']');
+        if (host.Length == 0) return false;
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase)) return false;
+        if (System.Net.IPAddress.TryParse(host, out var ip))
+        {
+            if (System.Net.IPAddress.IsLoopback(ip)) return false;
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                byte[] b = ip.GetAddressBytes();
+                if (b[0] == 10 || b[0] == 127) return false;
+                if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return false;
+                if (b[0] == 192 && b[1] == 168) return false;
+                if (b[0] == 169 && b[1] == 254) return false;
+            }
+        }
+        return true;
+    }
 
     static SqliteConnection Open()
     {

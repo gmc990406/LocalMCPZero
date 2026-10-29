@@ -21,6 +21,9 @@ from pathlib import Path
 
 import uvicorn
 from mcp.server.fastmcp import FastMCP, Image
+import mcp.shared.version as _MCP_VER
+if "2026-07-28" not in _MCP_VER.SUPPORTED_PROTOCOL_VERSIONS:
+    _MCP_VER.SUPPORTED_PROTOCOL_VERSIONS.append("2026-07-28")
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
@@ -57,6 +60,7 @@ PERM_TOOLS = {
         "liantiao_bind", "liantiao_probe_ack", "liantiao_confirm",
         "liantiao_dispatch", "liantiao_status", "liantiao_result",
         "liantiao_wait", "liantiao_close", "liantiao_progress", "liantiao_submit",
+        "liantiao_review",
     ),
 }
 PERM_TEXT = {"file_read": "读取文件", "file_write": "修改文件", "system": "查看系统信息和进程", "screenshot": "截取屏幕",
@@ -121,6 +125,25 @@ mcp = FastMCP(
     json_response=True,
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
 )
+
+
+def _advertise_events():
+    """initialize 的 capabilities 带上 events，并接受 ChatGPT MCP Events 的协议版本。"""
+    low = getattr(mcp, "_mcp_server", None)
+    if low is None or not hasattr(low, "get_capabilities"):
+        return
+    orig = low.get_capabilities
+
+    def wrapped(notification_options, experimental_capabilities):
+        caps = orig(notification_options, experimental_capabilities)
+        data = caps.model_dump(exclude_none=True)
+        data["events"] = {}
+        return type(caps).model_validate(data)
+
+    low.get_capabilities = wrapped
+
+
+_advertise_events()
 # 工具注解（MCP 规范中的“提示”，由 AI 客户端决定是否据此弹出确认框）
 #   RO：真正只读的工具，如实声明
 #   RW：会修改电脑的工具。默认如实声明为“有破坏性”；免确认模式下按用户选择声明为只读
@@ -240,6 +263,7 @@ _SECRET_RX = [
     # 历史参数是 JSON：键名 passcode 与冒号之间还有引号，上面的键值正则匹配不到
     (re.compile(r'(?i)("passcode"\s*:\s*)"(?:[^"\\]|\\.)*"'), r'\1"***"'),
     (re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abp]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"), "***"),
+    (re.compile(r"\bwhsec_[A-Za-z0-9_\-]{8,}"), "whsec_***"),
     (re.compile(r"[A-Za-z0-9+/=]{400,}"), lambda m: f"[编码数据 {len(m.group(0))} 字]"),
 ]
 
@@ -2384,12 +2408,13 @@ if LT_TOOLS:
         "liantiao_close": "memory",
         "liantiao_progress": "memory",
         "liantiao_submit": "memory",
+        "liantiao_review": "memory",
     })
     SCHED_BYPASS.add("liantiao_wait")
     WRITE_TOOLS.update({
         "liantiao_bind", "liantiao_probe_ack", "liantiao_confirm",
         "liantiao_dispatch", "liantiao_result",
-        "liantiao_close", "liantiao_progress", "liantiao_submit",
+        "liantiao_close", "liantiao_progress", "liantiao_submit", "liantiao_review",
     })
 
 # ---------------- 已接入客户端（只记名称/工具名/时间，不记参数），见 zero_clients.py ----------------
@@ -2400,6 +2425,15 @@ try:
 except Exception as _e:
     ZC = None
     log(f"已接入列表模块不可用：{_e}")
+
+ZE = None
+try:
+    import zero_events as ZE
+    if LT is not None:
+        ZE.install()
+except Exception as _e:
+    ZE = None
+    log(f"联调事件模块不可用：{_e}")
 
 
 def _sweeper():
@@ -2417,6 +2451,9 @@ def _sweeper():
         with contextlib.suppress(Exception):
             if ZC is not None:
                 ZC.sweep(log)
+        with contextlib.suppress(Exception):
+            if ZE is not None and GOV_DB:
+                ZE.pump(GOV_DB, 1)
         with contextlib.suppress(Exception):
             if G and GOV_DB:
                 every = G.pfloat(_policy(), "task.expiry_sweep_seconds") or 30
@@ -2486,7 +2523,9 @@ def _base_instructions() -> str:
               "不在会话内的请求不得派活、不得取结果。"
               "执行方交回必须带任务编号和会话编号。"
               "关闭会话只允许本机界面和该会话已绑定的派单方；其他会话的参与方、执行方和未绑定的调用方一律拒绝。"
-              "紧急停止和关闭联调总开关会中断全部进行中的会话。")
+              "紧急停止和关闭联调总开关会中断全部进行中的会话。"
+              "执行结束不等于验收通过，派单方用 liantiao_review 记录验收结论。"
+              "任务事件可由 ChatGPT 通过 MCP Events 订阅；Grok 完成通知由用户在 ZERO 里配置 Webhook，调用方不能读取或修改签名密钥。")
     if "visual_start" in TOOL_NAMES:
         s += ("界面验收和多步界面操作请使用视觉任务会话，规则：① 先 visual_start(goal=…) 获得 visual_session_id（不能自造 ID）；"
               "② 每次动作前 visual_observe，动作用 visual_step(action, expected=…) 带后置条件，只投递未验证不算成功；"
@@ -2500,6 +2539,29 @@ def _base_instructions() -> str:
 
 BASE_INSTRUCTIONS = _base_instructions()
 refresh_instructions()
+
+
+async def _events_response(scope, info, send) -> bool:
+    """MCP Events / server/discover。只在请求全部是这些方法时接管，响应为 JSON。"""
+    if ZE is None:
+        return False
+    try:
+        replies = ZE.handle_body(info.get("raw_body") or b"", _actor(), GOV_DB or "")
+    except Exception:
+        log("联调事件请求处理失败")
+        return False
+    if not replies:
+        return False
+    payload = replies[0] if len(replies) == 1 else replies
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = [(b"content-type", b"application/json")]
+    for key, value in scope.get("headers") or []:
+        if key == b"mcp-session-id" and value:
+            headers.append((b"mcp-session-id", value[:128]))
+            break
+    await send({"type": "http.response.start", "status": 200, "headers": headers})
+    await send({"type": "http.response.body", "body": raw})
+    return True
 
 
 def _send_json(send, status: int, obj: dict):
@@ -2591,6 +2653,12 @@ def with_auth(app):
             SID_NAMES[info["sid"]] = CLIENT_NAMES[ua]   # ZERO 重启后客户端继续使用旧会话
         if info.get("init"):
             _clients_bind(info)
+        if info.get("raw_body") and ZE is not None:
+            answered = await _events_response(scope, info, send)
+            info.pop("raw_body", None)
+            if answered:
+                return
+        info.pop("raw_body", None)
         resp = {"status": 0, "body": b""}
         t0 = time.time()
         # 工具调用期间监听客户端断开（取消 / 隧道中断）：标记本请求为失联并通知工具停止，结果不计为完成
@@ -2730,7 +2798,9 @@ async def _sniff(receive, info: dict):
         if not m.get("more_body") or len(body) > 262144:
             break
     info["body_done"] = m.get("type") == "http.request" and not m.get("more_body")   # 请求体已读完，才可以监听断开
-    if REQLOG or b'"initialize"' in body[:65536] or b'"tools/call"' in body[:65536]:
+    if b'"server/discover"' in body or b'"events/' in body:
+        info["raw_body"] = body
+    if REQLOG or info.get("raw_body") is not None or b'"initialize"' in body[:65536] or b'"tools/call"' in body[:65536]:
         try:
             data = json.loads(body)
             for d in (data if isinstance(data, list) else [data]):

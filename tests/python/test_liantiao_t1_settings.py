@@ -85,16 +85,22 @@ def _checkpoint(path: str):
 def test_schema_v3_defaults_and_wiring():
     doc = json.loads((RES / "zero_schema.json").read_text(encoding="utf-8"))
     gov = doc["governance"]
-    assert gov["version"] == 4
+    assert gov["version"] == 5
     v3 = next(s for s in gov["steps"] if int(s["v"]) == 3)
     sql = "\n".join(v3["sql"])
     for name in TABLES:
         assert f"CREATE TABLE IF NOT EXISTS {name}(" in sql
         assert "CREATE INDEX IF NOT EXISTS" in sql
-    v4 = gov["steps"][-1]
+    v4 = next(s for s in gov["steps"] if int(s["v"]) == 4)
     assert v4["v"] == 4
     v4sql = "\n".join(v4["sql"])
     assert "session_id" in v4sql and "liantiao_parties" in v4sql and "liantiao_executors" in v4sql
+    v5 = gov["steps"][-1]
+    assert v5["v"] == 5
+    v5sql = "\n".join(v5["sql"])
+    assert "acceptance_status" in v5sql and "task_reviews" in v5sql
+    assert "mcp_event_subscriptions" in v5sql and "mcp_event_outbox" in v5sql
+    assert "liantiao_webhook" in v5sql
     defaults = doc["policy_defaults"]
     assert defaults["liantiao.enabled"] == "0"
     assert defaults["liantiao.dispatcher"] == "grok_bot"
@@ -105,6 +111,10 @@ def test_schema_v3_defaults_and_wiring():
     assert defaults["liantiao.workroot"] == ""
     assert defaults["liantiao.grok_exe"] == r"C:\Users\Administrator\.grok\bin\grok.exe"
     assert defaults["liantiao.proxy"] == ""
+    assert defaults["liantiao.max_tasks"] == "50"
+    assert defaults["liantiao.event_ttl_seconds"] == "3600"
+    assert defaults["liantiao.event_attempts"] == "5"
+    assert "whsec_" not in json.dumps(defaults)
     assert defaults["clients.online_minutes"] == "5"
     assert defaults["clients.auto_refresh_seconds"] == "0"
     assert [s["v"] for s in gov["steps"][:2]] == [1, 2]
@@ -114,6 +124,8 @@ def test_schema_v3_defaults_and_wiring():
     assert "LT.register(mcp, globals())" in server
     assert "LT.sweep(log)" in server
     assert "联调模块不可用" in server
+    assert "import zero_events as ZE" in server
+    assert "2026-07-28" in server
     csproj = (ROOT / "src" / "ZERO" / "ZERO.csproj").read_text(encoding="utf-8")
     setup = (ROOT / "src" / "ZERO" / "Services" / "EnvironmentSetup.cs").read_text(encoding="utf-8")
     assert 'LogicalName="zero_liantiao.py"' in csproj
@@ -219,8 +231,8 @@ def test_migrate_v2_to_v3_keeps_rows_and_repeats(tmp_path):
         c.execute("INSERT INTO visual_sessions(id, created_at, updated_at) VALUES('vs-keep',1,1)")
     c.close()
     logs = []
-    assert G.migrate(str(db), "governance", logs.append) == 4
-    assert any("已升级到 v4" in m for m in logs)
+    assert G.migrate(str(db), "governance", logs.append) == 5
+    assert any("已升级到 v5" in m for m in logs)
     bak = db.with_name(db.name + ".bak-v2")
     assert bak.exists()
     names = {r[0] for r in _rows(str(db), "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -229,14 +241,14 @@ def test_migrate_v2_to_v3_keeps_rows_and_repeats(tmp_path):
     assert _rows(str(db), "SELECT value FROM settings WHERE key='ui.stop'")[0][0] == "0"
     assert _rows(str(db), "SELECT id FROM visual_sessions")[0][0] == "vs-keep"
     assert _rows(str(bak), "PRAGMA user_version")[0][0] == 2
-    assert G.migrate(str(db), "governance", logs.append) == 4
+    assert G.migrate(str(db), "governance", logs.append) == 5
     # 把版本号拨回 v2 再跑一遍：CREATE IF NOT EXISTS，已有行还在
     c = sqlite3.connect(db)
     with c:
         c.execute("PRAGMA user_version=2")
         c.execute("INSERT INTO liantiao_passcodes(salt, hash, created_at, expires_at) VALUES('ab','cd',1,2)")
     c.close()
-    assert G.migrate(str(db), "governance") == 4
+    assert G.migrate(str(db), "governance") == 5
     assert _rows(str(db), "SELECT COUNT(*) FROM liantiao_passcodes")[0][0] == 1
     assert _rows(str(db), "SELECT COUNT(*) FROM governance_tasks")[0][0] == 1
     cols = {r[1] for r in _rows(str(db), "PRAGMA table_info(liantiao_passcodes)")}
