@@ -35,6 +35,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
     int _sessionMinutes = 120;
     string _workroot = "";
     string? _pass;
+    string? _passSession;
     DateTime? _passExp;
     double _passTotalSec = 1;
     string? _boardSession;
@@ -255,9 +256,9 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
             DurValue.Text = FormatMinutes(_sessionMinutes);
             ShowRoot();
             SyncStepButtons();
-            PassNote.Text = "把协调码告诉网页端 AI 才能绑定会话，用一次即作废。协调码 "
+            PassNote.Text = "每点一次都新建一个会话，并生成只属于这个会话的协调码。新码不会顶掉其他会话，也不会换掉已有会话的码。把码告诉网页端 AI 才能绑定，用一次即作废。协调码 "
                 + s.PasscodeMinutes.ToString(CultureInfo.InvariantCulture)
-                + " 分钟内有效，过期后本页不再显示。";
+                + " 分钟内有效，过期或离开本页后不再显示。";
             PaintRegisteredParties();
             PaintProxies();
         }
@@ -282,7 +283,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         {
             bool ok = ZeroDialog.Show(Window.GetWindow(this), new DialogSpec(
                 "关闭联调？",
-                "关闭后所有联调工具一律拒绝调用，进行中的会话立即中断。",
+                "关闭后所有联调工具一律拒绝调用，全部进行中的会话立即中断。",
                 DialogKind.Danger, "关闭", "取消"));
             if (!ok)
             {
@@ -532,14 +533,15 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         RegenBtn.IsEnabled = false;
         try
         {
-            // 明文只留在本页字段里。切走、隐藏或过期后丢掉，不写日志。
-            var got = await Task.Run(LiantiaoStore.NewPasscode);
+            // 明文只留在本页字段里。切走、隐藏或过期后丢掉，不写日志。每次点击都是新会话。
+            var got = await Task.Run(LiantiaoStore.BeginCoordination);
             if (!IsLoaded || _tab != "settings" || !IsVisible) return;
             _pass = got.code;
+            _passSession = got.sessionId;
             _passExp = got.expires;
             _passTotalSec = Math.Max(1, (got.expires - DateTime.Now).TotalSeconds);
             PaintPass();
-            AppLog.Write("联调", "已生成新的协调码");
+            AppLog.Write("联调", "已为新会话生成协调码 " + got.sessionId);
             Hint("");
         }
         catch (Exception ex)
@@ -557,6 +559,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
     void ClearPasscode()
     {
         _pass = null;
+        _passSession = null;
         _passExp = null;
         if (Digit0 != null) PaintPass();
     }
@@ -564,7 +567,13 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
     void PaintPass()
     {
         bool show = _pass is { Length: 6 } && _passExp is DateTime exp && exp > DateTime.Now;
-        if (!show) { _pass = null; _passExp = null; }
+        if (!show) { _pass = null; _passSession = null; _passExp = null; }
+        if (PassFor != null)
+        {
+            PassFor.Text = show && !string.IsNullOrEmpty(_passSession)
+                ? "本码只属于新会话 " + _passSession + "。再点一次会另开一个会话，界面只保留这一张码。"
+                : "";
+        }
         for (int i = 0; i < _digits.Length; i++)
         {
             _digits[i].Text = show ? _pass![i].ToString() : "–";
@@ -1324,19 +1333,25 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
     void ReloadHead()
     {
         bool enabled = false;
-        LiantiaoSession? cur = null;
+        List<LiantiaoSession> lives = new();
         try
         {
             enabled = LiantiaoStore.Settings().Enabled;
-            cur = LiantiaoStore.CurrentSession();
+            lives = LiantiaoStore.LiveSessions();
         }
         catch (Exception ex) { AppLog.Error("联调", ex); }
+        var cur = lives.Count == 0 ? null : lives[0];
         string text;
         string kind;
         if (!enabled)
         {
-            text = cur?.State == "checking" ? "○ 联调已关闭 · 自检将中断" : "○ 联调已关闭";
+            text = lives.Any(s => s.State == "checking") ? "○ 联调已关闭 · 自检将中断" : "○ 联调已关闭";
             kind = "q";
+        }
+        else if (lives.Count > 1)
+        {
+            text = "● " + lives.Count.ToString(CultureInfo.InvariantCulture) + " 个进行中的会话";
+            kind = lives.Any(s => s.State == "active") ? "on" : "int";
         }
         else if (cur?.State == "active") { text = "● 联调已开启 · " + cur.Id; kind = "on"; }
         else if (cur?.State == "awaiting_bind") { text = "● 待绑定协调码 · " + cur.Id; kind = "int"; }

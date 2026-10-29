@@ -243,10 +243,22 @@ def test_two_parties_cannot_cross_read(tmp_path, monkeypatch):
     other = _actor("conversation", "full|zero:b", "乙")
     _arm(gov, owner, work, monkeypatch)
     sid, code_a = _bind_push(gov, owner)
+    issued = LT.issue_code(gov, sid)
+    assert issued is not None
+    code_b, _exp = issued
     UI.NS["_actor"] = lambda: dict(other)
-    sid_b, code_b = _bind_push(gov, other)
-    assert sid_b == sid
+    httpd, box = _probe_box()
     try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/probe"
+        opened = LT.bind_session(other, code_b, url)
+        assert opened.get("ok") and opened["id"] == sid
+        if opened.get("probe") != "push":
+            assert box.get("nonce"), "回调没有收到探测编号"
+            acked = LT.probe_ack(other, sid, box["nonce"])
+            assert acked.get("probe") == "push" and acked.get("released"), acked.get("code")
+        assert len(_rows(gov, "SELECT id FROM liantiao_sessions")) == 1
+        superseded = _rows(gov, "SELECT id FROM liantiao_passcodes WHERE used_by='superseded'")
+        assert superseded == []
         first = LT.dispatch(owner, sid, "甲的任务", "甲来做", str(work), "完成")
         second = LT.dispatch(other, sid, "乙的任务", "乙来做", str(work), "完成")
         assert first.get("ok") and second.get("ok")
@@ -260,6 +272,7 @@ def test_two_parties_cannot_cross_read(tmp_path, monkeypatch):
         assert outside.get("ok") is False and outside.get("reason") == "非本会话派单方"
         _no_plain(gov, code_a, code_b)
     finally:
+        _shutdown(httpd)
         _stop_runs()
 
 
@@ -357,3 +370,156 @@ def test_proxy_system_env_and_direct(monkeypatch, tmp_path):
     LT.set_executor_proxy(gov, "other", "custom", "10.1.1.1:9")
     assert LT.resolve_proxy(gov, "other") == "http://10.1.1.1:9"
     assert LT.executor_proxy(gov, "missing-tool")["proxy_mode"] == "system"
+
+
+def _queue(gov: str, sid: str, tid: str, key: str) -> None:
+    with G.tx(gov) as c:
+        c.execute(
+            "INSERT INTO liantiao_tasks(id, session_id, title, prompt, workdir, state, is_selfcheck,"
+            " dispatcher_key, executor, created_at) VALUES(?,?,?,?,?,'queued',0,?,?,?)",
+            (tid, sid, "待中断", "原文", "C:\\work", key, "grok_build", 1.0),
+        )
+
+
+def test_v3c_two_sessions_coexist(tmp_path, monkeypatch):
+    gov = _fresh(tmp_path)
+    work = tmp_path / "work"
+    first = _actor("chat", "full|openai:a", "甲")
+    second = _actor("conversation", "full|zero:b", "乙")
+    _arm(gov, first, work, monkeypatch)
+    sid_a, code_a = _bind_push(gov, first)
+    sid_b, code_b = _bind_push(gov, second)
+    try:
+        assert sid_a != sid_b
+        states = {row["id"]: row["state"] for row in _rows(gov, "SELECT id, state FROM liantiao_sessions")}
+        assert states[sid_a] == "active" and states[sid_b] == "active"
+        codes = _rows(gov, "SELECT session_id, used_by, used_at FROM liantiao_passcodes")
+        by_session = {row["session_id"]: row for row in codes}
+        assert sid_a in by_session and sid_b in by_session
+        assert (by_session[sid_a]["used_by"] or "") != "superseded"
+        assert (by_session[sid_b]["used_by"] or "") != "superseded"
+        assert by_session[sid_a]["used_at"] and by_session[sid_b]["used_at"]
+        reasons = {row["reason"] for row in _rows(gov, "SELECT reason FROM liantiao_rejections")}
+        assert "SESSION_BUSY" not in reasons
+        _no_plain(gov, code_a, code_b)
+    finally:
+        _stop_runs()
+
+
+def test_v3c_tasks_do_not_cross_sessions(tmp_path, monkeypatch):
+    gov = _fresh(tmp_path)
+    work = tmp_path / "work"
+    first = _actor("chat", "full|openai:a", "甲")
+    second = _actor("conversation", "full|zero:b", "乙")
+    _arm(gov, first, work, monkeypatch)
+    sid_a, code_a = _bind_push(gov, first)
+    sid_b, code_b = _bind_push(gov, second)
+    try:
+        task_a = LT.dispatch(first, sid_a, "甲的任务", "甲来做", str(work), "完成")
+        task_b = LT.dispatch(second, sid_b, "乙的任务", "乙来做", str(work), "完成")
+        assert task_a.get("ok") and task_a.get("id"), task_a.get("code")
+        assert task_b.get("ok") and task_b.get("id"), task_b.get("code")
+        listed = LT.get_status(second, sid_b)
+        assert listed.get("ok")
+        ids = [item["id"] for item in listed.get("tasks") or []]
+        assert task_b["id"] in ids and task_a["id"] not in ids
+        hidden = LT.get_status(second, sid_a)
+        assert hidden.get("ok") is False and hidden.get("reason") == "非本会话派单方"
+        stolen = LT.get_result(second, sid_a, task_a["id"])
+        assert stolen.get("ok") is False
+        moved = LT.get_result(second, sid_b, task_a["id"])
+        assert moved.get("ok") is False and moved.get("reason") == "会话编号不匹配"
+        denied = LT.dispatch(second, sid_a, "串到甲", "不行", str(work), "完成")
+        assert denied.get("ok") is False and denied.get("reason") == "非本会话派单方"
+        _no_plain(gov, code_a, code_b)
+    finally:
+        _stop_runs()
+
+
+def test_v3c_close_permission(tmp_path, monkeypatch):
+    gov = _fresh(tmp_path)
+    work = tmp_path / "work"
+    first = _actor("chat", "full|openai:a", "甲")
+    second = _actor("conversation", "full|zero:b", "乙")
+    executor = {
+        "type": "executor", "display": "执行方", "key": "full|exec:1",
+        "source": "executor", "client_name": "执行方", "client_version": "t3",
+    }
+    unbound = _actor("chat", "full|openai:c", "丙")
+    _arm(gov, first, work, monkeypatch)
+    sid_a, code_a = _bind_push(gov, first)
+    sid_b, code_b = _bind_push(gov, second)
+    _queue(gov, sid_b, "T-9002", second["key"])
+    try:
+        for actor, code, reason in (
+            (second, "CLOSE_OTHER_SESSION", "其他会话的参与方不能关闭本会话"),
+            (executor, "CLOSE_EXECUTOR", "执行方不能关闭会话"),
+            (unbound, "CLOSE_UNBOUND", "未绑定的调用方不能关闭会话"),
+        ):
+            denied = LT.close_session(actor, sid_a)
+            assert denied.get("ok") is False and denied.get("code") == code, denied.get("code")
+            assert denied.get("reason") == reason
+        rows = _rows(
+            gov,
+            "SELECT reason, detail FROM liantiao_rejections WHERE action='close_session'",
+        )
+        found = {row["reason"] for row in rows}
+        assert "其他会话的参与方不能关闭本会话" in found
+        assert "执行方不能关闭会话" in found
+        assert "未绑定的调用方不能关闭会话" in found
+        assert all(row["detail"] == sid_a for row in rows)
+        assert _one(gov, "SELECT state FROM liantiao_sessions WHERE id=?", (sid_a,))["state"] == "active"
+        assert _one(gov, "SELECT state FROM liantiao_tasks WHERE id='T-9002'")["state"] == "queued"
+        closed = LT.close_session(first, sid_a)
+        assert closed.get("ok") is True and closed.get("state") == "closed"
+        assert _one(gov, "SELECT state FROM liantiao_sessions WHERE id=?", (sid_a,))["state"] == "closed"
+        assert _one(gov, "SELECT state FROM liantiao_sessions WHERE id=?", (sid_b,))["state"] == "active"
+        assert _one(gov, "SELECT state FROM liantiao_tasks WHERE id='T-9002'")["state"] == "queued"
+        _no_plain(gov, code_a, code_b)
+    finally:
+        _stop_runs()
+
+
+def test_v3c_stop_and_switch_end_all(tmp_path, monkeypatch):
+    gov = _fresh(tmp_path)
+    work = tmp_path / "work"
+    first = _actor("chat", "full|openai:a", "甲")
+    second = _actor("conversation", "full|zero:b", "乙")
+    _arm(gov, first, work, monkeypatch)
+    sid_a, code_a = _bind_push(gov, first)
+    sid_b, code_b = _bind_push(gov, second)
+    _queue(gov, sid_a, "T-9101", first["key"])
+    _queue(gov, sid_b, "T-9102", second["key"])
+    try:
+        G.set_policy(gov, "ui.stop", "1")
+        assert LT.sweep() is None
+        stopped = {
+            row["id"]: row["close_reason"]
+            for row in _rows(gov, "SELECT id, state, close_reason FROM liantiao_sessions WHERE state='stopped'")
+        }
+        assert stopped.get(sid_a) == "紧急停止" and stopped.get(sid_b) == "紧急停止"
+        tasks = {row["id"]: row["state"] for row in _rows(gov, "SELECT id, state FROM liantiao_tasks")}
+        assert tasks["T-9101"] == "interrupted" and tasks["T-9102"] == "interrupted"
+
+        G.set_policy(gov, "ui.stop", "0")
+        G.set_policy(gov, "liantiao.enabled", "1")
+        third = _actor("chat", "full|openai:c", "丙")
+        fourth = _actor("conversation", "full|zero:d", "丁")
+        sid_c, code_c = _bind_push(gov, third)
+        sid_d, code_d = _bind_push(gov, fourth)
+        _queue(gov, sid_c, "T-9103", third["key"])
+        _queue(gov, sid_d, "T-9104", fourth["key"])
+        G.set_policy(gov, "liantiao.enabled", "0")
+        assert LT.sweep() is None
+        closed = {
+            row["id"]: row["close_reason"]
+            for row in _rows(gov, "SELECT id, state, close_reason FROM liantiao_sessions WHERE id IN (?,?)", (sid_c, sid_d))
+        }
+        assert closed[sid_c] == "联调已关闭" and closed[sid_d] == "联调已关闭"
+        assert _one(gov, "SELECT state FROM liantiao_sessions WHERE id=?", (sid_a,))["state"] == "stopped"
+        assert _one(gov, "SELECT state FROM liantiao_sessions WHERE id=?", (sid_b,))["state"] == "stopped"
+        later = {row["id"]: row["state"] for row in _rows(gov, "SELECT id, state FROM liantiao_tasks WHERE id IN ('T-9103','T-9104')")}
+        assert later["T-9103"] == "interrupted" and later["T-9104"] == "interrupted"
+        _no_plain(gov, code_a, code_b, code_c, code_d)
+    finally:
+        _stop_runs()

@@ -1471,9 +1471,17 @@ public partial class MainWindow : Window, IServiceHost
         }
         try
         {
-            var s = LiantiaoStore.CurrentSession();
-            if (s?.State == "active")
+            var lives = LiantiaoStore.LiveSessions();
+            if (lives.Count > 1)
             {
+                LtStatusText.Text = "联调 " + lives.Count.ToString(CultureInfo.InvariantCulture) + " 个会话进行中";
+                LtStatusIcon.Fill = lives.Any(x => x.State == "active")
+                    ? (Brush)FindResource("Accent")
+                    : (Brush)FindResource("Orange");
+            }
+            else if (lives.Count == 1 && lives[0].State == "active")
+            {
+                var s = lives[0];
                 var left = s.ExpiresLocal - DateTime.Now;
                 if (left < TimeSpan.Zero) left = TimeSpan.Zero;
                 int mins = (int)left.TotalMinutes;
@@ -1481,17 +1489,17 @@ public partial class MainWindow : Window, IServiceHost
                 LtStatusText.Text = "联调会话进行中 · 剩余 " + (mins / 60).ToString(CultureInfo.InvariantCulture) + ":" + (mins % 60).ToString("00");
                 LtStatusIcon.Fill = (Brush)FindResource("Accent");
             }
-            else if (s?.State == "checking")
+            else if (lives.Count == 1 && lives[0].State == "checking")
             {
                 LtStatusText.Text = "联调自检中…";
                 LtStatusIcon.Fill = (Brush)FindResource("Orange");
             }
-            else if (s?.State == "awaiting_bind")
+            else if (lives.Count == 1 && lives[0].State == "awaiting_bind")
             {
                 LtStatusText.Text = "联调待绑定…";
                 LtStatusIcon.Fill = (Brush)FindResource("Orange");
             }
-            else if (s?.State == "awaiting_confirm")
+            else if (lives.Count == 1 && lives[0].State == "awaiting_confirm")
             {
                 LtStatusText.Text = "联调待确认…";
                 LtStatusIcon.Fill = (Brush)FindResource("Orange");

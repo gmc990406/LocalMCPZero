@@ -218,7 +218,7 @@ def test_sources_bind_dispatcher(tmp_path, monkeypatch):
     )
     _bind(gov, _actor(*pairs[0]), exe, monkeypatch)
     issued = []
-    sid = ""
+    sids = []
     for source, key, display in pairs:
         actor = _actor(source, key, display)
         UI.NS["_actor"] = lambda a=actor: dict(a)
@@ -227,6 +227,7 @@ def test_sources_bind_dispatcher(tmp_path, monkeypatch):
         assert opened["ok"] is True and opened["state"] == "awaiting_confirm"
         assert opened["conn_tag"] == LT.conn_tag(key)
         sid = opened["id"]
+        sids.append(sid)
         party = _one(
             gov,
             "SELECT session_id, conn_tag, dispatcher_display FROM liantiao_parties WHERE dispatcher_key=?",
@@ -234,17 +235,19 @@ def test_sources_bind_dispatcher(tmp_path, monkeypatch):
         )
         assert party["session_id"] == sid and party["conn_tag"] == LT.conn_tag(key)
         assert party["dispatcher_display"] == display
-    assert len(_rows(gov, "SELECT id FROM liantiao_sessions")) == 1
-    first = pairs[0][1]
-    assert _one(gov, "SELECT dispatcher_key FROM liantiao_sessions WHERE id=?", (sid,))["dispatcher_key"] == first
+        assert _one(gov, "SELECT dispatcher_key FROM liantiao_sessions WHERE id=?", (sid,))["dispatcher_key"] == key
+    assert len(sids) == len(set(sids)) == 3
+    assert len(_rows(gov, "SELECT id FROM liantiao_sessions")) == 3
     none = _actor("none", "full|unbound:1", "未知连接")
-    _same, code, _exp = LT.begin_coordination(gov)
+    extra, code, _exp = LT.begin_coordination(gov)
     issued.append(code)
-    assert _same == sid
+    assert extra not in sids
     denied = LT.bind_session(none, code, "")
     assert denied["ok"] is False and denied["code"] == "SESSION_UNBOUND"
     assert "MCP" in denied["detail"] and "同一" in denied["detail"]
     assert _one(gov, "SELECT used_at FROM liantiao_passcodes ORDER BY id DESC LIMIT 1")["used_at"] is None
+    live = _rows(gov, "SELECT id FROM liantiao_sessions WHERE state NOT IN ('closed','expired','stopped')")
+    assert len(live) == 4
     _no_plain(gov, *issued)
 
 
@@ -263,7 +266,8 @@ def test_other_actor_rejected_and_close_hook(tmp_path, monkeypatch):
     rej = _one(gov, "SELECT source, reason, detail FROM liantiao_rejections WHERE reason='非本会话派单方'")
     assert rej["detail"] == sid and "ChatGPT" in rej["source"] and rej["source"].endswith(LT.conn_tag(other["key"]))
     stranger = LT.close_session(other, sid)
-    assert stranger["reason"] == "非本会话派单方"
+    assert stranger["code"] == "CLOSE_UNBOUND"
+    assert stranger["reason"] == "未绑定的调用方不能关闭会话"
     assert _one(gov, "SELECT state FROM liantiao_sessions WHERE id=?", (sid,))["state"] == "active"
     assert seen == []
     closed = LT.close_session(actor, sid)
@@ -429,15 +433,21 @@ def test_numbering_revision_and_session_minutes(tmp_path, monkeypatch):
     _no_plain(gov, code)
 
 
-def test_busy_while_active(tmp_path, monkeypatch):
+def test_second_coordination_keeps_the_first(tmp_path, monkeypatch):
+    """已有进行中的会话时再新建协调流程，是另一个会话，不换码，也不返回 SESSION_BUSY。"""
     gov = _fresh(tmp_path)
     actor = _actor()
     _bind(gov, actor, _fake_grok(tmp_path), monkeypatch)
     sid, code = _release(gov, actor)
     again, fresh, _exp = LT.begin_coordination(gov)
-    assert again == sid
-    assert len(_rows(gov, "SELECT id FROM liantiao_sessions WHERE state NOT IN ('closed','expired','stopped')")) == 1
-    assert _one(gov, "SELECT used_at FROM liantiao_passcodes ORDER BY id DESC LIMIT 1")["used_at"] is None
+    assert again != sid
+    live = {row["id"] for row in _rows(gov, "SELECT id, state FROM liantiao_sessions WHERE state NOT IN ('closed','expired','stopped')")}
+    assert live == {sid, again}
+    assert _one(gov, "SELECT state FROM liantiao_sessions WHERE id=?", (sid,))["state"] == "active"
+    newest = _one(gov, "SELECT session_id, used_at, used_by FROM liantiao_passcodes ORDER BY id DESC LIMIT 1")
+    assert newest["session_id"] == again and newest["used_at"] is None and (newest["used_by"] or "") != "superseded"
+    reasons = {row["reason"] for row in _rows(gov, "SELECT reason FROM liantiao_rejections")}
+    assert "SESSION_BUSY" not in reasons
     _no_plain(gov, code, fresh)
 
 
