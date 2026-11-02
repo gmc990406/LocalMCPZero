@@ -1410,11 +1410,6 @@ def _data_root() -> Path | None:
     return job_path.parent
 
 
-def _default_data_root() -> Path:
-    import zero_storage as ZS
-    return ZS.default_root()
-
-
 def _passcode_audit(actor: dict, session: str, result: str, reason: str) -> None:
     """追加一行绑定审计。失败只记日志，不影响绑定结果。不写码值，也不写码的哈希。"""
     try:
@@ -1430,7 +1425,12 @@ def _passcode_audit(actor: dict, session: str, result: str, reason: str) -> None
         }
         line = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
         month = datetime.datetime.now().strftime("%Y%m")
-        folder = Path(_data_root() or _default_data_root()) / "liantiao" / "opt" / "audit"
+        root = _data_root()
+        if root is None:
+            # 没有 STORAGE / ZERO_DATA_ROOT / JOB_DIR：不写到模块目录，只记日志。
+            _log(None, "协调码审计跳过：未找到 ZERO-Data 根")
+            return
+        folder = Path(root) / "liantiao" / "opt" / "audit"
         path = folder / f"passcode-{month}.jsonl"
         with _AUDIT_LOCK:
             folder.mkdir(parents=True, exist_ok=True)
