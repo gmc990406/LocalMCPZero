@@ -283,8 +283,9 @@ public static class VisualSessionStore
     public static string? CapturePath(VisualObservation? o)
     {
         if (o == null || o.Pruned || string.IsNullOrEmpty(o.CaptureFile)) return null;
-        var root = Path.GetFullPath(Environment.GetEnvironmentVariable("MCP_JOBDIR") is { Length: > 0 } j ? Path.Combine(j, "ui_captures")
-                                    : Path.Combine(AppSettings.DataDir, "jobs", "ui_captures"));
+        var root = Path.GetFullPath(Environment.GetEnvironmentVariable("MCP_CAPTUREDIR") is { Length: > 0 } capture ? Path.Combine(capture, "ui")
+            : Environment.GetEnvironmentVariable("MCP_JOBDIR") is { Length: > 0 } j ? Path.Combine(j, "ui_captures")
+            : Path.Combine(StoragePaths.Category("captures"), "ui"));
         var full = Path.GetFullPath(Path.Combine(root, o.CaptureFile));
         if (!full.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return null;
         return File.Exists(full) ? full : null;

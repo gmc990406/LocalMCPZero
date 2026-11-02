@@ -16,14 +16,18 @@ import re
 import secrets
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
 import zero_gov as G
+import zero_task_runtime as TR
+import zero_grok_capabilities as GC
 
 try:
     import winreg
@@ -46,9 +50,11 @@ TOOLS = (
     "liantiao_bind", "liantiao_probe_ack", "liantiao_confirm",
     "liantiao_dispatch", "liantiao_status", "liantiao_result",
     "liantiao_wait", "liantiao_close", "liantiao_progress", "liantiao_submit",
-    "liantiao_review",
+    "liantiao_review", "liantiao_plan_create", "liantiao_plan_status", "liantiao_dispatch_next",
+    "liantiao_capabilities",
 )
-_WAIT_CAP = 100
+_WAIT_CAP = 120
+_WAIT_DEFAULT = 100  # Leave transport headroom; 120 is opt-in for clients with longer deadlines.
 _WAIT_POLL = 2.0
 _SUBMIT_STATUS = {"DONE", "FAILED", "BLOCKED"}
 _MANUAL_MSG = "需要你自己去取结果，或者让 AI 来查"
@@ -70,14 +76,18 @@ _DOCS = {
     "liantiao_bind": "用用户在本次对话里亲口说出的协调码绑定该码所属的会话，并提供回调地址做接收能力探测。每个协调码只属于一个会话，一次有效。新的协调流程不会顶掉其他会话。错误信息不会回显协调码。不能用本工具新建协调流程、自取协调码，或在已有会话上换码。",
     "liantiao_probe_ack": "把回调地址收到的探测编号原样回传。编号相符才算可推送；不相符或超时则需要用户确认后才能派活。",
     "liantiao_confirm": "本机用户确认或拒绝放行。网页端派单方调用会被拒绝。真正生效的是界面写入的确认意图，由巡检执行。",
-    "liantiao_dispatch": "向已放行的本会话派活。executor 指定执行方，空则用 Grok Build。返回任务编号。workdir 必须在联调工作根目录内。执行方当时不可用时，这个任务失败并写明原因，不影响同会话或其他会话的任务。派单方不能向自己没绑定的会话派活。",
+    "liantiao_dispatch": "向已放行的本会话派活。支持 context_mode=NEW/AUTO/RESUME/FORK 和 context_from_task；相同权限范围且前置任务验收通过才允许恢复。executor 指定执行方，空则用 Grok Build。返回任务编号。workdir 必须在联调工作根目录内。执行方当时不可用时，这个任务失败并写明原因，不影响同会话或其他会话的任务。派单方不能向自己没绑定的会话派活。",
     "liantiao_status": "查看本会话或单个任务的进度。不给 task_id 时只列出本派单方在本会话的任务。其他会话的任务看不到，也不能操作。",
     "liantiao_result": "取回本派单方在本会话自己派的任务结果（汇报、改动文件、STATUS）。其他派单方和其他会话的任务取不到。",
-    "liantiao_wait": "等到本会话里自己的任务结束或超时后返回。timeout_sec 默认 60，上限 100（MCP 请求超时约 120 秒）。每 2 秒查一次，不占调度名额。其他会话的任务等不到。",
+    "liantiao_wait": "长轮询等到任务终态，结束即返回。默认 100 秒；客户端请求期限超过 120 秒时可设 120。每 2 秒检查，不占调度名额；本轮超时不停止任务，ready=false 时继续等待。默认仅返回精简状态，progress_cursor 用于增量进度；details=true 才返回完整日志。",
     "liantiao_close": "关闭本会话。只允许本机界面，以及该会话里已经绑定的派单方。其他会话的参与方、执行方和未绑定的调用方会被拒绝，并写入拒收记录。未完成任务标为中断。不影响其他会话。",
     "liantiao_progress": "执行方汇报进度。必须同时带会话编号和任务编号，对不上会被拒收。执行方不能关闭会话。",
     "liantiao_submit": "执行方交回结果。必须同时带会话编号和任务编号。status 只能是 DONE、FAILED 或 BLOCKED。执行方不能关闭会话。交回只表示执行结束，不表示验收通过。",
     "liantiao_review": "派单方记录验收结论。decision 只能是 PASSED、REJECTED 或 NEEDS_APPROVAL。任务必须已经结束。这不会改执行状态，也不会自动再派一个修复任务。",
+    "liantiao_plan_create": "登记一个总计划和有依赖的子任务。步骤可设 context_mode=NEW/AUTO/RESUME/FORK；默认 AUTO 仅复用验收通过的单一依赖任务会话。子任务会排队，但只有前置任务验收通过后才会启动。不会因为退出码或交回就把验收标成通过。",
+    "liantiao_plan_status": "查看总计划的状态、子任务执行状态、事件投递和验收。这三件事分开，投递成功不等于做完，做完也不等于验收通过。",
+    "liantiao_dispatch_next": "启动下一条依赖已满足且授权仍有效的子任务。前置未验收、等待用户或会话已失效时不会派。",
+    "liantiao_capabilities": "授权派单方只读查询 Grok CLI 版本与工具能力。默认返回统计，detail=true 才返回近期运行日志观测到的工具名；名称不是实时完整工具目录。网页 AI 选择工具，ZERO 校验权限。",
 }
 # 业务层有的拒绝用中文原因当 code。工具边界收成稳定错误码，message 仍是给人看的原因。
 _STABLE = {
@@ -101,6 +111,11 @@ _STABLE = {
     "工作目录不存在": "WORKDIR_MISSING",
     "工作目录不在工作根目录内": "WORKDIR_DENIED",
     "自检任务尚未完成": "NOT_READY",
+    "前置任务尚未验收通过": "DEPENDS_NOT_PASSED",
+    "调用方不是这个任务的执行方": "EXECUTOR_UNBOUND",
+    "同一任务不能改成另一个 STATUS": "SUBMIT_CONFLICT",
+    "MCP 工具缺失": "EXECUTOR_MCP_TOOLS_MISSING",
+    "MCP 连不上": "EXECUTOR_MCP_UNREACHABLE",
 }
 _HINTS = {
     "LIANTIAO_DISABLED": ["请用户在 ZERO 中打开联调总开关后再试"],
@@ -139,6 +154,14 @@ _HINTS = {
     "CHECK_MISSING": ["这个会话没有可取回的自检结果"],
     "REVISION_CONFLICT": ["稍后重试这一次调用"],
     "REJECTED": ["按 message 处理；不在有效会话内不要派活或取结果"],
+    "DEPENDS_NOT_PASSED": ["先用 liantiao_review 把前置任务标为 PASSED，再 liantiao_dispatch_next"],
+    "EXECUTOR_UNBOUND": ["用本任务的 task_nonce 交回，或由派这个任务的派单方交回"],
+    "SUBMIT_CONFLICT": ["任务已经交过另一种 STATUS。用 liantiao_result 查看，不要改口"],
+    "EXECUTOR_MCP_TOOLS_MISSING": ["确认本机 Grok 的用户级 MCP 名是 zero，并且能看到 liantiao_progress 和 liantiao_submit"],
+    "EXECUTOR_MCP_UNREACHABLE": ["确认 ZERO 正在运行，并且 zero 指向这次启动的 127.0.0.1 地址"],
+    "PLAN_NOT_FOUND": ["用 liantiao_plan_status 确认计划编号"],
+    "WAITING_USER": ["这一步要用户处理。处理完再 liantiao_dispatch_next"],
+    "WAITING_REVIEW": ["用 liantiao_review 验收已结束的步骤，通过后再派下一步"],
 }
 
 
@@ -160,11 +183,11 @@ def register(mcp, ns: dict) -> list:
     ro, note, rw = ns.get("RO"), ns.get("NOTE"), ns.get("RW")
     if ro is None or note is None or rw is None:
         return []
-    for fn in (liantiao_status, liantiao_wait):
+    for fn in (liantiao_status, liantiao_wait, liantiao_plan_status, liantiao_capabilities):
         mcp.tool(annotations=ro)(_with_rules(fn))
     for fn in (liantiao_bind, liantiao_probe_ack, liantiao_confirm, liantiao_result, liantiao_close, liantiao_progress, liantiao_review):
         mcp.tool(annotations=note)(_with_rules(fn))
-    for fn in (liantiao_dispatch, liantiao_submit):
+    for fn in (liantiao_dispatch, liantiao_submit, liantiao_plan_create, liantiao_dispatch_next):
         mcp.tool(annotations=rw)(_with_rules(fn))
     return list(TOOLS)
 
@@ -323,9 +346,17 @@ def liantiao_confirm(session_id: str, accept: bool = False) -> str:
     })
 
 
-def liantiao_dispatch(session_id: str, title: str, prompt: str, workdir: str, acceptance: str = "", executor: str = "") -> str:
+def liantiao_dispatch(session_id: str, title: str, prompt: str, workdir: str, acceptance: str = "", executor: str = "",
+                      continue_after_session: bool = True, plan_id: str = "", depends: str = "",
+                      idempotency_key: str = "", max_runtime_sec: int = 0,
+                       context_mode: str = "", context_from_task: str = "", tools_json: str = "") -> str:
     """派活。"""
-    got = dispatch(_caller(), session_id, title, prompt, workdir, acceptance, executor)
+    got = dispatch(
+        _caller(), session_id, title, prompt, workdir, acceptance, executor,
+        continue_after_session=bool(continue_after_session), plan_id=plan_id, depends=depends,
+        idempotency_key=idempotency_key, max_runtime_sec=max_runtime_sec,
+        context_mode=context_mode, context_from_task=context_from_task, tools_json=tools_json,
+    )
     _fail(got)
     failed = (got.get("state") or "") == "failed"
     reason = got.get("fail_reason") or ""
@@ -408,7 +439,7 @@ def _bounded_timeout(timeout_sec) -> int:
     try:
         n = int(timeout_sec)
     except (TypeError, ValueError):
-        n = 60
+        n = _WAIT_DEFAULT
     if n < 0:
         n = 0
     if n > _WAIT_CAP:
@@ -426,7 +457,25 @@ def _pause(seconds: float) -> bool:
     return not _cancelled()
 
 
-def liantiao_wait(session_id: str, task_id: str, timeout_sec: int = 60) -> str:
+def _wait_fields(view: dict, cursor: int = 0, details: bool = False) -> dict:
+    if details:
+        return _task_fields(view)
+    keys = ("id", "session_id", "state", "state_label", "status", "acceptance_status",
+            "report_code", "fail_reason", "fail_fix", "plan_id", "event_delivery")
+    body = {key: view.get(key) for key in keys if key in view}
+    body["task_id"] = view.get("id", "")
+    progress = view.get("progress") or []
+    cursor = max(0, int(cursor or 0))
+    # Cursor counts all events; only a short suffix enters model context.
+    body["progress"] = progress[cursor:][-5:]
+    body["report_available"] = bool(view.get("report"))
+    if view.get("state") in ("done", "failed", "blocked", "interrupted"):
+        body["next_actions"] = ["用 liantiao_result 获取最终报告，再 liantiao_review 验收"]
+    return body
+
+
+def liantiao_wait(session_id: str, task_id: str, timeout_sec: int = _WAIT_DEFAULT,
+                  progress_cursor: int = 0, details: bool = False) -> str:
     """等到任务结束或超时。不占调度名额。"""
     timeout = _bounded_timeout(timeout_sec)
     deadline = time.monotonic() + timeout
@@ -438,14 +487,20 @@ def liantiao_wait(session_id: str, task_id: str, timeout_sec: int = 60) -> str:
         _fail(last)
         state = str(last.get("state") or "")
         if state in ("done", "failed", "blocked", "interrupted"):
-            body = _task_fields(last)
-            body.update({"ok": True, "ready": True, "timed_out": False, "message": "任务已结束"})
+            body = _wait_fields(last, progress_cursor, details)
+            body.update({
+                "ok": True, "ready": True, "timed_out": False, "message": "任务已结束",
+                "state": state, "progress_cursor": _progress_cursor(last), "next_poll_after": 0,
+            })
             return _dump(body)
         if time.monotonic() >= deadline:
-            body = _task_fields(last)
+            body = _wait_fields(last, progress_cursor, details)
             body.update({
                 "ok": True, "ready": False, "timed_out": True, "message": "等待超时，任务尚未结束",
                 "next_actions": ["用 liantiao_status 查看进度，需要的话再调用 liantiao_wait"],
+                "state": state or "running",
+                "progress_cursor": _progress_cursor(last),
+                "next_poll_after": int(_WAIT_POLL),
             })
             return _dump(body)
         if not _pause(min(_WAIT_POLL, deadline - time.monotonic())):
@@ -465,9 +520,9 @@ def liantiao_close(session_id: str) -> str:
     })
 
 
-def liantiao_progress(session_id: str, task_id: str, text: str) -> str:
+def liantiao_progress(session_id: str, task_id: str, text: str, task_nonce: str = "") -> str:
     """执行方汇报进度。"""
-    got = report_progress(_caller(), session_id, task_id, text)
+    got = report_progress(_caller(), session_id, task_id, text, task_nonce)
     _fail(got)
     return _dump({
         "ok": True,
@@ -478,14 +533,15 @@ def liantiao_progress(session_id: str, task_id: str, text: str) -> str:
     })
 
 
-def liantiao_submit(session_id: str, task_id: str, report: str, changed_files: str = "", status: str = "") -> str:
+def liantiao_submit(session_id: str, task_id: str, report: str, changed_files: str = "", status: str = "",
+                    task_nonce: str = "") -> str:
     """执行方交回结果。"""
     status_u = str(status or "").strip().upper()
     actor = _caller()
     if status_u not in _SUBMIT_STATUS:
         reject(actor, "submit_result", "STATUS 无效", str(task_id or "").strip())
         _fail({"ok": False, "code": "STATUS_INVALID", "reason": "STATUS 无效", "detail": str(task_id or "").strip()})
-    got = submit_result(actor, session_id, task_id, report, changed_files, status_u)
+    got = submit_result(actor, session_id, task_id, report, changed_files, status_u, task_nonce)
     _fail(got)
     return _dump({
         "ok": True,
@@ -1517,9 +1573,27 @@ def register_session_end(fn):
 
 
 def on_session_end(sid: str) -> None:
-    """会话进入 closed / expired / stopped 后调用。未完成任务标为中断，再跑钩子。"""
+    """会话进入 closed / expired / stopped 后调用。未完成任务标为中断，再跑钩子。
+
+    关闭原因是「会话到期」时，创建时勾了「允许会话结束后继续」的任务不停。
+    紧急停止、总开关和手动关闭仍然全部停下。
+    """
+    reason = ""
+    gov = _gov()
+    if gov:
+        try:
+            with G.ro(gov) as c:
+                row = c.execute(
+                    "SELECT state, close_reason FROM liantiao_sessions WHERE id=?", (sid,),
+                ).fetchone()
+            if row:
+                reason = str(row["close_reason"] or "")
+                if not reason and str(row["state"] or "") == "expired":
+                    reason = "会话到期"
+        except Exception:
+            reason = ""
     try:
-        _interrupt_session(sid)
+        _interrupt_session(sid, reason)
     except Exception:
         _log(None, f"联调会话结束中断任务失败：{sid}")
     for fn in list(_END_HOOKS):
@@ -1881,7 +1955,11 @@ def _fail_call(reason: str, detail: str = "", tid: str = "") -> dict:
 
 
 def _maintain_tasks(gov: str) -> None:
+    _ingest_task_reports(gov)
+    _settle_submitted(gov)
     _recover_orphans(gov)
+    _beat_alive(gov)
+    _enforce_runtime(gov)
     if _dispatch_blocked(gov):
         return
     start_next()
@@ -1899,6 +1977,13 @@ def _dispatch_blocked(gov: str) -> str:
 def _workroot() -> str:
     gov = _gov()
     pol = settings(G.get_policy(gov)) if gov else settings(None)
+    # The application owns a single immutable storage tree next to ZERO.exe.
+    # Keep arbitrary work directories out of the authorized dispatch root.
+    data_root = str(os.environ.get("ZERO_DATA_ROOT") or "").strip()
+    if data_root:
+        root = Path(data_root).resolve() / "work"
+        root.mkdir(parents=True, exist_ok=True)
+        return str(root)
     text = str(pol.get("workroot") or "").strip()
     if text:
         return text
@@ -2052,16 +2137,51 @@ def _output_format(exe: str) -> str:
     return fmt
 
 
-def _prompt_text(tid: str, sid: str, title: str, prompt: str, acceptance: str) -> str:
+def _prompt_text(tid: str, sid: str, title: str, prompt: str, acceptance: str, nonce: str = "", context: Path | None = None) -> str:
+    prog, sub = _qualified_tools()
+    nonce_line = ""
+    if nonce and context is None:
+        nonce_line = (
+            "进度和交回都带上 task_nonce。凭证只放在工具参数里，不要写进汇报正文，不要写进日志。\n"
+            f"task_nonce={nonce}\n"
+        )
+    bridge = ""
+    if context is not None:
+        helper = Path(TR.__file__).resolve()
+        command = subprocess.list2cmdline([sys.executable, str(helper), "--context", str(context.resolve())])
+        bridge = (
+            "优先使用 ZERO 已准备的本地结果助手；不需要网络、MCP 配置或 Git 登录。\n"
+            "先完成业务任务。简单结果无需再创建报告文件，直接运行：\n"
+            f"{'& ' if os.name == 'nt' else ''}{command} --status DONE --summary \"完成且已验证\" --changed-path \"改动文件的绝对路径\"\n"
+            "若没有文件改动则省略 --changed-path。长报告才写 ZERO_REPORT.md，然后运行：\n"
+            f"{'& ' if os.name == 'nt' else ''}{command} --status DONE --report-file ZERO_REPORT.md\n"
+            "失败或阻塞时改用 FAILED 或 BLOCKED；可多次使用 --changed-path 附改动文件，不要为了交回结果搜索助手源码或全局配置。\n"
+            f"进度汇报：{'& ' if os.name == 'nt' else ''}{command} --progress \"正在执行的步骤\"\n"
+            "看到 ZERO_REPORT_SAVED 后立即结束本次执行，不再探索连接方式。不要读取全局凭证、不要修改 Grok 配置。\n"
+            "上下文文件内的任务凭证由助手处理，不要复制到报告或日志。结果文件由 ZERO 自动接收并校验。\n\n"
+        )
+    transport = (
+        f"本地助手不可用时才使用 MCP 工具 {prog}，即 liantiao_progress(session_id, task_id, text, task_nonce)。\n"
+        f"本地助手已成功保存结果后，不需要再调用 {sub}（liantiao_submit）。\n" if context is not None else
+        f"过程中调用 ZERO 的 MCP 工具 {prog}，也就是 liantiao_progress(session_id, task_id, text, task_nonce) 汇报进度。\n"
+        f"结束时必须调用 {sub}，也就是 liantiao_submit(session_id, task_id, report, changed_files, status, task_nonce)。\n"
+    )
+    fallback = (
+        "本地结果助手负责写入 JSON 信封与校验；不要自行寻找令牌或编写网络请求。信封不是验收通过。\n" if context is not None else
+        "若 MCP 交回失败，把同一份结果写成 JSON 信封：session_id、task_id、status、report、changed_files、checksum、completed_at、nonce。"
+        "先写临时文件，再改成正式文件名。信封不是验收通过。\n"
+    )
     return (
         f"任务编号：{tid}\n"
         f"会话编号：{sid}\n"
         "交回规则：你是这个任务的执行方。只在当前工作目录里干活，不要关闭会话，不要新建或猜测协调码。\n"
-        "过程中调用 ZERO 的 MCP 工具 liantiao_progress(session_id, task_id, text) 汇报进度。\n"
-        "结束时必须调用 liantiao_submit(session_id, task_id, report, changed_files, status)。\n"
+        f"{bridge}"
+        f"{transport}"
         "status 只能是 DONE、FAILED 或 BLOCKED。交回只表示执行结束，不表示验收通过。\n"
         "汇报进度和交回结果时必须同时带上任务编号和会话编号，对不上会被拒收。\n"
         f"本任务 session_id={sid} task_id={tid}。\n"
+        f"{nonce_line}"
+        f"{fallback}"
         f"汇报文件名：{tid}.md\n"
         "\n"
         f"# {title}\n\n"
@@ -2074,34 +2194,190 @@ def _prompt_text(tid: str, sid: str, title: str, prompt: str, acceptance: str) -
 def _git(repo: str, args: list, timeout: float = 30):
     flags = _NOWIN if os.name == "nt" else 0
     return subprocess.run(
-        ["git", "-C", repo, *args],
+        [TR.ensure_git(), "-C", repo, *args],
         capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, creationflags=flags,
     )
+
+
+def _catalog_dir():
+    if NS.get("STORAGE") is not None:
+        return NS["STORAGE"].root / "logs" / "liantiao"
+    if NS.get("JOB_DIR"):
+        return Path(NS["JOB_DIR"]).parent.parent / "logs" / "liantiao"
+    return Path("__no_logs__")
+
+
+def _validated_tools_json(gov: str, value):
+    exe = str(settings(G.get_policy(gov)).get("grok_exe") or "")
+    return GC.check_tool_request(value, GC.observed_catalog(_catalog_dir()), GC.cli_info(exe))
+
+
+def _context_checkpoint(parent, mode: str, pol: dict) -> str:
+    """Zero-model-cost bounded checkpoint; not a claim of native compaction."""
+    result = ["# ZERO 已验收前序任务检查点",
+              f"来源：{parent['id']}；模式：{mode}；验收：PASSED"]
+    report = str(parent["report"] or "")[:1800].replace(chr(0), "")
+    if report:
+        result.append("上一步结果：\n" + report)
+    try:
+        paths = _changed(parent["changed_files_json"])
+    except (ValueError, TypeError):
+        paths = []
+    if paths:
+        result.append("文件线索：\n" + "\n".join(str(p)[:220] for p in paths[:15]))
+    gp = G.get_policy(_gov())
+    try:
+        threshold = max(50000, min(1000000, int(gp.get("liantiao.context_token_warning") or 250000)))
+    except (ValueError, TypeError):
+        threshold = 250000
+    if gp.get("liantiao.context_watch", "1") != "0" and int(_cell(parent, "total_tokens") or 0) >= threshold:
+        result.append("上下文预警：上一步累计处理 Token 超过阈值（不等于上下文窗口占用率）。"
+                      "若 Grok 当前支持原生 compact，可尝试使用；不支持则依据 ZERO 摘要和文件检查点工作。"
+                      "不要反复搜索指令，也不能报告未经证实的压缩成功。")
+    return "\n".join(result) + "\n"
+
+
+def liantiao_capabilities(session_id: str, detail: bool = False) -> str:
+    gate = assert_dispatcher(_caller(), session_id)
+    _fail(gate)
+    gov = _gov()
+    exe = str(settings(G.get_policy(gov)).get("grok_exe") or "")
+    return _dump({"ok": True, "session_id": str(session_id),
+                  **GC.snapshot(exe, _catalog_dir(), bool(detail))})
+
+_CONTEXT_MODES = {"NEW", "AUTO", "RESUME", "FORK"}
+
+
+def _context_mode(value, default="NEW") -> str:
+    mode = str(value or default).strip().upper()
+    if mode not in _CONTEXT_MODES:
+        raise ValueError("context_mode 只能是 NEW、AUTO、RESUME 或 FORK")
+    return mode
+
+
+def _valid_grok_session(value: str) -> str:
+    try:
+        return str(uuid.UUID(str(value)))
+    except (TypeError, ValueError, AttributeError):
+        return ""
+
+
+def _context_parent(gov: str, row):
+    """Only a single accepted predecessor in this same authorization/work line can be inherited."""
+    explicit = str(_cell(row, "context_from_task") or "").strip()
+    deps = _depends_list(_cell(row, "depends_json", "[]"))
+    if explicit:
+        if deps and explicit not in deps:
+            return None
+        parent_id = explicit
+    elif len(deps) == 1:
+        parent_id = deps[0]
+    else:
+        return None
+    parent = _fetch(gov, parent_id)
+    if not parent or str(parent["id"]) == str(row["id"]):
+        return None
+    for key in ("session_id", "dispatcher_key", "executor"):
+        if str(parent[key] or "") != str(row[key] or ""):
+            return None
+    if Path(str(parent["workdir"])).resolve() != Path(str(row["workdir"])).resolve():
+        return None
+    plan = str(_cell(row, "plan_id") or "")
+    if plan != str(_cell(parent, "plan_id") or ""):
+        return None
+    if parent["state"] != "done" or str(_cell(parent, "acceptance_status") or "") != "PASSED":
+        return None
+    wt = Path(str(parent["worktree"] or ""))
+    if not wt.is_dir() or not _inside(wt, _job_dir()):
+        return None
+    # Never let two concurrent tasks use the same persistent worktree.
+    with G.ro(gov) as c:
+        other = c.execute(
+            "SELECT 1 FROM liantiao_tasks WHERE state='running' AND worktree=? LIMIT 1",
+            (str(wt),),
+        ).fetchone()
+    return None if other else parent
+
+
+def _context_choice(gov: str, row):
+    requested = _context_mode(_cell(row, "context_mode", "NEW"))
+    parent = _context_parent(gov, row)
+    sid = _valid_grok_session(_cell(parent, "grok_session_id") or "") if parent is not None else ""
+    if requested in ("RESUME", "FORK") and not sid:
+        raise RuntimeError("CONTEXT_UNAVAILABLE：前置任务必须验收通过且拥有有效 Grok Session ID")
+    effective = ("RESUME" if sid else "NEW") if requested == "AUTO" else requested
+    return effective, parent, (sid if effective in ("RESUME", "FORK") else "")
+
+
+def _grok_end_metadata(path: str) -> dict:
+    """Find the last Grok end event; usage is for the invocation, not lifetime guesses."""
+    result = {}
+    for line in _read_tail(path, 2_000_000).splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            item = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(item, dict) or item.get("type") != "end":
+            continue
+        usage = item.get("usage") or {}
+        if not isinstance(usage, dict):
+            usage = {}
+        def bounded(name):
+            val = usage.get(name)
+            return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0 else 0
+        result = {
+            "grok_session_id": _valid_grok_session(item.get("sessionId")),
+            "input_tokens": bounded("input_tokens"),
+            "cache_read_tokens": bounded("cache_read_input_tokens"),
+            "output_tokens": bounded("output_tokens"),
+            "total_tokens": bounded("total_tokens"),
+            "model_calls": max(0, int(item.get("num_turns") or 0)),
+        }
+    return result
 
 
 def _prepare_tree(row, pol: dict) -> tuple[Path, str, Path, Path]:
     job = _job_dir()
     workdir = str(row["workdir"])
-    top = _git(workdir, ["rev-parse", "--show-toplevel"])
-    if top.returncode != 0:
-        raise RuntimeError("工作目录不在 git 仓库内")
-    repo = top.stdout.decode("utf-8", "replace").strip()
     tid = row["id"]
     sid = row["session_id"]
-    wt = job / "liantiao" / "wt" / tid
-    branch = f"liantiao-run/{sid}/{tid}"
-    if wt.exists():
-        raise RuntimeError("worktree 目录已存在")
-    added = _git(repo, ["worktree", "add", str(wt), "-b", branch])
-    if added.returncode != 0:
-        err = (added.stderr or b"").decode("utf-8", "replace").strip().splitlines()
-        raise RuntimeError((err[-1] if err else "git worktree add 失败")[:180])
+    mode, parent, grok_session = _context_choice(_gov(), row)
+    if mode == "RESUME":
+        # Same working tree AND same Grok dialogue; no new Git worktree or copy.
+        wt = Path(parent["worktree"]).resolve()
+        branch = str(parent["branch"] or "")
+        if not wt.is_dir() or not _inside(wt, job):
+            raise RuntimeError("CONTEXT_UNAVAILABLE：先前工作区不存在")
+        relative = Path(".")
+    else:
+        # New/forked dialogues still inherit the accepted predecessor's file snapshot.
+        source = Path(parent["worktree"]) if parent is not None else Path(workdir)
+        _exe, repo, snapshot, relative = TR.prepare_snapshot(source, tid)
+        wt = job / "liantiao" / "wt" / tid
+        branch = f"liantiao-run/{sid}/{tid}"
+        if wt.exists():
+            raise RuntimeError("worktree 目录已存在")
+        added = _git(str(repo), ["worktree", "add", str(wt), "-b", branch, snapshot], timeout=120)
+        if added.returncode != 0:
+            err = (added.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError((err[-1] if err else "git worktree add 失败")[:180])
+    context = job / "liantiao" / f"{tid}.context.json"
+    TR.atomic_json(context, {
+        "task_id": tid, "session_id": sid, "nonce": str(_cell(row, "submit_nonce") or ""),
+        "result_path": str(_envelope_path(tid).resolve()),
+        "progress_path": str((_envelope_path(tid).parent / f"{tid}.progress.json").resolve()),
+    })
     prompt = job / "liantiao" / f"{tid}.prompt.md"
-    prompt.write_text(
-        _prompt_text(tid, sid, row["title"], row["prompt"], row["acceptance"]),
-        encoding="utf-8",
-    )
-    return wt, branch, prompt, job / "liantiao" / f"{tid}.out"
+    task_text = _prompt_text(tid, sid, row["title"], row["prompt"], row["acceptance"],
+                             str(_cell(row, "submit_nonce") or ""), context)
+    if parent is not None:
+        task_text += "\n" + _context_checkpoint(parent, mode, pol)
+    prompt.write_text(task_text, encoding="utf-8")
+    output_dir = (NS["STORAGE"].root / "logs" / "liantiao") if NS.get("STORAGE") is not None else (job / "liantiao")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return wt / relative, branch, prompt, output_dir / f"{tid}.out", mode, grok_session, (parent["id"] if parent is not None else "")
 
 
 class _Job:
@@ -2377,6 +2653,18 @@ def _executor_ready(gov: str, executor: str) -> tuple[bool, str, str]:
         item = _check_proxy(proxy)
         if not item["ok"]:
             return False, "网络不通：" + item["reason"], item["fix"]
+    if _skip_mcp(str(pol.get("grok_exe") or "")):
+        return True, "", ""
+    ok, why, fix, progress_name, submit_name = _mcp_probe(gov)
+    if not ok:
+        if not Path(TR.__file__).is_file():
+            return False, why, fix
+        _save_mcp_health(gov, "本地回传可用", "MCP 接入未通过；任务改用本地结果助手", _mcp_fingerprint())
+        return True, "", ""
+    if progress_name:
+        NS["mcp_tool_progress"] = progress_name
+    if submit_name:
+        NS["mcp_tool_submit"] = submit_name
     return True, "", ""
 
 
@@ -2394,13 +2682,31 @@ def _apply_child_proxy(env: dict, proxy: str) -> None:
     env["no_proxy"] = "localhost,127.0.0.1"
 
 
-def _popen(pol: dict, prompt: Path, wt: Path, out_path: Path, fmt: str, executor: str = ""):
+def _popen(pol: dict, prompt: Path, wt: Path, out_path: Path, fmt: str, executor: str = "", *, context_mode: str = "NEW", grok_session: str = "", tools_json: str = ""):
     exe = str(pol.get("grok_exe") or "")
     argv = _argv(exe, [
         "--prompt-file", str(prompt), "--cwd", str(wt), "--output-format", fmt,
         "--no-subagents", "--always-approve",
     ])
+    tools = GC.selected_tools(tools_json)
+    if tools:
+        argv.extend(["--tools", ",".join(tools)])
+    if context_mode in ("RESUME", "FORK"):
+        session = _valid_grok_session(grok_session)
+        if not session:
+            raise RuntimeError("CONTEXT_UNAVAILABLE：Grok 会话 ID 不可用")
+        argv.extend(["--resume", session])
+        if context_mode == "FORK":
+            argv.append("--fork-session")
     env = os.environ.copy()
+    env.pop("MCP_TOKEN", None)
+    storage = NS.get("STORAGE")
+    if storage is not None:
+        scope = storage.scope("grok_build", out_path.stem)
+        env = storage.environment(scope)
+        env.pop("MCP_TOKEN", None)
+        env["ZERO_TASK_DIR"] = str(wt)
+    env["PATH"] = str(Path(TR.ensure_git()).parent) + os.pathsep + env.get("PATH", "")
     _apply_child_proxy(env, resolve_proxy(_gov(), executor or "grok_build"))
     fh = open(out_path, "wb")
     job = _new_job()
@@ -2433,6 +2739,11 @@ def _popen(pol: dict, prompt: Path, wt: Path, out_path: Path, fmt: str, executor
             raise OSError("无法恢复已挂起的执行进程")
     elif getattr(job, "h", None):
         job.add(proc.pid)
+    if storage is not None:
+        storage.register(wt, "worktree", owner="grok_build", task=out_path.stem, purpose="联调隔离代码", retain=True)
+        storage.lease(wt, proc.pid)
+        storage.register(out_path, "log", owner="grok_build", task=out_path.stem, purpose="联调执行日志", retain=False)
+        storage.lease(out_path, proc.pid)
     return proc, job, fh
 
 
@@ -2668,7 +2979,7 @@ def _terminal_locked(gov: str, row, state: str, note: str, exit_code, cost, dura
         changed = c.execute("SELECT changes()").fetchone()[0] == 1
     if not changed:
         return False
-    if state in ("failed", "blocked"):
+    if state in ("failed", "blocked", "interrupted"):
         try:
             with G.tx(gov) as c:
                 c.execute(
@@ -2713,11 +3024,13 @@ def _emit_progress(gov: str, tid: str, text: str) -> None:
 
 def _mark_running(gov: str, row, wt: Path, branch: str, out_path: Path, pid: int, started: float) -> None:
     progress = _append_progress(row["progress_json"], "已启动")
+    deadline = 0.0  # Reserved for post-submission process cleanup, not execution timeout.
     with G.tx(gov) as c:
         c.execute(
             "UPDATE liantiao_tasks SET state='running', worktree=?, branch=?, output_path=?, pid=?, started_at=?,"
-            " progress_json=?, revision=revision+1 WHERE id=? AND state='queued'",
-            (str(wt), branch, str(out_path), int(pid), started, progress, row["id"]),
+            " progress_json=?, last_heartbeat_at=?, result_deadline=?, revision=revision+1"
+            " WHERE id=? AND state='queued'",
+            (str(wt), branch, str(out_path), int(pid), started, progress, started, deadline, row["id"]),
         )
         if c.execute("SELECT changes()").fetchone()[0] != 1:
             raise RuntimeError("任务状态已变化")
@@ -2733,25 +3046,35 @@ def _launch_locked(tid: str, force: bool) -> None:
     if not row or row["state"] != "queued":
         return
     if not force:
-        if _dispatch_blocked(gov) or _session_state(gov, row["session_id"]) != "active":
+        if _dispatch_blocked(gov) or not _session_runnable(gov, row):
+            return
+        if not _depends_met(gov, row):
             return
         if _count_running(gov) >= _parallel(gov):
             return
     pol = settings(G.get_policy(gov))
     try:
-        wt, branch, prompt, out_path = _prepare_tree(row, pol)
+        wt, branch, prompt, out_path, context_mode, grok_session, source_task = _prepare_tree(row, pol)
     except Exception as exc:
         _terminal_locked(gov, row, "failed", f"无法准备执行环境：{exc}", None, None, 0.0)
         return
     fmt = _output_format(str(pol.get("grok_exe") or ""))
     try:
-        proc, job, fh = _popen(pol, prompt, wt, out_path, fmt, str(row["executor"] or "grok_build"))
+        tool_choice = str(_cell(row, "tools_json") or "[]")
+        if context_mode == "NEW" and not GC.selected_tools(tool_choice):
+            proc, job, fh = _popen(pol, prompt, wt, out_path, fmt, str(row["executor"] or "grok_build"))
+        else:
+            proc, job, fh = _popen(pol, prompt, wt, out_path, fmt, str(row["executor"] or "grok_build"),
+                                   context_mode=context_mode, grok_session=grok_session, tools_json=tool_choice)
     except Exception as exc:
         _terminal_locked(gov, row, "failed", f"无法启动执行进程：{type(exc).__name__}", None, None, 0.0)
         return
     started = time.time()
     try:
         _mark_running(gov, row, wt, branch, out_path, proc.pid, started)
+        with G.tx(gov) as c:
+            c.execute("UPDATE liantiao_tasks SET context_effective=?, resume_from_task=? WHERE id=?",
+                      (context_mode, str(source_task or ""), tid))
     except Exception:
         _kill_run({"proc": proc, "job": job})
         try:
@@ -2769,11 +3092,11 @@ def _launch_locked(tid: str, force: bool) -> None:
     _RUNS[tid] = {"proc": proc, "job": job, "fh": fh, "out": str(out_path), "started": started, "fmt": fmt}
     _gov_note(tid, "执行中", "已启动")
     _emit_started(gov, tid)
-    threading.Thread(target=_run_task, args=(tid,), name=f"liantiao-{tid}", daemon=True).start()
+    threading.Thread(target=_run_task, args=(tid, gov), name=f"liantiao-{tid}", daemon=True).start()
 
 
-def _run_task(tid: str) -> None:
-    """后台线程：等到进程退出，再记退出码、用时和花费。"""
+def _run_task(tid: str, gov: str = "") -> None:
+    """后台线程：等到进程退出，再记退出码、用时和花费。库路径绑在拉起时。"""
     run = _RUNS.get(tid) or {}
     proc = run.get("proc")
     code = None
@@ -2783,15 +3106,19 @@ def _run_task(tid: str) -> None:
     except Exception:
         code = proc.returncode if proc is not None else None
     finally:
-        _finalize(tid, code)
+        _finalize(tid, code, gov, proc)
 
 
-def _finalize(tid: str, code) -> None:
+def _finalize(tid: str, code, gov: str = "", proc=None) -> None:
+    bound = gov or _gov()
     with _RUN_LOCK:
-        gov = _gov()
-        if not gov:
+        if not bound:
             _cleanup_run(tid)
             return
+        current = _RUNS.get(tid)
+        if proc is not None and current is not None and current.get("proc") is not proc:
+            return
+        gov = bound
         row = _fetch(gov, tid)
         if not row or row["state"] not in ("queued", "running"):
             _cleanup_run(tid)
@@ -2801,34 +3128,67 @@ def _finalize(tid: str, code) -> None:
         started = float(row["started_at"] or 0) or float((_RUNS.get(tid) or {}).get("started") or 0)
         now = time.time()
         duration = round(max(0.0, now - started), 3) if started else 0.0
+        status = str(row["status"] or "").strip().upper()
         if tid in _HALT:
-            state, note = "interrupted", "会话结束，任务中断"
+            reason = str(_cell(row, "fail_reason") or "")
+            if reason.startswith("超过最长运行时间"):
+                state, note = "failed", reason
+                _set_report_code(gov, tid, "EXECUTION_FAILED")
+            else:
+                state, note = "interrupted", reason or "任务已取消或会话结束，任务中断"
         else:
             status = str(row["status"] or "").strip().upper()
+            if not status:
+                env = _load_envelope(tid, row)
+                if env:
+                    _apply_envelope(gov, tid, env)
+                    row = _fetch(gov, tid) or row
+                    status = str(row["status"] or "").strip().upper()
+                    _set_report_code(gov, tid, "REPORT_PENDING")
             if status == "DONE":
                 state, note = "done", "已交回 STATUS=DONE"
             elif status == "BLOCKED":
                 state, note = "blocked", "已交回 STATUS=BLOCKED"
             elif status:
                 state, note = "failed", f"已交回 STATUS={status}"
+                _set_report_code(gov, tid, "EXECUTION_FAILED")
             elif code == 0:
-                state, note = "failed", "未交回结果"
+                state, note = "failed", "REPORT_CHANNEL_FAILED：未交回结果"
+                _set_report_code(gov, tid, "REPORT_CHANNEL_FAILED")
             else:
                 shown = "未知" if code is None else str(code)
                 state, note = "failed", f"进程退出码 {shown}"
+                _set_report_code(gov, tid, "EXECUTION_FAILED")
+        meta = _grok_end_metadata(str(out))
+        if meta:
+            with G.tx(gov) as c:
+                c.execute(
+                    "UPDATE liantiao_tasks SET grok_session_id=?, input_tokens=?, cache_read_tokens=?,"
+                    " output_tokens=?, total_tokens=?, model_calls=? WHERE id=?",
+                    (meta["grok_session_id"], meta["input_tokens"], meta["cache_read_tokens"],
+                     meta["output_tokens"], meta["total_tokens"], meta["model_calls"], tid),
+                )
+        if status == "DONE" and str(row["report"] or "").strip():
+            _set_report_code(gov, tid, "REPORT_RECEIVED")
         _terminal_locked(gov, row, state, note, code, cost, duration, now)
+        _refresh_plan_for_task(gov, tid)
         _cleanup_run(tid)
         _HALT.discard(tid)
-    start_next()
+    if _gov() == bound:
+        start_next()
 
 
-def _interrupt_session(sid: str) -> None:
-    """queued / running 一律中断，并结束仍在本进程里跟踪的进程树。不自动续跑。"""
+def _interrupt_session(sid: str, reason: str = "") -> None:
+    """queued / running 标为中断，并结束仍在本进程里跟踪的进程树。不自动续跑。
+
+    reason 为「会话到期」时，continue_after_session=1 的任务留下。其他原因全部停下。
+    """
     gov = _gov()
     sid = str(sid or "").strip()
     if not gov or not sid:
         return
     _ready(gov)
+    keep = reason == "会话到期"
     with _RUN_LOCK:
         with G.ro(gov) as c:
             rows = list(c.execute(
@@ -2836,8 +3196,16 @@ def _interrupt_session(sid: str) -> None:
                 (sid,),
             ))
         for row in rows:
+            if keep and int(_cell(row, "continue_after_session") or 0) == 1:
+                continue
             tid = row["id"]
             _HALT.add(tid)
+            try:
+                with G.tx(gov) as c:
+                    c.execute("UPDATE liantiao_tasks SET cancel_requested=1, fail_reason=? WHERE id=?",
+                              ((reason or "会话结束") + "，任务中断", tid))
+            except Exception:
+                pass
             run = _RUNS.get(tid)
             if run:
                 _kill_run(run)
@@ -2858,13 +3226,47 @@ def _recover_orphans(gov: str) -> None:
                 continue
             sess = _session_state(gov, row["session_id"])
             dead = row["state"] == "running" and not _pid_alive(int(row["pid"] or 0))
-            ended = sess in _TERMINAL or not sess
+            cont = int(_cell(row, "continue_after_session") or 0) == 1
+            ended = (sess in _TERMINAL or not sess) and not (sess == "expired" and cont)
+            if row["state"] == "queued" and sess == "expired" and cont:
+                continue
             if not dead and not ended:
                 continue
             if row["state"] == "queued" and not ended:
                 continue
             _HALT.add(tid)
-            note = "进程已不在，任务中断" if dead else "会话结束，任务中断"
+            if dead:
+                env = _load_envelope(tid, row)
+                if env or str(row["status"] or "").strip():
+                    if env and not str(row["status"] or "").strip():
+                        _apply_envelope(gov, tid, env)
+                        row = _fetch(gov, tid) or row
+                    status = str(row["status"] or "").strip().upper()
+                    if status == "DONE":
+                        mapped, note = "done", "已从结果信封恢复 STATUS=DONE"
+                    elif status == "BLOCKED":
+                        mapped, note = "blocked", "已从结果信封恢复 STATUS=BLOCKED"
+                    elif status:
+                        mapped, note = "failed", f"已从结果信封恢复 STATUS={status}"
+                    else:
+                        mapped, note = "interrupted", "进程已不在，任务中断"
+                    _terminal_locked(gov, row, mapped, note, row["exit_code"], None, float(row["duration_sec"] or 0))
+                    _set_report_code(gov, tid, "REPORT_PENDING" if status else "NEEDS_RECONCILIATION")
+                    _refresh_plan_for_task(gov, tid)
+                    continue
+                note = "进程已不在，任务中断"
+                _terminal_locked(gov, row, "interrupted", note, row["exit_code"], None, float(row["duration_sec"] or 0))
+                _set_report_code(gov, tid, "NEEDS_RECONCILIATION")
+                try:
+                    with G.tx(gov) as c:
+                        c.execute(
+                            "UPDATE liantiao_tasks SET fail_reason=? WHERE id=? AND (fail_reason='' OR fail_reason IS NULL OR fail_reason='进程已不在，任务中断')",
+                            ("进程已不在，任务中断 NEEDS_RECONCILIATION", tid),
+                        )
+                except Exception:
+                    pass
+                continue
+            note = "会话结束，任务中断"
             _terminal_locked(gov, row, "interrupted", note, row["exit_code"], None, float(row["duration_sec"] or 0))
 
 
@@ -2883,14 +3285,20 @@ def start_next() -> list:
         with G.ro(gov) as c:
             rows = c.execute(
                 "SELECT t.id FROM liantiao_tasks t JOIN liantiao_sessions s ON s.id=t.session_id "
-                "WHERE t.state='queued' AND t.is_selfcheck=0 AND s.state='active' "
-                "ORDER BY t.created_at, t.id LIMIT ?",
-                (int(slots),),
+                "WHERE t.state='queued' AND t.is_selfcheck=0 AND ("
+                " s.state='active' OR (s.state='expired' AND IFNULL(t.continue_after_session,0)=1)"
+                ") ORDER BY t.created_at, t.id LIMIT 50",
             ).fetchall()
+        launched = 0
         for row in rows:
+            if launched >= slots:
+                break
             tid = row["id"]
+            before = _count_running(gov)
             _launch_locked(tid, False)
-            started.append(tid)
+            if _count_running(gov) > before:
+                launched += 1
+                started.append(tid)
     return started
 
 
@@ -2909,7 +3317,7 @@ def _owner_released(c, sess, owner) -> bool:
 
 
 def _create_task(sid: str, title: str, prompt: str, workdir: str, acceptance: str, selfcheck: bool,
-                 executor=None, fail=None, owner=None) -> dict:
+                 executor=None, fail=None, owner=None, extra=None, launch: bool = True) -> dict:
     gov = _gov()
     owner_n = _norm_actor(owner) if owner else None
     reason, fix = ("", "")
@@ -2951,6 +3359,26 @@ def _create_task(sid: str, title: str, prompt: str, workdir: str, acceptance: st
              state, 1 if selfcheck else 0, dkey, exec_name, report, status, progress, now, finished,
              reason, fix),
         )
+        spec = extra or {}
+        nonce = "" if selfcheck else secrets.token_hex(16)
+        depends_json = spec.get("depends_json") or "[]"
+        if not isinstance(depends_json, str):
+            depends_json = json.dumps(depends_json, ensure_ascii=False)
+        try:
+            max_rt = int(spec.get("max_runtime_sec") or 0)
+        except (TypeError, ValueError):
+            max_rt = 0
+        if max_rt < 0:
+            max_rt = 0
+        c.execute(
+            "UPDATE liantiao_tasks SET submit_nonce=?, continue_after_session=?, plan_id=?, depends_json=?,"
+            " idempotency_key=?, max_runtime_sec=?, report_code=?, context_mode=?, context_from_task=?, tools_json=? WHERE id=?",
+            (nonce, 1 if spec.get("continue_after_session") else 0,
+             str(spec.get("plan_id") or "")[:80], depends_json[:4000],
+             str(spec.get("idempotency_key") or "")[:120], max_rt,
+             "" if fail else "REPORT_PENDING", _context_mode(spec.get("context_mode"), "NEW"),
+              str(spec.get("context_from_task") or "")[:80], str(spec.get("tools_json") or "[]"), tid),
+        )
     gid, _token = _gov_open(actor, sid, tid, title)
     if gid:
         with G.tx(gov) as c:
@@ -2962,10 +3390,11 @@ def _create_task(sid: str, title: str, prompt: str, workdir: str, acceptance: st
         _emit_terminal(gov, tid)
     else:
         _gov_note(tid, "排队", "已入队")
-        if selfcheck:
-            _launch_one(tid, True)
-        else:
-            start_next()
+        if launch:
+            if selfcheck:
+                _launch_one(tid, True)
+            else:
+                start_next()
     row = _fetch(gov, tid)
     return {
         "ok": True, "id": tid, "state": row["state"] if row else state,
@@ -2974,12 +3403,832 @@ def _create_task(sid: str, title: str, prompt: str, workdir: str, acceptance: st
     }
 
 
+_QUAL_PROGRESS = "zero__liantiao_progress"
+_QUAL_SUBMIT = "zero__liantiao_submit"
+_MCP_LOCK = threading.Lock()
+_MCP_CACHE = {"fp": "", "at": 0.0, "ok": False, "why": "", "fix": "", "progress": "", "submit": ""}
+
+
+def _reset_mcp_cache() -> None:
+    _MCP_CACHE.update({"fp": "", "at": 0.0, "ok": False, "why": "", "fix": "", "progress": "", "submit": ""})
+
+
+def _progress_cursor(view: dict) -> int:
+    progress = view.get("progress") if isinstance(view, dict) else None
+    return len(progress) if isinstance(progress, list) else 0
+
+
+def _qualified_tools() -> tuple[str, str]:
+    return (
+        str(NS.get("mcp_tool_progress") or _QUAL_PROGRESS),
+        str(NS.get("mcp_tool_submit") or _QUAL_SUBMIT),
+    )
+
+
+def _skip_mcp(exe: str) -> bool:
+    name = Path(str(exe or "")).name.lower()
+    if name.startswith("fake_grok"):
+        return True
+    return not str(os.environ.get("MCP_PORT") or "").strip() or not str(os.environ.get("MCP_TOKEN") or "").strip()
+
+
+def _mcp_fingerprint() -> str:
+    port = str(os.environ.get("MCP_PORT") or "").strip()
+    token = str(os.environ.get("MCP_TOKEN") or "").strip()
+    return hashlib.sha256(f"{port}\n{token}".encode()).hexdigest()[:16]
+
+
+def _mcp_post(url: str, payload: dict, headers: dict):
+    raw = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=_HTTP_SEC) as resp:
+        body = resp.read(256 * 1024)
+        hdrs = {str(k).lower(): v for k, v in resp.headers.items()}
+        return int(getattr(resp, "status", 0) or resp.getcode() or 0), hdrs, body
+
+
+def _parse_tool_names(body: bytes) -> list:
+    text = body.decode("utf-8", "replace")
+    if "\ndata:" in "\n" + text:
+        chunks = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
+        text = chunks[-1] if chunks else ""
+    try:
+        data = json.loads(text or "{}")
+    except json.JSONDecodeError:
+        return []
+    tools = ((data.get("result") or {}) if isinstance(data, dict) else {}).get("tools") or []
+    names = []
+    if isinstance(tools, list):
+        for item in tools:
+            if isinstance(item, dict) and item.get("name"):
+                names.append(str(item["name"]))
+    return names
+
+
+def _pick_tool(names: list, bare: str) -> str:
+    for name in names:
+        if name == bare or name.endswith("__" + bare) or name.endswith("/" + bare):
+            return name
+    return ""
+
+
+def _save_mcp_health(gov: str, state: str, detail: str, fingerprint: str) -> None:
+    if not gov:
+        return
+    try:
+        with G.tx(gov) as c:
+            c.execute(
+                "INSERT INTO liantiao_mcp_health(id, state, detail, checked_at, fingerprint) VALUES(1,?,?,?,?)"
+                " ON CONFLICT(id) DO UPDATE SET state=excluded.state, detail=excluded.detail,"
+                " checked_at=excluded.checked_at, fingerprint=excluded.fingerprint",
+                (state[:40], detail[:200], time.time(), fingerprint[:64]),
+            )
+    except Exception:
+        return
+
+
+def _mcp_probe(gov: str = "") -> tuple[bool, str, str, str, str]:
+    """核对当前进程环境里的回环 MCP。不读、不写 Grok 配置，也不把地址写进日志。"""
+    port = str(os.environ.get("MCP_PORT") or "").strip()
+    token = str(os.environ.get("MCP_TOKEN") or "").strip()
+    if not port or not token:
+        return True, "", "", "", ""
+    fp = _mcp_fingerprint()
+    now = time.time()
+    if _MCP_CACHE["fp"] == fp and now - float(_MCP_CACHE["at"] or 0) < 30 and _MCP_CACHE["ok"]:
+        return True, "", "", _MCP_CACHE["progress"], _MCP_CACHE["submit"]
+    if _MCP_CACHE["fp"] == fp and now - float(_MCP_CACHE["at"] or 0) < 15 and not _MCP_CACHE["ok"]:
+        return False, _MCP_CACHE["why"], _MCP_CACHE["fix"], "", ""
+    if not _MCP_LOCK.acquire(timeout=5):
+        return False, "EXECUTOR_MCP_UNREACHABLE", "已有自检在进行，稍后再派活", "", ""
+    try:
+        url = f"http://127.0.0.1:{port}/{token}/mcp"
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        try:
+            status, hdrs, _body = _mcp_post(url, {
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26", "capabilities": {},
+                    "clientInfo": {"name": "zero-heal", "version": "1"},
+                },
+            }, headers)
+        except Exception:
+            why, fix = "EXECUTOR_MCP_UNREACHABLE", "确认 ZERO 正在运行，并且 zero 指向这次启动的回环地址"
+            _MCP_CACHE.update({"fp": fp, "at": time.time(), "ok": False, "why": why, "fix": fix, "progress": "", "submit": ""})
+            _save_mcp_health(gov, "修复失败", "回环握手失败", fp)
+            return False, why, fix, "", ""
+        if status != 200:
+            why, fix = "EXECUTOR_MCP_UNREACHABLE", "确认 ZERO 正在运行，并且 zero 指向这次启动的回环地址"
+            _MCP_CACHE.update({"fp": fp, "at": time.time(), "ok": False, "why": why, "fix": fix, "progress": "", "submit": ""})
+            _save_mcp_health(gov, "修复失败", "回环握手失败", fp)
+            return False, why, fix, "", ""
+        sid = str(hdrs.get("mcp-session-id") or "")
+        if sid:
+            headers["Mcp-Session-Id"] = sid
+        try:
+            _mcp_post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, headers)
+        except Exception:
+            pass
+        try:
+            status2, _hdr2, body2 = _mcp_post(
+                url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, headers,
+            )
+        except Exception:
+            status2, body2 = 0, b""
+        names = _parse_tool_names(body2) if status2 == 200 else []
+        progress = _pick_tool(names, "liantiao_progress")
+        submit = _pick_tool(names, "liantiao_submit")
+        if not progress or not submit:
+            why = "EXECUTOR_MCP_TOOLS_MISSING"
+            fix = "确认用户级 MCP 名是 zero，并且工具列表里有 liantiao_progress 和 liantiao_submit"
+            _MCP_CACHE.update({"fp": fp, "at": time.time(), "ok": False, "why": why, "fix": fix, "progress": "", "submit": ""})
+            _save_mcp_health(gov, "修复失败", "工具列表缺少进度或交回", fp)
+            return False, why, fix, "", ""
+        qual_p = progress if progress != "liantiao_progress" else _QUAL_PROGRESS
+        qual_s = submit if submit != "liantiao_submit" else _QUAL_SUBMIT
+        _MCP_CACHE.update({
+            "fp": fp, "at": time.time(), "ok": True, "why": "", "fix": "",
+            "progress": qual_p, "submit": qual_s,
+        })
+        _save_mcp_health(gov, "健康", "回环工具列表包含进度和交回", fp)
+        return True, "", "", qual_p, qual_s
+    finally:
+        _MCP_LOCK.release()
+
+
+def repair_zero_config_text(text: str, expected_url: str) -> tuple[str, bool]:
+    """只改 [mcp_servers.zero] 的 url。其他段原样保留。地址相同则不改。"""
+    quoted = json.dumps(str(expected_url or ""), ensure_ascii=False)
+    line = "url = " + quoted
+    match = re.search(r"(?m)^\[mcp_servers\.zero\][ \t]*$", text)
+    if not match:
+        body = text
+        if body and not body.endswith("\n"):
+            body += "\n"
+        return body + "\n[mcp_servers.zero]\n" + line + "\nenabled = true\n", True
+    nxt = re.search(r"(?m)^\[", text[match.end():])
+    end = match.end() + nxt.start() if nxt else len(text)
+    block = text[match.start():end]
+    found = re.search(r"""(?m)^url[ \t]*=[ \t]*(['"])(.*?)\1[ \t]*$""", block)
+    if found and found.group(2) == expected_url:
+        return text, False
+    if found:
+        block = block[:found.start()] + line + block[found.end():]
+    else:
+        if not block.endswith("\n"):
+            block += "\n"
+        block += line + "\n"
+    return text[:match.start()] + block + text[end:], True
+
+
+def _depends_list(raw) -> list:
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, list):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    text = str(raw).strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(data, list):
+            return []
+        return [str(item).strip() for item in data if str(item).strip()]
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def _depends_ids_met(gov: str, ids: list) -> bool:
+    if not ids:
+        return True
+    with G.ro(gov) as c:
+        for tid in ids:
+            row = c.execute("SELECT acceptance_status FROM liantiao_tasks WHERE id=?", (tid,)).fetchone()
+            if not row or str(_cell(row, "acceptance_status") or "PENDING") != "PASSED":
+                return False
+    return True
+
+
+def _depends_met(gov: str, row) -> bool:
+    return _depends_ids_met(gov, _depends_list(_cell(row, "depends_json", "[]")))
+
+
+def _allow_task_writer(actor: dict, row, task_nonce: str) -> bool:
+    if _is_ui(actor) or _executor_actor(actor):
+        return True
+    key = str(actor.get("key") or "")
+    owner = str(row["dispatcher_key"] or "")
+    if key and owner and key == owner:
+        return True
+    nonce = str(_cell(row, "submit_nonce") or "")
+    given = str(task_nonce or "")
+    if nonce and given:
+        try:
+            if hmac.compare_digest(nonce, given):
+                return True
+        except Exception:
+            return False
+    return not nonce
+
+
+def _envelope_path(tid: str):
+    try:
+        job = _job_dir()
+    except Exception:
+        return None
+    return job / "liantiao" / "results" / f"{tid}.json"
+
+
+def write_result_envelope(directory, payload: dict):
+    """先写临时文件再改名。调用方自己保证 payload 里没有 ZERO 令牌。"""
+    tid = str((payload or {}).get("task_id") or "").strip()
+    dest_dir = Path(directory)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{tid}.json"
+    tmp = dest.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, dest)
+    return dest
+
+
+def _load_envelope(tid: str, row):
+    path = _envelope_path(tid)
+    if path is None or not path.is_file():
+        return None
+    try:
+        if path.stat().st_size > 2 * 1024 * 1024:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if str(data.get("task_id") or "") != str(tid):
+        return None
+    if str(data.get("session_id") or "") != str(row["session_id"] or ""):
+        return None
+    nonce = str(_cell(row, "submit_nonce") or "")
+    given = str(data.get("nonce") or "")
+    if nonce:
+        if not given:
+            return None
+        try:
+            if not hmac.compare_digest(nonce, given):
+                return None
+        except Exception:
+            return None
+    status = str(data.get("status") or "").strip().upper()
+    if status not in _SUBMIT_STATUS:
+        return None
+    report = "" if data.get("report") is None else str(data.get("report"))
+    checksum = str(data.get("checksum") or "").strip().lower()
+    if checksum:
+        digest = hashlib.sha256(report.encode("utf-8")).hexdigest()
+        try:
+            if not hmac.compare_digest(digest, checksum):
+                return None
+        except Exception:
+            return None
+    return data
+
+
+def _apply_envelope(gov: str, tid: str, data: dict) -> None:
+    files = _files_json(data.get("changed_files"))
+    report = "" if data.get("report") is None else str(data.get("report"))[:100000]
+    status = str(data.get("status") or "").strip().upper()[:40]
+    with G.tx(gov) as c:
+        c.execute(
+            "UPDATE liantiao_tasks SET report=CASE WHEN report='' THEN ? ELSE report END,"
+            " changed_files_json=CASE WHEN changed_files_json='' OR changed_files_json='[]' THEN ? ELSE changed_files_json END,"
+            " status=CASE WHEN status='' THEN ? ELSE status END,"
+            " result_deadline=CASE WHEN status='' THEN ? ELSE result_deadline END WHERE id=?",
+            (report, files, status, time.time() + 30, tid),
+        )
+
+
+def _ingest_task_reports(gov: str) -> None:
+    """Consume task-scoped local output; never ask the model to discover credentials."""
+    with G.ro(gov) as c:
+        rows = list(c.execute("SELECT * FROM liantiao_tasks WHERE state='running'"))
+    for row in rows:
+        tid = row["id"]
+        path = _envelope_path(tid)
+        if path is None:
+            continue
+        progress = path.parent / f"{tid}.progress.json"
+        try:
+            if progress.is_file() and progress.stat().st_size <= 16384:
+                data = json.loads(progress.read_text(encoding="utf-8"))
+                nonce = str(_cell(row, "submit_nonce") or "")
+                valid = (data.get("task_id") == tid and data.get("session_id") == row["session_id"]
+                         and hmac.compare_digest(str(data.get("nonce") or ""), nonce))
+                text = str(data.get("text") or "")[:500]
+                old = _progress_list(row["progress_json"])
+                if valid and text and (not old or old[-1].get("text") != text):
+                    report_progress({"key": "local-task-bridge"}, row["session_id"], tid, text, nonce)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        if not str(row["status"] or ""):
+            data = _load_envelope(tid, row)
+            if data:
+                submit_result({"key": "local-task-bridge"}, row["session_id"], tid,
+                              data.get("report", ""), data.get("changed_files", []),
+                              data["status"], str(data.get("nonce") or ""))
+
+
+def _settle_submitted(gov: str) -> None:
+    """A final report means execution is finished; bound a stuck CLI's cleanup to 30 seconds."""
+    with G.ro(gov) as c:
+        rows = list(c.execute("SELECT * FROM liantiao_tasks WHERE state='running' AND status<>''"))
+    now = time.time()
+    with _RUN_LOCK:
+        for row in rows:
+            deadline = float(_cell(row, "result_deadline") or 0)
+            if deadline and now >= deadline and row["id"] not in _HALT:
+                run = _RUNS.get(row["id"])
+                if run:
+                    _kill_run(run)  # No cancellation marker: _finalize consumes the submitted result.
+
+
+def _set_report_code(gov: str, tid: str, code: str) -> None:
+    if not gov or not tid or not code:
+        return
+    try:
+        with G.tx(gov) as c:
+            c.execute(
+                "UPDATE liantiao_tasks SET report_code=? WHERE id=? AND (report_code='' OR report_code='REPORT_PENDING')",
+                (str(code)[:80], tid),
+            )
+    except Exception:
+        return
+
+
+def _session_runnable(gov: str, row) -> bool:
+    sess = _session_state(gov, row["session_id"])
+    if sess == "active":
+        return True
+    return sess == "expired" and int(_cell(row, "continue_after_session") or 0) == 1
+
+
+def _beat_alive(gov: str) -> None:
+    """进程还在只更新心跳，不把沉默当成有进展。"""
+    now = time.time()
+    try:
+        with G.ro(gov) as c:
+            rows = list(c.execute("SELECT id, pid FROM liantiao_tasks WHERE state='running'"))
+    except Exception:
+        return
+    for row in rows:
+        if not _pid_alive(int(row["pid"] or 0)):
+            continue
+        try:
+            with G.tx(gov) as c:
+                c.execute(
+                    "UPDATE liantiao_tasks SET last_heartbeat_at=? WHERE id=? AND state='running'",
+                    (now, row["id"]),
+                )
+        except Exception:
+            return
+
+
+def _enforce_runtime(gov: str) -> None:
+    """只在创建时写了 max_runtime_sec 时到点停止。安静的编译或渲染不会因此被判失败。"""
+    now = time.time()
+    try:
+        with G.ro(gov) as c:
+            rows = list(c.execute("SELECT * FROM liantiao_tasks WHERE state='running'"))
+    except Exception:
+        return
+    with _RUN_LOCK:
+        _enforce_runtime_rows(gov, rows, now)
+
+
+def _enforce_runtime_rows(gov: str, rows, now: float) -> None:
+    for row in rows:
+        cap = int(_cell(row, "max_runtime_sec") or 0)
+        started = float(row["started_at"] or 0)
+        if cap <= 0 or not started or now - started <= cap or str(row["status"] or "") in _SUBMIT_STATUS:
+            continue
+        tid = row["id"]
+        _HALT.add(tid)
+        try:
+            with G.tx(gov) as c:
+                c.execute("UPDATE liantiao_tasks SET cancel_requested=1, fail_reason=? WHERE id=?",
+                          (f"超过最长运行时间（{cap} 秒）", tid))
+        except Exception:
+            pass
+        run = _RUNS.get(tid)
+        if run:
+            _kill_run(run)
+            continue
+        fresh = _fetch(gov, tid) or row
+        if fresh["state"] == "running":
+            _terminal_locked(gov, fresh, "failed", "超过最长运行时间", fresh["exit_code"], None, now - started, now)
+            _set_report_code(gov, tid, "EXECUTION_FAILED")
+
+
+def _event_delivery(row) -> str:
+    gov = _gov()
+    if not gov:
+        return "未投递"
+    try:
+        import zero_events as ZE
+        return ZE.delivery_label(gov, row["id"])
+    except Exception:
+        return "未投递"
+
+
+def _compute_plan_state(rows) -> str:
+    if not rows:
+        return "PLANNED"
+    acc = [str(_cell(row, "acceptance_status") or "PENDING") for row in rows]
+    states = [str(row["state"] or "") for row in rows]
+    if all(item == "PASSED" for item in acc):
+        return "COMPLETED"
+    if any(item == "NEEDS_APPROVAL" or state == "blocked" for item, state in zip(acc, states)):
+        return "WAITING_USER"
+    if any(item == "REJECTED" for item in acc) and not any(state in ("queued", "running") for state in states):
+        return "FAILED"
+    if any(state == "failed" and item != "PASSED" for state, item in zip(states, acc)) and not any(
+        state in ("queued", "running") for state in states
+    ):
+        return "FAILED"
+    if any(state in ("done", "failed", "blocked", "interrupted") and item == "PENDING" for state, item in zip(states, acc)):
+        return "WAITING_REVIEW"
+    if any(state == "running" for state in states):
+        return "RUNNING"
+    if any(state == "queued" for state in states):
+        return "WAITING_AGENT"
+    return "PLANNED"
+
+
+def _save_plan_state(gov: str, plan_id: str, state: str) -> None:
+    if not gov or not plan_id:
+        return
+    try:
+        with G.tx(gov) as c:
+            c.execute(
+                "UPDATE liantiao_plans SET state=?, updated_at=? WHERE id=?",
+                (state, time.time(), plan_id),
+            )
+    except Exception:
+        return
+
+
+def _plan_tasks(gov: str, plan_id: str) -> list:
+    with G.ro(gov) as c:
+        return list(c.execute(
+            "SELECT * FROM liantiao_tasks WHERE plan_id=? ORDER BY created_at, id",
+            (plan_id,),
+        ))
+
+
+def _plan_row_state(gov: str, plan_id: str) -> str:
+    try:
+        with G.ro(gov) as c:
+            row = c.execute("SELECT state FROM liantiao_plans WHERE id=?", (plan_id,)).fetchone()
+    except Exception:
+        return ""
+    return str(row["state"] or "") if row else ""
+
+
+def _refresh_plan(gov: str, plan_id: str) -> str:
+    if not gov or not plan_id:
+        return ""
+    try:
+        rows = _plan_tasks(gov, plan_id)
+    except Exception:
+        return ""
+    state = _compute_plan_state(rows)
+    _save_plan_state(gov, plan_id, state)
+    return state
+
+
+def _refresh_plan_for_task(gov: str, tid: str) -> None:
+    if not gov or not tid:
+        return
+    row = _fetch(gov, tid)
+    if not row:
+        return
+    plan_id = str(_cell(row, "plan_id") or "")
+    if plan_id:
+        _refresh_plan(gov, plan_id)
+
+
+def _plan_public(gov: str, plan, rows) -> dict:
+    steps = []
+    for row in rows:
+        steps.append({
+            "task_id": row["id"],
+            "title": row["title"] or "",
+            "state": row["state"] or "",
+            "acceptance_status": str(_cell(row, "acceptance_status") or "PENDING"),
+            "event_delivery": _event_delivery(row),
+            "report_code": str(_cell(row, "report_code") or ""),
+            "context_mode": str(_cell(row, "context_effective") or _cell(row, "context_mode") or "NEW"),
+            "resume_from_task": str(_cell(row, "resume_from_task") or ""),
+            "grok_session_id": str(_cell(row, "grok_session_id") or ""),
+            "tools": GC.selected_tools(_cell(row, "tools_json") or "[]"),
+        })
+    state = str(plan["state"] or "")
+    nxt = "用 liantiao_plan_status 查看"
+    if state == "WAITING_REVIEW":
+        nxt = "用 liantiao_review 验收已结束的步骤"
+    elif state == "WAITING_USER":
+        nxt = "这一步要用户处理，处理完再 liantiao_dispatch_next"
+    elif state == "WAITING_AGENT":
+        nxt = "用 liantiao_dispatch_next 派下一条依赖已满足的子任务"
+    elif state == "RUNNING":
+        nxt = "用 liantiao_status 查看正在执行的子任务"
+    elif state == "COMPLETED":
+        nxt = "计划已完成"
+    elif state == "FAILED":
+        nxt = "查看失败子任务的原因，需要的话用新的幂等键重派"
+    return {
+        "plan_id": plan["id"],
+        "title": plan["title"] or "",
+        "state": state,
+        "request": plan["request"] or "",
+        "acceptance": plan["acceptance"] or "",
+        "steps": steps,
+        "next_action": nxt,
+    }
+
+
+def plan_create(actor, sid, title, request, steps, acceptance: str = "", workdir: str = "") -> dict:
+    actor = _norm_actor(actor)
+    sid = str(sid or "").strip()
+    gov = _gov()
+    if not gov:
+        return _denied("LIANTIAO_DISABLED", "没有治理库", sid)
+    _ready(gov)
+    title = str(title or "").strip()
+    request = "" if request is None else str(request)
+    if not title:
+        return _fail_call("缺少标题", sid)
+    if not request.strip():
+        return _fail_call("缺少任务原文", sid)
+    if not isinstance(steps, list) or not steps:
+        return _fail_call("缺少任务原文", sid)
+    blocked = _dispatch_blocked(gov)
+    if blocked:
+        return _fail_call(blocked, sid)
+    gate = assert_dispatcher(actor, sid)
+    if not gate.get("ok"):
+        return gate
+    root = _workroot()
+    workdir = str(workdir or root or "").strip()
+    path = Path(workdir) if workdir else Path("")
+    if not root or not workdir or not path.is_dir() or not _inside(path, Path(root)):
+        reason = "未配置工作根目录" if not root else ("工作目录不存在" if not path.is_dir() else "工作目录不在工作根目录内")
+        return _fail_call(reason, workdir[:300])
+    # Validate every step before storing the plan (no partial plans on bad tool lists).
+    try:
+        for step in steps:
+            if not isinstance(step, dict):
+                return _fail_call("缺少任务原文", sid)
+            _context_mode(step.get("context_mode"), "AUTO")
+            _validated_tools_json(gov, step.get("tools") or step.get("tools_json") or "")
+    except ValueError as exc:
+        return {"ok": False, "code": "BAD_ARGUMENT", "reason": str(exc)[:300],
+                "detail": "请修正任务工具配置"}
+    ready, why, fix = _executor_ready(gov, "grok_build")
+    if not ready:
+        code = why if re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", why or "") else "REJECTED"
+        return {"ok": False, "code": code, "reason": why, "detail": fix, "id": "", "released": False}
+    now = time.time()
+    with G.tx(gov) as c:
+        best = 0
+        for item in c.execute("SELECT id FROM liantiao_plans"):
+            matched = re.fullmatch(r"P-(\d+)", str(item["id"] or ""))
+            if matched:
+                best = max(best, int(matched.group(1)))
+        plan_id = f"P-{best + 1:04d}"
+        c.execute(
+            "INSERT INTO liantiao_plans(id, session_id, title, request, acceptance, work_root, agents_json,"
+            " caps_json, state, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (plan_id, sid, title[:200], request[:100000], str(acceptance or "")[:20000], str(path)[:1000],
+             json.dumps(["grok_build"]), json.dumps({"task_scoped_authorization": True}), "PLANNED", now, now),
+        )
+    index_to_id = {}
+    created = []
+    for i, step in enumerate(steps):
+        if not isinstance(step, dict):
+            return _fail_call("缺少任务原文", sid)
+        got = _create_task(
+            sid, str(step.get("title") or f"步骤{i + 1}"), str(step.get("prompt") or request),
+            str(path), str(step.get("acceptance") or acceptance or ""), False,
+            executor="grok_build", owner=actor, launch=False,
+            extra={
+                "plan_id": plan_id,
+                "depends_json": "[]",
+                "max_runtime_sec": step.get("max_runtime_sec") or 0,
+                "continue_after_session": bool(step.get("continue_after_session", True)),
+                "context_mode": _context_mode(step.get("context_mode"), "AUTO"),
+                "context_from_task": "",
+                "tools_json": _validated_tools_json(gov, step.get("tools") or step.get("tools_json") or ""),
+            },
+        )
+        if not got.get("ok"):
+            return got
+        index_to_id[i] = got["id"]
+        created.append(got["id"])
+    with G.tx(gov) as c:
+        for i, step in enumerate(steps):
+            ids = []
+            for dep in _depends_list(step.get("depends")):
+                if dep.isdigit() and int(dep) in index_to_id:
+                    ids.append(index_to_id[int(dep)])
+                else:
+                    ids.append(dep)
+            c.execute(
+                "UPDATE liantiao_tasks SET depends_json=? WHERE id=?",
+                (json.dumps(ids, ensure_ascii=False), index_to_id[i]),
+            )
+    _refresh_plan(gov, plan_id)
+    start_next()
+    return {
+        "ok": True, "id": plan_id, "plan_id": plan_id, "task_ids": created,
+        "state": _plan_row_state(gov, plan_id), "code": "", "detail": "",
+    }
+
+
+def plan_status(actor, sid, plan_id: str = "") -> dict:
+    actor = _norm_actor(actor)
+    sid = str(sid or "").strip()
+    plan_id = str(plan_id or "").strip()
+    gov = _gov()
+    if not gov:
+        return _denied("LIANTIAO_DISABLED", "没有治理库", sid)
+    _sess, err = _require_member(actor, sid, "plan_status")
+    if err:
+        return err
+    _ready(gov)
+    with G.ro(gov) as c:
+        if plan_id:
+            plans = list(c.execute(
+                "SELECT * FROM liantiao_plans WHERE id=? AND session_id=?",
+                (plan_id, sid),
+            ))
+        else:
+            plans = list(c.execute(
+                "SELECT * FROM liantiao_plans WHERE session_id=? ORDER BY created_at, id",
+                (sid,),
+            ))
+    if plan_id and not plans:
+        return {"ok": False, "code": "PLAN_NOT_FOUND", "reason": "计划不存在", "detail": plan_id, "id": plan_id, "released": False}
+    views = []
+    for plan in plans:
+        _refresh_plan(gov, plan["id"])
+        with G.ro(gov) as c:
+            fresh = c.execute("SELECT * FROM liantiao_plans WHERE id=?", (plan["id"],)).fetchone()
+        rows = _plan_tasks(gov, plan["id"])
+        views.append(_plan_public(gov, fresh or plan, rows))
+    warning = []
+    try:
+        import zero_events as ZE
+        warning = ZE.renewal_warnings(gov, sid, 300)
+    except Exception:
+        warning = []
+    return {"ok": True, "id": sid, "plans": views, "subscription_warning": warning, "code": "", "detail": ""}
+
+
+def _authorized_plan_after_expiry(actor, sid: str, plan_id: str) -> bool:
+    """Only a plan registered before natural expiry can continue; never authorize new work."""
+    gov = _gov()
+    if not gov:
+        return False
+    with G.ro(gov) as c:
+        sess = c.execute("SELECT * FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
+        if not sess or sess["state"] != "expired" or sess["close_reason"] != "会话到期":
+            return False
+        party = c.execute("SELECT released, decision FROM liantiao_parties WHERE session_id=? AND dispatcher_key=?",
+                          (sid, actor.get("key") or "")).fetchone()
+        if not party or not int(party["released"] or 0) or party["decision"] == "rejected":
+            return False
+        plan = c.execute("SELECT * FROM liantiao_plans WHERE id=? AND session_id=?", (plan_id, sid)).fetchone()
+        if not plan or float(plan["created_at"] or 0) > float(sess["expires_at"] or 0):
+            return False
+        try:
+            allowed = json.loads(plan["caps_json"] or "{}").get("task_scoped_authorization") is True
+        except (ValueError, AttributeError):
+            return False
+        rows = list(c.execute("SELECT * FROM liantiao_tasks WHERE plan_id=? AND session_id=?", (plan_id, sid)))
+        return allowed and bool(rows) and all(_task_owned(actor, row) for row in rows)
+
+
+def dispatch_next(actor, sid, plan_id) -> dict:
+    actor = _norm_actor(actor)
+    sid = str(sid or "").strip()
+    plan_id = str(plan_id or "").strip()
+    gov = _gov()
+    if not gov:
+        return _denied("LIANTIAO_DISABLED", "没有治理库", sid)
+    _ready(gov)
+    blocked = _dispatch_blocked(gov)
+    if blocked:
+        return _fail_call(blocked, sid)
+    if not _authorized_plan_after_expiry(actor, sid, plan_id):
+        gate = assert_dispatcher(actor, sid)
+        if not gate.get("ok"):
+            return gate
+    with G.ro(gov) as c:
+        plan = c.execute(
+            "SELECT * FROM liantiao_plans WHERE id=? AND session_id=?",
+            (plan_id, sid),
+        ).fetchone()
+    if not plan:
+        return {"ok": False, "code": "PLAN_NOT_FOUND", "reason": "计划不存在", "detail": plan_id, "id": plan_id, "released": False}
+    rows = _plan_tasks(gov, plan_id)
+    state = _compute_plan_state(rows)
+    if state == "WAITING_USER":
+        _save_plan_state(gov, plan_id, state)
+        return {"ok": False, "code": "WAITING_USER", "reason": "等待用户", "detail": plan_id, "id": plan_id, "state": state, "released": False}
+    if state in ("COMPLETED", "FAILED", "CANCELLED"):
+        _save_plan_state(gov, plan_id, state)
+        return {"ok": True, "id": plan_id, "state": state, "task_id": "", "code": "", "detail": ""}
+    running = [row for row in rows if row["state"] == "running"]
+    if running:
+        _save_plan_state(gov, plan_id, "RUNNING")
+        return {"ok": True, "id": plan_id, "state": "RUNNING", "task_id": running[0]["id"], "code": "", "detail": "已有任务在执行"}
+    for row in rows:
+        if row["state"] != "queued":
+            continue
+        if not _depends_met(gov, row):
+            _save_plan_state(gov, plan_id, "WAITING_REVIEW")
+            return {
+                "ok": False, "code": "WAITING_REVIEW", "reason": "前置任务尚未验收通过",
+                "detail": row["id"], "id": plan_id, "state": "WAITING_REVIEW", "released": False,
+            }
+        if not _session_runnable(gov, row):
+            return _fail_call("会话已结束", sid)
+        _launch_one(row["id"], False)
+        fresh = _fetch(gov, row["id"])
+        _refresh_plan(gov, plan_id)
+        return {
+            "ok": True, "id": plan_id, "state": _plan_row_state(gov, plan_id),
+            "task_id": row["id"], "task_state": fresh["state"] if fresh else "", "code": "", "detail": "",
+        }
+    _save_plan_state(gov, plan_id, state)
+    return {"ok": True, "id": plan_id, "state": state, "task_id": "", "code": "", "detail": ""}
+
+
+def liantiao_plan_create(session_id: str, title: str, request: str, steps_json: str, acceptance: str = "", workdir: str = "") -> str:
+    """登记总计划和子任务。"""
+    try:
+        steps = json.loads(steps_json) if isinstance(steps_json, str) else steps_json
+    except json.JSONDecodeError:
+        steps = None
+    if not isinstance(steps, list):
+        _fail(_fail_call("缺少任务原文", str(session_id or "")))
+    got = plan_create(_caller(), session_id, title, request, steps, acceptance, workdir)
+    _fail(got)
+    return _dump({
+        "ok": True,
+        "plan_id": got.get("plan_id") or got.get("id") or "",
+        "session_id": str(session_id or "").strip(),
+        "state": got.get("state") or "",
+        "task_ids": got.get("task_ids") or [],
+        "message": "已登记计划。前置步骤验收通过后才会派下一步。",
+    })
+
+
+def liantiao_plan_status(session_id: str, plan_id: str = "") -> str:
+    """查看计划。"""
+    got = plan_status(_caller(), session_id, plan_id)
+    _fail(got)
+    body = dict(got)
+    body["message"] = "计划进度。执行、投递和验收是三件事。"
+    body["ok"] = True
+    return _dump(body)
+
+
+def liantiao_dispatch_next(session_id: str, plan_id: str) -> str:
+    """派下一条依赖已满足的子任务。"""
+    got = dispatch_next(_caller(), session_id, plan_id)
+    _fail(got)
+    return _dump({
+        "ok": True,
+        "plan_id": str(plan_id or "").strip(),
+        "session_id": str(session_id or "").strip(),
+        "state": got.get("state") or "",
+        "task_id": got.get("task_id") or "",
+        "message": "已处理下一步" if got.get("task_id") else "当前没有可派的下一步",
+    })
+
+
 def _launch_one(tid: str, force: bool) -> None:
     with _RUN_LOCK:
         _launch_locked(tid, force)
 
 
-def dispatch(actor, sid, title, prompt, workdir, acceptance, executor: str = "") -> dict:
+def dispatch(actor, sid, title, prompt, workdir, acceptance, executor: str = "",
+             continue_after_session: bool = False, plan_id: str = "", depends: str = "",
+             idempotency_key: str = "", max_runtime_sec: int = 0,
+             context_mode: str = "", context_from_task: str = "", tools_json: str = "") -> dict:
     """派发正式任务。派单方已放行后才检查执行方；执行方不可用时这个任务失败，不拖垮同会话的其他任务。"""
     actor = _norm_actor(actor)
     sid = str(sid or "").strip()
@@ -3025,15 +4274,56 @@ def dispatch(actor, sid, title, prompt, workdir, acceptance, executor: str = "")
     if int(existing or 0) >= cap:
         reject(actor, "dispatch", "会话任务已达上限", sid)
         return _fail_call("会话任务已达上限", sid)
+    idem = str(idempotency_key or "").strip()[:120]
+    if idem:
+        with G.ro(gov) as c:
+            prev = c.execute(
+                "SELECT id, state, gov_task_id, executor, fail_reason, fail_fix FROM liantiao_tasks"
+                " WHERE session_id=? AND idempotency_key=? AND idempotency_key<>'' ORDER BY created_at LIMIT 1",
+                (sid, idem),
+            ).fetchone()
+        if prev:
+            return {
+                "ok": True, "id": prev["id"], "state": prev["state"] or "",
+                "gov_task_id": prev["gov_task_id"] or "", "code": "", "detail": "idempotent",
+                "executor": prev["executor"] or "", "fail_reason": prev["fail_reason"] or "",
+                "fail_fix": prev["fail_fix"] or "", "idempotent": True,
+            }
+    dep_ids = _depends_list(depends)
+    if dep_ids and not _depends_ids_met(gov, dep_ids):
+        reject(actor, "dispatch", "前置任务尚未验收通过", sid)
+        return {
+            "ok": False, "code": "DEPENDS_NOT_PASSED", "reason": "前置任务尚未验收通过",
+            "detail": ",".join(dep_ids), "id": "", "released": False,
+        }
+    try:
+        validated_tools = _validated_tools_json(gov, tools_json)
+        validated_context = _context_mode(context_mode, str(G.get_policy(gov).get("liantiao.context_default") or "AUTO"))
+    except ValueError as exc:
+        return {"ok": False, "code": "BAD_ARGUMENT", "reason": str(exc)[:300],
+                "detail": "请重新查询 liantiao_capabilities 并选择有效工具"}
+    extra = {
+        "continue_after_session": bool(continue_after_session),
+        "plan_id": str(plan_id or "")[:80],
+        "depends_json": json.dumps(dep_ids, ensure_ascii=False),
+        "idempotency_key": idem,
+        "max_runtime_sec": max_runtime_sec,
+        "context_mode": validated_context,
+        "context_from_task": str(context_from_task or "")[:80],
+        "tools_json": validated_tools,
+    }
+    if extra["context_from_task"] and extra["context_from_task"] not in dep_ids:
+        # Explicit reference also establishes an approval dependency; never inherit arbitrary history.
+        return {"ok": False, "code": "DEPENDS_NOT_PASSED", "reason": "必须将要复用的任务列为依赖", "detail": extra["context_from_task"]}
     ready, why, fix = _executor_ready(gov, canon)
     if not ready:
         return _create_task(
             sid, title, prompt, str(Path(workdir)), acceptance, False,
-            executor=canon, fail=(why, fix), owner=actor,
+            executor=canon, fail=(why, fix), owner=actor, extra=extra,
         )
     return _create_task(
         sid, title, prompt, str(Path(workdir)), acceptance, False,
-        executor=canon, owner=actor,
+        executor=canon, owner=actor, extra=extra,
     )
 
 
@@ -3096,7 +4386,7 @@ def _require_owner(actor, sid: str, action: str):
     return _require_member(actor, sid, action)
 
 
-def report_progress(actor, sid, task_id, text) -> dict:
+def report_progress(actor, sid, task_id, text, task_nonce: str = "") -> dict:
     """执行方汇报进度。会话编号和任务编号必须对上，且任务仍在执行。"""
     actor = _norm_actor(actor)
     sid = str(sid or "").strip()
@@ -3109,20 +4399,28 @@ def report_progress(actor, sid, task_id, text) -> dict:
         row, err = _require_running(actor, sid, task_id, "report_progress")
         if err:
             return err
+        if not _allow_task_writer(actor, row, task_nonce):
+            reject(actor, "report_progress", "调用方不是这个任务的执行方", task_id)
+            return {
+                "ok": False, "code": "EXECUTOR_UNBOUND", "reason": "调用方不是这个任务的执行方",
+                "detail": task_id, "id": task_id, "released": False,
+            }
         gov = _gov()
         progress = _append_progress(row["progress_json"], note[:500])
+        now = time.time()
         with G.tx(gov) as c:
             c.execute(
-                "UPDATE liantiao_tasks SET progress_json=?, revision=revision+1 WHERE id=? AND state='running'",
-                (progress, task_id),
+                "UPDATE liantiao_tasks SET progress_json=?, last_progress_at=?, last_heartbeat_at=?, revision=revision+1"
+                " WHERE id=? AND state='running'",
+                (progress, now, now, task_id),
             )
         _gov_note(task_id, "执行中", note[:500])
         _emit_progress(gov, task_id, note[:500])
     return {"ok": True, "id": task_id, "state": "running", "code": "", "detail": ""}
 
 
-def submit_result(actor, sid, task_id, report, changed_files, status) -> dict:
-    """执行方交回结果。进程退出前只记下内容和 STATUS，最终状态在退出时落定。"""
+def submit_result(actor, sid, task_id, report, changed_files, status, task_nonce: str = "") -> dict:
+    """执行方交回结果。进程退出前只记下内容和 STATUS，最终状态在退出时落定。验收保持 PENDING。"""
     actor = _norm_actor(actor)
     sid = str(sid or "").strip()
     task_id = str(task_id or "").strip()
@@ -3130,6 +4428,9 @@ def submit_result(actor, sid, task_id, report, changed_files, status) -> dict:
     if not status_u:
         reject(actor, "submit_result", "缺少 STATUS", task_id)
         return _fail_call("缺少 STATUS", task_id)
+    if status_u not in _SUBMIT_STATUS:
+        reject(actor, "submit_result", "STATUS 无效", task_id)
+        return _fail_call("STATUS 无效", task_id)
     report_s = "" if report is None else str(report)
     if len(report_s) > 100000:
         report_s = report_s[:100000]
@@ -3138,13 +4439,28 @@ def submit_result(actor, sid, task_id, report, changed_files, status) -> dict:
         row, err = _require_running(actor, sid, task_id, "submit_result")
         if err:
             return err
+        if not _allow_task_writer(actor, row, task_nonce):
+            reject(actor, "submit_result", "调用方不是这个任务的执行方", task_id)
+            return {
+                "ok": False, "code": "EXECUTOR_UNBOUND", "reason": "调用方不是这个任务的执行方",
+                "detail": task_id, "id": task_id, "released": False,
+            }
+        prev = str(row["status"] or "").strip().upper()
+        if prev and prev != status_u:
+            reject(actor, "submit_result", "同一任务不能改成另一个 STATUS", task_id)
+            return {
+                "ok": False, "code": "SUBMIT_CONFLICT", "reason": "同一任务不能改成另一个 STATUS",
+                "detail": task_id, "id": task_id, "released": False,
+            }
+        if prev == status_u:
+            return {"ok": True, "id": task_id, "state": "running", "status": status_u, "code": "", "detail": "idempotent"}
         gov = _gov()
         progress = _append_progress(row["progress_json"], f"交回 STATUS={status_u}")
         with G.tx(gov) as c:
             c.execute(
-                "UPDATE liantiao_tasks SET report=?, changed_files_json=?, status=?, progress_json=?, revision=revision+1"
-                " WHERE id=? AND state='running'",
-                (report_s, files, status_u[:40], progress, task_id),
+                "UPDATE liantiao_tasks SET report=?, changed_files_json=?, status=?, progress_json=?, report_code=?,"
+                " result_deadline=?, revision=revision+1 WHERE id=? AND state='running'",
+                (report_s, files, status_u[:40], progress, "REPORT_PENDING", time.time() + 30, task_id),
             )
         _gov_note(task_id, "执行中", f"交回 STATUS={status_u}")
     return {"ok": True, "id": task_id, "state": "running", "status": status_u, "code": "", "detail": ""}
@@ -3165,6 +4481,7 @@ def review_result(actor, sid, task_id, decision, note: str = "") -> dict:
         reject(actor, "review_result", reason, task_id)
         return _fail_call(reason, task_id)
     _audit("liantiao_review", task_id, str(got.get("acceptance_status") or ""), True, sid)
+    _refresh_plan_for_task(_gov() or "", task_id)
     return {"ok": True, "task_id": task_id, "acceptance_status": got.get("acceptance_status") or "", "code": "", "detail": ""}
 
 
@@ -3200,6 +4517,18 @@ def _view(row) -> dict:
         "fail_reason": _cell(row, "fail_reason"),
         "fail_fix": _cell(row, "fail_fix"),
         "acceptance_status": str(_cell(row, "acceptance_status") or "PENDING"),
+        "execution_state": row["state"] or "",
+        "event_delivery": _event_delivery(row),
+        "plan_id": str(_cell(row, "plan_id") or ""),
+        "report_code": str(_cell(row, "report_code") or ""),
+        "continue_after_session": int(_cell(row, "continue_after_session") or 0) == 1,
+        "context_mode": str(_cell(row, "context_mode") or "NEW"),
+        "tools": GC.selected_tools(_cell(row, "tools_json") or "[]"),
+        "context_effective": str(_cell(row, "context_effective") or ""),
+        "resume_from_task": str(_cell(row, "resume_from_task") or ""),
+        "grok_session_id": str(_cell(row, "grok_session_id") or ""),
+        "token_usage": {key: int(_cell(row, key) or 0) for key in
+                        ("input_tokens", "cache_read_tokens", "output_tokens", "total_tokens", "model_calls")},
     }
 
 

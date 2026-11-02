@@ -17,6 +17,7 @@ MCP_REQLOG          : 调试用：记录请求头和 _meta（不含 Token/Cookie
 import asyncio, contextlib, contextvars, functools, inspect, json, os, re, subprocess, sys, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 import hashlib, tempfile, threading, queue, collections
+import zero_storage as ZS
 from pathlib import Path
 
 import uvicorn
@@ -36,12 +37,18 @@ WORKSPACE = Path(os.environ.get("MCP_WORKSPACE") or (Path.home() / "ZERO-Workspa
 PORT = int(os.environ.get("MCP_PORT", "8766"))
 JOB_DIR = Path(os.environ.get("MCP_JOBDIR") or (WORKSPACE / ".mcp_jobs")).resolve()
 PROTECT = [Path(p).resolve() for p in os.environ.get("MCP_PROTECT", "").split(";") if p.strip()]
-BASE = Path.home().resolve() if FULL else WORKSPACE
+STORAGE = ZS.Storage()
+DATA_ROOT = STORAGE.root
+CAPTURE_DIR = Path(os.environ.get("MCP_CAPTUREDIR") or (DATA_ROOT / "captures"))
+BASE = (DATA_ROOT / "work" / "default") if FULL else WORKSPACE
+BASE.mkdir(parents=True, exist_ok=True)
+for _temp_var in ("TEMP", "TMP", "TMPDIR"):
+    os.environ[_temp_var] = str(DATA_ROOT / "temp")
 
 # ---------------- 权限（由 ZERO 的「权限」窗口按访问模式分别设置） ----------------
 PERM_TOOLS = {
-    "file_read": ("list_files", "read_file", "search_files"),
-    "file_write": ("write_file", "edit_file", "make_dir"),
+    "file_read": ("list_files", "read_file", "search_files", "data_list", "data_scope"),
+    "file_write": ("write_file", "edit_file", "make_dir", "data_register", "data_maintain"),
     "system": ("system_info", "list_processes"),
     "screenshot": ("screenshot",),
     "command": ("run_command",),
@@ -60,7 +67,7 @@ PERM_TOOLS = {
         "liantiao_bind", "liantiao_probe_ack", "liantiao_confirm",
         "liantiao_dispatch", "liantiao_status", "liantiao_result",
         "liantiao_wait", "liantiao_close", "liantiao_progress", "liantiao_submit",
-        "liantiao_review",
+        "liantiao_review", "liantiao_plan_create", "liantiao_plan_status", "liantiao_dispatch_next",
     ),
 }
 PERM_TEXT = {"file_read": "读取文件", "file_write": "修改文件", "system": "查看系统信息和进程", "screenshot": "截取屏幕",
@@ -86,7 +93,7 @@ for _ in range(3):                  # 依赖关系：写入记忆需要能搜索
 TOOL_PERM = {t: p for p, ts in PERM_TOOLS.items() for t in ts}
 MAX_OUTPUT = 20000
 IS_WIN = os.name == "nt"
-SKIP = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mcp_jobs"}
+SKIP = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mcp_jobs", "ZERO-Data", "obj", "bin"}
 
 if len(TOKEN) < 24:
     sys.exit("MCP_TOKEN 未设置或过短")
@@ -827,7 +834,8 @@ class ParallelScheduler:
             q = self.qstats[kind]
             q["count"] += 1; q["total_ms"] += wait_ms; q["last_ms"] = wait_ms; q["max_ms"] = max(q["max_ms"], wait_ms)
             self.active[kind] = self.active.get(kind,0)+1
-            self.calls[cid] = {"tool": name, "pool": kind, "session": session, "started": time.monotonic(), "queue_wait_ms": wait_ms}
+            self.calls[cid] = {"tool": name, "pool": kind, "session": session, "started": time.monotonic(), "started_at": time.time(), "queue_wait_ms": wait_ms}
+            self._publish_activity()
             try:
                 if async_fn: return await fn(**kw)
                 copied = contextvars.copy_context()
@@ -835,6 +843,7 @@ class ParallelScheduler:
                     self.pools[kind],copied.run,functools.partial(fn,**kw))
             finally:
                 self.calls.pop(cid, None)
+                self._publish_activity()
                 self.total[kind] = self.total.get(kind,0)+1
                 self.active[kind]-=1
         finally:
@@ -854,6 +863,27 @@ class ParallelScheduler:
             d.pop(key, None)
             n = 0
         return n
+
+    def _publish_activity(self):
+        """Publish only tool names, times and ids to ZERO-Data, not prompt arguments.
+        The UI can show long-running MCP calls even without a governance task."""
+        try:
+            path = DATA_ROOT / "runtime" / "mcp-activity.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            jobs = globals().get("JOBS", {})
+            background = [{"id": "job:" + job_id, "tool": "后台任务 " + job_id, "pool": "job",
+                           "started_at": j["started_at"], "pid": j["proc"].pid}
+                          for job_id, j in list(jobs.items())[-40:] if j["proc"].poll() is None]
+            calls = [{"id": cid, "tool": c["tool"], "pool": c["pool"],
+                      "started_at": c["started_at"]}
+                     for cid, c in list(self.calls.items())]
+            data = {"pid": os.getpid(), "written_at": time.time(),
+                    "waiting": sum(self.waiting.values()), "calls": calls + background}
+            temp = path.with_suffix(".json.tmp")
+            temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(temp, path)
+        except OSError:
+            pass  # Visual feedback must never block the MCP worker.
 
     def snapshot(self):
         now = time.monotonic()
@@ -927,6 +957,7 @@ def _governed(name: str, fn):
             if req.get("disconnected"):
                 cancel_ev.set()
         cancel_tok = CALL_CANCEL.set(cancel_ev)
+        capture_lease = STORAGE.lease(CAPTURE_DIR, os.getpid()) if name in {"screenshot", "ui_screenshot", "ui_record", "ui_compare", "browser_inspect", "visual_observe", "visual_step"} else None
         gone = lambda: isinstance(req, dict) and bool(req.get("disconnected"))
         try:
             if name in SCHED_BYPASS:
@@ -954,6 +985,7 @@ def _governed(name: str, fn):
             await rec(f"错误：{e}", False)
             raise
         finally:
+            if capture_lease: STORAGE.release(capture_lease)
             CALL_CANCEL.reset(cancel_tok)
         if gone():
             info = _disconnect_failure(name, t0, True, r)
@@ -1146,10 +1178,70 @@ def _j(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=1, default=str)
 
 
-def safe_path(p: str) -> Path:
+def _scope_dir() -> Path:
+    actor = _actor()
+    task = "adhoc"
+    if G and GOV_DB:
+        try:
+            with G.ro(GOV_DB) as c:
+                row = c.execute("SELECT id FROM governance_tasks WHERE claimed_key=? AND state='running' ORDER BY created_at DESC LIMIT 1", (actor["key"],)).fetchone()
+                if row: task = row["id"]
+        except Exception:
+            pass
+    # Reliable chat identifiers receive independent workspaces. Clients that send
+    # only a one-shot request ID must not create a new random folder per call:
+    # use a clearly labelled client/day bucket without claiming chat continuity.
+    owner = actor["key"]
+    if actor.get("source") == "none":
+        client = actor.get("client_name") or actor.get("display") or "unknown"
+        owner = f"{MODE}|unidentified-client|{client}"
+        task = "unidentified-" + time.strftime("%Y%m%d")
+    return STORAGE.scope(owner, task, str(actor.get("display") or ""))
+
+
+def _in_existing_project(path: Path) -> bool:
+    """Identify an existing project, not a random output folder on Desktop.
+    Intended solely to allow deliberate code creation within an established
+    business repo; this is not a Windows filesystem security boundary."""
+    for ancestor in path.parents:
+        # Never inherit a surrounding developer Git repository from outside
+        # another ZERO-Data subtree (common for nested test workspaces).
+        if ancestor.name.casefold() == "zero-data":
+            break
+        if not ancestor.is_dir():
+            continue
+        if (ancestor / ".git").exists() or (ancestor / ".svn").exists() or (ancestor / ".hg").exists():
+            return True
+        try:
+            if any(ancestor.glob("*.sln")) or (ancestor / "pyproject.toml").is_file() or (ancestor / "package.json").is_file():
+                return True
+        except OSError:
+            pass
+        if ancestor == ancestor.parent:
+            break
+    return False
+
+
+def safe_path(p: str, *, new_artifact: bool = False) -> Path:
     raw = Path(p)
-    target = (raw if raw.is_absolute() else BASE / raw).resolve()
-    if not FULL and target != WORKSPACE and WORKSPACE not in target.parents:
+    # Every MCP caller, even in restricted mode and without liaison, gets a
+    # ZERO-Data per-client workspace for relative output. Explicit absolute
+    # paths still target user-approved existing business projects.
+    if raw.is_absolute():
+        target = raw.resolve()
+    else:
+        target = (_scope_dir() / raw).resolve()
+        if not new_artifact and str(raw) not in (".", "") and not target.exists():
+            # Compatibility for reading/editing existing files in a selected
+            # restricted business workspace. Never create a new file there by
+            # merely supplying a relative path.
+            legacy = (WORKSPACE / raw).resolve()
+            if legacy.exists():
+                target = legacy
+    if new_artifact and not target.exists() and not target.is_relative_to(DATA_ROOT) and not _in_existing_project(target):
+        raise ValueError("新产物必须存储在 ZERO-Data；外部路径只允许修改已有文件或在已存在的业务项目中创建源码。请用 data_scope 查询本次任务产物目录。")
+    managed = target.is_relative_to(DATA_ROOT) and STORAGE.category(target) not in ZS.PROTECTED
+    if not FULL and target != WORKSPACE and WORKSPACE not in target.parents and not managed:
         raise ValueError(f"有限制模式：路径超出工作目录 {WORKSPACE}")
     for pr in PROTECT:
         if target == pr or pr in target.parents:
@@ -1245,6 +1337,8 @@ def _check_revision(p: Path, expected_sha256: str, actor: str, full_replace: boo
 
 
 def _record_file_writer(p: Path, actor: str):
+    item = STORAGE.register(p, owner=hashlib.sha256(actor.encode()).hexdigest()[:12], purpose="MCP 文件写入", retain=True)
+    STORAGE.retain(item, True)
     _FILE_LAST_WRITER[str(p).lower()] = (actor, time.monotonic())
     if len(_FILE_LAST_WRITER) > 10000:
         limit = time.monotonic() - 1200
@@ -1266,8 +1360,8 @@ def read_file(path: str, start_line: int = 1, end_line: int = 0) -> str:
 
 @mcp.tool(annotations=RW)
 def write_file(path: str, content: str, expected_sha256: str = "") -> str:
-    """原子创建或覆盖文件；已有文件建议传入 read_file 返回的 SHA256 防止跨 AI 覆盖。"""
-    f = safe_path(path)
+    """原子创建或覆盖文件。相对新文件固定放入 ZERO-Data 的当前任务目录；明确指定业务项目绝对路径则原地修改。已有文件建议携带 SHA256。"""
+    f = safe_path(path, new_artifact=True)
     actor = _actor()["key"]
     with _file_lock(f):
         _check_revision(f, expected_sha256, actor, full_replace=True)
@@ -1296,11 +1390,53 @@ def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False
 
 @mcp.tool(annotations=RW)
 def make_dir(path: str) -> str:
-    """创建目录。"""
-    f = safe_path(path)
+    """创建目录。相对路径一律创建于 ZERO-Data/work/sessions 的当前任务目录。"""
+    f = safe_path(path, new_artifact=True)
     log(f"make_dir {disp(f)}")
     f.mkdir(parents=True, exist_ok=True)
     return f"已创建 {disp(f)}"
+
+
+@mcp.tool(annotations=RO)
+def data_scope() -> str:
+    """获取当前网页端 AI 分配的固定任务目录，含脚本、临时文件、下载、输出、构建、缓存的绝对路径。
+    不需要联调；禁止自行另建隐藏中间目录，正式项目源码按用户明确指示原地修改。"""
+    scope = _scope_dir()
+    return json.dumps({
+        "ok": True, "data_root": str(DATA_ROOT),
+        "task_root": str(scope),
+        "folders": {name: str(scope / name) for name in ("scripts", "temp", "downloads", "output", "build", "cache")},
+        "project_workspace": str(WORKSPACE),
+        "rules": ["相对新文件及新文件夹默认位于 task_root",
+                  "请通过 ZERO_OUTPUT_DIR 输出辅助成果；缓存/截图/下载均在 ZERO-Data",
+                  "显式绝对路径只用于用户指定的业务文件及正式交付；不要把临时产物放到用户项目或桌面",
+                  "命令执行支持用户授权的外部项目，但任意命令或第三方程序的绝对路径写入不受系统级隔离"]
+    }, ensure_ascii=False)
+
+
+@mcp.tool(annotations=RO)
+def data_list(limit: int = 50) -> str:
+    """查看 ZERO-Data 分类占用和产物清单；不读取文件内容。用 data_register 归类，data_maintain 预览清理。"""
+    result = STORAGE.scan()
+    result["items"] = result["items"][:max(1,min(200,int(limit)))]
+    return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool(annotations=NOTE)
+def data_register(path: str, purpose: str, retain: bool = True) -> str:
+    """登记产物用途与保留状态。正式成果 retain=true；确认可丢弃的临时产物才设 false。外部项目和系统目录始终保护。"""
+    p = safe_path(path)
+    item = STORAGE.register(p, owner=hashlib.sha256(_actor()["key"].encode()).hexdigest()[:12], purpose=purpose, retain=retain)
+    STORAGE.retain(item, retain)
+    return json.dumps({"ok":True,"id":item,"path":str(p),"retained":bool(retain)},ensure_ascii=False)
+
+
+@mcp.tool(annotations=RW)
+def data_maintain(item_id: str, action: str = "recycle", preview: bool = True, confirmation: str = "") -> str:
+    """管理已登记产物。action=recycle/restore/purge；默认仅预览。执行时带回本次预览confirmation并设preview=false。
+    正式保留数据、外部项目、系统/依赖/备份、运行中的任务及目录联接禁止清除。recycle可恢复；purge永久删除回收区选定项。"""
+    result = STORAGE.preview(item_id, action) if preview else STORAGE.change(item_id, action, confirmation)
+    return json.dumps(result,ensure_ascii=False)
 
 
 @mcp.tool(annotations=RO)
@@ -1424,10 +1560,10 @@ class _TreeJob:
             self.h = None
 
 
-def _run_tree(args: list, cwd: str, timeout: float, cancelled=lambda: False) -> tuple:
+def _run_tree(args: list, cwd: str, timeout: float, cancelled=lambda: False, env=None) -> tuple:
     """运行命令并收集输出；结束（正常退出 / 超时 / 取消）后清理整个进程树。
     返回 (退出码或 None, 输出字节, 状态, 清理的残留进程数, 作业问题说明（空串表示正常）)"""
-    p, job = _TreeJob.popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p, job = _TreeJob.popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     job_issue = (job.error or job.warning) if IS_WIN else ""
     if job_issue:
         log(f"run_command 进程树作业异常：{job_issue}（pid {p.pid}）")
@@ -1476,17 +1612,22 @@ def _run_tree(args: list, cwd: str, timeout: float, cancelled=lambda: False) -> 
 
 
 async def run_command(command: str, cwd: str = ".", timeout_seconds: int = 60) -> str:
-    """前台运行命令并返回输出（Windows 用 PowerShell）。适合 2 分钟内结束的命令；耗时任务请用 start_job。
+    """前台运行命令。默认目录及临时/缓存/构建环境均指向 ZERO-Data 的任务目录；已有外部项目仅在显式指定 cwd 时操作。适合 2 分钟内结束的命令；耗时任务请用 start_job。
     命令结束后会清理它启动的全部子进程（需要常驻的服务请用 start_job 启动）。
     注意：命令对文件的修改不经过 write_file/edit_file 的 expected_sha256 版本校验（不受 CAS 保护）；多 AI 协作改同一文件请用 edit_file。"""
     timeout_seconds = max(1, min(timeout_seconds, 120))
     log(f"run_command {command[:120]}")
+    scope = _scope_dir()
     args, wd = shell_args(command), safe_path(cwd)
     ev = CALL_CANCEL.get()
     cancelled = (lambda: ev.is_set()) if ev is not None else (lambda: False)
 
     def _run():
-        code, raw, state, left, job_issue = _run_tree(args, wd, timeout_seconds, cancelled)
+        lease = STORAGE.lease(scope, os.getpid())
+        try:
+            code, raw, state, left, job_issue = _run_tree(args, wd, timeout_seconds, cancelled, STORAGE.environment(scope))
+        finally:
+            STORAGE.release(lease)
         out = raw.decode("utf-8", errors="replace").strip()
         note = f"\n（命令已结束，已清理它遗留的 {left} 个子进程；需要常驻的进程请用 start_job）" if left else ""
         issue = f"\n（注意：进程树清理机制异常——{job_issue}；它启动的子进程可能没有被一并结束）" if job_issue else ""
@@ -1503,14 +1644,20 @@ JOBS: dict = {}
 
 
 def start_job(command: str, cwd: str = ".") -> str:
-    """在后台启动命令（长时间脚本、开发服务器等），立即返回 job_id，用 job_status 查看输出。"""
+    """在 ZERO-Data 的任务作用域启动后台命令。指定外部 cwd 可操作授权业务项目；辅助脚本/构建/缓存须在 ZERO-Data。"""
     job_id = uuid.uuid4().hex[:8]
-    logf = JOB_DIR / f"{job_id}.log"
+    scope = _scope_dir()
+    log_dir = DATA_ROOT / "logs" / "jobs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logf = log_dir / f"{job_id}.log"
     fh = open(logf, "wb")
     flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if IS_WIN else 0
     p = subprocess.Popen(shell_args(command), cwd=safe_path(cwd), stdout=fh, stderr=subprocess.STDOUT,
-                         stdin=subprocess.DEVNULL, creationflags=flags, start_new_session=not IS_WIN)
-    JOBS[job_id] = {"proc": p, "cmd": command, "log": logf, "started": time.strftime("%H:%M:%S"), "fh": fh}
+                         stdin=subprocess.DEVNULL, creationflags=flags, start_new_session=not IS_WIN, env=STORAGE.environment(scope))
+    STORAGE.register(logf, "log", owner=scope.parent.name, task=scope.name, purpose="后台命令日志", retain=False)
+    STORAGE.lease(logf, p.pid)
+    STORAGE.lease(scope, p.pid)
+    JOBS[job_id] = {"proc": p, "cmd": command, "log": logf, "started": time.strftime("%H:%M:%S"), "started_at": time.time(), "fh": fh}
     log(f"start_job {job_id}: {command[:120]}")
     return f"已启动后台任务 job_id={job_id} PID={p.pid}"
 
@@ -1684,10 +1831,11 @@ async def screenshot(monitor: int = 0, max_width: int = 1600):
     validate_png(png, meta["image_size"])
     w, h = meta["source_rect"][2:]
     info = f"{w}x{h} -> {meta['image_size'][0]}x{meta['image_size'][1]}，显示器数 {meta['monitors']}"
-    shot_dir = JOB_DIR / "screenshots"
+    shot_dir = CAPTURE_DIR / "screenshots"
     shot_dir.mkdir(parents=True, exist_ok=True)
     path = shot_dir / time.strftime("shot_%Y%m%d_%H%M%S.png")
     path.write_bytes(png)
+    STORAGE.register(path, "capture", owner=hashlib.sha256(_actor()["key"].encode()).hexdigest()[:12], purpose="桌面截图", retain=False)
     for old in sorted(shot_dir.glob("shot_*.png"))[:-20]:   # 只保留最近 20 张
         old.unlink(missing_ok=True)
     return [Image(data=png, format="png"),
@@ -2409,12 +2557,16 @@ if LT_TOOLS:
         "liantiao_progress": "memory",
         "liantiao_submit": "memory",
         "liantiao_review": "memory",
+        "liantiao_plan_create": "memory",
+        "liantiao_plan_status": "read",
+        "liantiao_dispatch_next": "memory",
     })
     SCHED_BYPASS.add("liantiao_wait")
     WRITE_TOOLS.update({
         "liantiao_bind", "liantiao_probe_ack", "liantiao_confirm",
         "liantiao_dispatch", "liantiao_result",
         "liantiao_close", "liantiao_progress", "liantiao_submit", "liantiao_review",
+        "liantiao_plan_create", "liantiao_dispatch_next",
     })
 
 # ---------------- 已接入客户端（只记名称/工具名/时间，不记参数），见 zero_clients.py ----------------
@@ -2491,8 +2643,8 @@ for _t in mcp._tool_manager.list_tools():       # 所有工具都经过统一调
 
 
 def _base_instructions() -> str:
-    s = (f"操作用户本地电脑（全电脑访问模式），相对路径基于 {BASE}，也可用绝对路径。" if FULL
-         else f"有限制模式：文件操作只能在工作目录 {WORKSPACE} 内进行。")
+    s = (f"操作用户本地电脑（全电脑访问模式），相对新产物和命令默认位于 ZERO-Data 的会话工作区；授权业务项目可使用绝对路径。" if FULL
+         else f"有限制模式：仅能在授权业务工作区 {WORKSPACE} 及 ZERO-Data 的会话工作区操作；相对新产物一律落在 ZERO-Data。")
     caps = [c for n, c in (("system_info", "system_info 查看本机概况"), ("list_processes", "list_processes 查看进程"),
                            ("screenshot", "screenshot 截取桌面"), ("run_command", "run_command 执行 PowerShell 命令"),
                            ("start_job", "start_job 运行耗时的后台任务")) if n in TOOL_NAMES]
@@ -2507,6 +2659,12 @@ def _base_instructions() -> str:
         s += "如果任务需要这些能力，请直接告诉用户需要在 ZERO 的「权限」中开启哪一项" + ("（或切换到全电脑访问模式）" if not FULL else "") + "，开启后需重启 ZERO 服务并在 AI 客户端刷新工具列表。"
     if "task_create" in TOOL_NAMES:
         s += "多步骤任务（连续修改文件、批量操作、界面测试）可用 task_create 登记计划，ZERO 会保存进度供用户和其他 AI 查看。"
+    s += (f"ZERO 的统一数据目录是 {DATA_ROOT}。不使用联调时同样强制按会话/任务分配相对新文件和目录；先用 data_scope 查看本次完整输出路径。"
+          "辅助脚本、截图、下载、构建和临时文件必须放在该目录；命令通过 ZERO_TASK_DIR/ZERO_OUTPUT_DIR 获得任务和产物路径。"
+          "编译和第三方工具应显式指定输出/缓存目录，避免项目旁遗留辅助垃圾；用户指定的业务代码继续在原项目中编辑。"
+          "任务结束前必须整理产物：正式成果归入 deliverables 并 data_register(retain=true)，"
+          "确认无用的临时项用 data_register(retain=false) 标记，data_maintain 先预览再回传确认值执行。"
+          "不得通过命令绕过数据管理保护或删除其他项目；运行中的文件禁止清理。未知用途的文件保留并记录来源。")
     if "ui_list_windows" in TOOL_NAMES:
         s += ("可用 ui_list_windows、ui_inspect" + ("、ui_screenshot" if "ui_screenshot" in TOOL_NAMES else "")
               + " 观察用户在 ZERO「视觉工作台」设定的观测范围（全部进程或指定进程）内的窗口和控件"
@@ -2525,7 +2683,14 @@ def _base_instructions() -> str:
               "关闭会话只允许本机界面和该会话已绑定的派单方；其他会话的参与方、执行方和未绑定的调用方一律拒绝。"
               "紧急停止和关闭联调总开关会中断全部进行中的会话。"
               "执行结束不等于验收通过，派单方用 liantiao_review 记录验收结论。"
-              "任务事件可由 ChatGPT 通过 MCP Events 订阅；Grok 完成通知由用户在 ZERO 里配置 Webhook，调用方不能读取或修改签名密钥。")
+              "多步任务用 liantiao_plan_create 登记，liantiao_dispatch_next 只在前置步骤验收通过后才派下一步。"
+              "liantiao_wait 默认100秒，客户端请求期限足够长时可设120秒；到点返回只表示这次查询结束，任务仍在后台。"
+              "ready=false 时持续调用 liantiao_wait 并带回 progress_cursor，直到任务终态；不要因一次等待超时结束工作。"
+              "长任务 max_runtime_sec 默认0，不设固定180秒上限；仅在明确需要时设置执行期限。"
+              "等待默认返回精简状态，详细日志按需查询；执行方优先使用任务提示内的本地结果助手。"
+              "事件投递成功不等于任务完成，也不等于验收通过。"
+              "任务事件可由 ChatGPT 通过 MCP Events 订阅；订阅到期后需要重新订阅。ZERO 不声称已经连上某个网页端。"
+              "Grok 完成通知由用户在 ZERO 里配置 Webhook，调用方不能读取或修改签名密钥。")
     if "visual_start" in TOOL_NAMES:
         s += ("界面验收和多步界面操作请使用视觉任务会话，规则：① 先 visual_start(goal=…) 获得 visual_session_id（不能自造 ID）；"
               "② 每次动作前 visual_observe，动作用 visual_step(action, expected=…) 带后置条件，只投递未验证不算成功；"

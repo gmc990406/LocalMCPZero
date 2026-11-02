@@ -35,7 +35,7 @@
     ]
   },
   "governance": {
-    "version": 5,
+    "version": 8,
     "base": [],
     "steps": [
       {
@@ -117,6 +117,50 @@
           "CREATE INDEX IF NOT EXISTS ix_mcp_out_due ON mcp_event_outbox(delivery_state, next_retry_at)",
           "CREATE TABLE IF NOT EXISTS liantiao_webhook(id INTEGER PRIMARY KEY CHECK (id=1), url TEXT NOT NULL DEFAULT '', secret TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0)"
         ]
+      },
+      {
+        "v": 6,
+        "note": "联调长任务与计划：时限、心跳、会话到期后可继续、子任务依赖、结果凭证、计划表、MCP 自检记录。只追加。idempotency_key 不建唯一索引（空字符串不能当唯一键）。",
+        "sql": [
+          "ALTER TABLE liantiao_tasks ADD COLUMN max_runtime_sec INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN last_heartbeat_at REAL NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN last_progress_at REAL NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN result_deadline REAL NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN continue_after_session INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN plan_id TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN depends_json TEXT NOT NULL DEFAULT '[]'",
+          "ALTER TABLE liantiao_tasks ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN report_code TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN submit_nonce TEXT NOT NULL DEFAULT ''",
+          "CREATE TABLE IF NOT EXISTS liantiao_plans(id TEXT PRIMARY KEY, session_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', request TEXT NOT NULL DEFAULT '', acceptance TEXT NOT NULL DEFAULT '', work_root TEXT NOT NULL DEFAULT '', agents_json TEXT NOT NULL DEFAULT '[]', caps_json TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'PLANNED', created_at REAL NOT NULL, updated_at REAL NOT NULL)",
+          "CREATE INDEX IF NOT EXISTS ix_lt_plan_sess ON liantiao_plans(session_id, state)",
+          "CREATE TABLE IF NOT EXISTS liantiao_mcp_health(id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', checked_at REAL NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL DEFAULT '')"
+        ]
+      },
+      {
+        "v": 7,
+        "note": "联调计划级 Grok 会话恢复和运行 Token 记录（仅新增列，保留现有任务）。",
+        "sql": [
+          "ALTER TABLE liantiao_tasks ADD COLUMN context_mode TEXT NOT NULL DEFAULT 'NEW'",
+          "ALTER TABLE liantiao_tasks ADD COLUMN context_from_task TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN context_effective TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN resume_from_task TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN grok_session_id TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN total_tokens INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN model_calls INTEGER NOT NULL DEFAULT 0",
+          "CREATE INDEX IF NOT EXISTS ix_lt_task_plan_state ON liantiao_tasks(plan_id, state)"
+        ]
+      },
+      {
+        "v": 8,
+        "note": "联调网页 AI 按任务动态选择 Grok 内置工具，保留旧任务。",
+        "sql": [
+          "ALTER TABLE liantiao_tasks ADD COLUMN tools_json TEXT NOT NULL DEFAULT '[]'"
+        ]
       }
     ]
   },
@@ -186,6 +230,9 @@
     "liantiao.event_ttl_seconds": "3600",
     "liantiao.event_attempts": "5",
     "clients.online_minutes": "5",
-    "clients.auto_refresh_seconds": "0"
+    "clients.auto_refresh_seconds": "0",
+    "liantiao.context_default": "AUTO",
+    "liantiao.context_watch": "1",
+    "liantiao.context_token_warning": "250000"
   }
 }

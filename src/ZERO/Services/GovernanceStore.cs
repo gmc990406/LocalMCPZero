@@ -467,7 +467,7 @@ public static class GovernanceStore
         string? tmp = null;
         if (content != null)
         {
-            tmp = Path.Combine(Path.GetTempPath(), $"zero-content-{Guid.NewGuid():N}.txt");
+            tmp = Path.Combine(StoragePaths.Category("temp"), $"zero-content-{Guid.NewGuid():N}.txt");
             File.WriteAllText(tmp, content, new UTF8Encoding(false));
             args.Add("--content-file"); args.Add(tmp);
         }

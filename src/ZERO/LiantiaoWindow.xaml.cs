@@ -56,7 +56,14 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         CodeTrack.SizeChanged += (_, _) => TickPass();
         BoardScroll.SizeChanged += (_, _) => FitBoard();
         Loaded += (_, _) => { _timer.Start(); Reload(); };
-        Unloaded += (_, _) => { _timer.Stop(); ClearPasscode(); };
+        Action onHeal = () => Dispatcher.Invoke(PaintGrokMcp);
+        GrokMcpConnectionManager.Changed += onHeal;
+        Unloaded += (_, _) =>
+        {
+            _timer.Stop();
+            ClearPasscode();
+            GrokMcpConnectionManager.Changed -= onHeal;
+        };
         IsVisibleChanged += (_, _) =>
         {
             if (!IsLoaded) return;
@@ -125,30 +132,58 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
     void PlaceBoard(bool stack, double gap)
     {
         BdRow0.Height = stack ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+        BdRow1.Height = stack ? GridLength.Auto : GridLength.Auto;
         BdRow2.Height = stack ? GridLength.Auto : new GridLength(0);
+        BdRow3.Height = stack ? GridLength.Auto : new GridLength(0);
         BdTasks.Margin = new Thickness(0, 0, 0, gap);
+        BdRightGap.Height = new GridLength(gap);
+        RecordScroll.MaxHeight = stack ? 240 : double.PositiveInfinity;
         if (stack)
         {
             BdColL.Width = new GridLength(1, GridUnitType.Star);
             BdGap.Width = new GridLength(0);
             BdColR.Width = new GridLength(0);
+            BdRight.Visibility = Visibility.Collapsed;
+            Adopt(BoardGrid, BdTasks);
+            Adopt(BoardGrid, BdDetail);
+            Adopt(BoardGrid, BdRej);
+            Adopt(BoardGrid, BdRecord);
             Put(BdTasks, 0, 0, 1, 1);
             Put(BdDetail, 1, 0, 1, 1);
             Put(BdRej, 2, 0, 1, 1);
+            Put(BdRecord, 3, 0, 1, 1);
             BdDetail.Margin = new Thickness(0, 0, 0, gap);
-            BdRej.Margin = new Thickness(0);
+            BdRej.Margin = new Thickness(0, 0, 0, gap);
+            BdRecord.Margin = new Thickness(0);
         }
         else
         {
             BdColL.Width = new GridLength(1.3, GridUnitType.Star);
             BdGap.Width = new GridLength(gap);
             BdColR.Width = new GridLength(1, GridUnitType.Star);
+            BdRight.Visibility = Visibility.Visible;
+            Adopt(BoardGrid, BdTasks);
+            Adopt(BoardGrid, BdRej);
+            Adopt(BoardGrid, BdRight);
+            Adopt(BdRight, BdDetail);
+            Adopt(BdRight, BdRecord);
             Put(BdTasks, 0, 0, 1, 1);
             Put(BdRej, 1, 0, 1, 1);
-            Put(BdDetail, 0, 2, 2, 1);
+            Put(BdRight, 0, 2, 2, 1);
+            Put(BdDetail, 0, 0, 1, 1);
+            Put(BdRecord, 2, 0, 1, 1);
             BdDetail.Margin = new Thickness(0);
             BdRej.Margin = new Thickness(0);
+            BdRecord.Margin = new Thickness(0);
+            BdRight.Margin = new Thickness(0);
         }
+    }
+
+    static void Adopt(Panel parent, FrameworkElement child)
+    {
+        if (ReferenceEquals(child.Parent, parent)) return;
+        if (child.Parent is Panel old) old.Children.Remove(child);
+        parent.Children.Add(child);
     }
 
     static void Put(FrameworkElement el, int row, int col, int rowSpan, int colSpan)
@@ -251,7 +286,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
             ApplyMasterVisual(s.Enabled);
             _parallel = s.MaxParallel;
             _sessionMinutes = s.SessionMinutes;
-            _workroot = s.Workroot ?? "";
+            _workroot = StoragePaths.Category("work");
             ParValue.Text = _parallel + " 个";
             DurValue.Text = FormatMinutes(_sessionMinutes);
             ShowRoot();
@@ -262,9 +297,62 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
             PaintRegisteredParties();
             PaintProxies();
             PaintHook();
+            PaintGrokMcp();
+            string cm = GovernanceStore.Get("liantiao.context_default").Trim().ToUpperInvariant();
+            if (cm is not ("AUTO" or "NEW" or "RESUME" or "FORK")) cm = "AUTO";
+            foreach (var item in ContextDefault.Items.OfType<ComboBoxItem>())
+            {
+                if (string.Equals(item.Tag as string, cm, StringComparison.Ordinal))
+                {
+                    ContextDefault.SelectedItem = item;
+                    break;
+                }
+            }
+            ContextWatch.IsChecked = GovernanceStore.Get("liantiao.context_watch") != "0";
+            int n = GovernanceStore.GetInt("liantiao.context_token_warning");
+            ContextTokenThreshold.Text = (n >= 50000 && n <= 1000000 ? n : 250000).ToString(CultureInfo.InvariantCulture);
         }
         finally { _loading = false; }
         PaintPass();
+    }
+
+    void ContextDefault_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || ContextDefault.SelectedItem is not ComboBoxItem item) return;
+        string mode = item.Tag as string ?? "AUTO";
+        if (mode is not ("AUTO" or "NEW" or "RESUME" or "FORK")) return;
+        try { GovernanceStore.Set("liantiao.context_default", mode); }
+        catch (Exception ex) { AppLog.Error("联调上下文", ex); Hint("保存上下文模式失败。"); }
+    }
+
+    void ContextWatch_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        try { GovernanceStore.Set("liantiao.context_watch", ContextWatch.IsChecked == true ? "1" : "0"); }
+        catch (Exception ex) { AppLog.Error("联调上下文", ex); Hint("保存上下文预警失败。"); }
+    }
+
+    void ContextTokenThreshold_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        if (!int.TryParse(ContextTokenThreshold.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n)
+            || n < 50000 || n > 1000000)
+        {
+            Hint("Token 预警阈值必须在 50000–1000000 之间。");
+            return;
+        }
+        try { GovernanceStore.Set("liantiao.context_token_warning", n.ToString(CultureInfo.InvariantCulture)); }
+        catch (Exception ex) { AppLog.Error("联调上下文", ex); Hint("保存 Token 预警值失败。"); }
+    }
+
+    void PaintGrokMcp()
+    {
+        string state = string.IsNullOrWhiteSpace(GrokMcpConnectionManager.StateText)
+            ? "未检查" : GrokMcpConnectionManager.StateText.Trim();
+        string detail = GrokMcpConnectionManager.DetailText ?? "";
+        GrokMcpState.Text = string.IsNullOrWhiteSpace(detail)
+            ? "Grok zero MCP：" + state
+            : "Grok zero MCP：" + state + "。" + detail;
     }
 
     void PaintHook()
@@ -359,9 +447,24 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
             PartyEmpty.Visibility = Visibility.Visible;
             return;
         }
+        var stateBySession = new Dictionary<string, string>(StringComparer.Ordinal);
+        try
+        {
+            foreach (var s in LiantiaoStore.Sessions(200))
+                stateBySession[s.Id] = s.State;
+        }
+        catch (Exception ex) { AppLog.Error("联调", ex); }
+        var visible = rows.Where(p => !PartyArchived(p, stateBySession)).ToList();
         PartyEmpty.Text = "还没有登记参与方。网页端绑定协调码后会出现在这里。";
-        PartyEmpty.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        foreach (var p in rows) PartyHost.Children.Add(RegisteredPartyRow(p));
+        PartyEmpty.Visibility = visible.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var p in visible) PartyHost.Children.Add(RegisteredPartyRow(p));
+    }
+
+    /// <summary>已拒绝，或会话已关闭、过期、紧急停止。查不到会话时不当作结束，避免一次读失败把还在用的参与方藏掉。</summary>
+    static bool PartyArchived(LiantiaoParty p, Dictionary<string, string> stateBySession)
+    {
+        if (p.Decision == "rejected") return true;
+        return stateBySession.TryGetValue(p.SessionId, out var state) && state is "closed" or "expired" or "stopped";
     }
 
     UIElement RegisteredPartyRow(LiantiaoParty p)
@@ -562,13 +665,13 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
     void ShowRoot()
     {
         WorkRoot.Text = _workroot;
-        WorkRoot.ToolTip = _workroot.Length == 0 ? "留空则使用 MCP 工作区" : _workroot;
-        ClearRootBtn.IsEnabled = _workroot.Length > 0;
+        WorkRoot.ToolTip = "固定工作目录 · 所有任务产物统一归档在 ZERO-Data 下";
+        ClearRootBtn.IsEnabled = false;
     }
 
     void SetWorkroot(string path)
     {
-        _workroot = (path ?? "").Trim();
+        _workroot = StoragePaths.Category("work"); // Fixed under ZERO-Data; external paths are never authorized.
         ShowRoot();
         try { Patch(s => s with { Workroot = _workroot }); }
         catch (Exception) { LoadSettings(); }
@@ -1009,6 +1112,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         {
             AppLog.Error("联调", ex);
             ShowBoard(false);
+            PaintRecord();
             return;
         }
         _loading = true;
@@ -1021,6 +1125,7 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
             _boardSession = pick?.Id;
         }
         finally { _loading = false; }
+        PaintRecord();
         if (string.IsNullOrEmpty(_boardSession))
         {
             ShowBoard(false);
@@ -1034,9 +1139,126 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
 
     void ShowBoard(bool on)
     {
-        BoardEmpty.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
-        BoardScroll.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        BoardEmpty.Visibility = Visibility.Collapsed;
+        BoardScroll.Visibility = Visibility.Visible;
+        if (on) return;
+        TaskCaption.Text = "任务";
+        TaskHead.Children.Clear();
+        TaskHost.Children.Clear();
+        TaskHost.Children.Add(Muted("请先在会话中选择一个会话"));
+        RejHost.Children.Clear();
+        RejCount.Text = "0";
+        ShowDetail(null);
     }
+
+    void PaintRecord()
+    {
+        RecordHost.Children.Clear();
+        List<LiantiaoSession> sessions;
+        List<LiantiaoParty> parties;
+        try
+        {
+            sessions = LiantiaoStore.Sessions(80);
+            parties = LiantiaoStore.RecentParties(80);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("联调", ex);
+            RecordCount.Text = "0";
+            RecordEmpty.Text = "联调记录读取失败";
+            RecordEmpty.Visibility = Visibility.Visible;
+            return;
+        }
+        var byId = new Dictionary<string, LiantiaoSession>(StringComparer.Ordinal);
+        foreach (var s in sessions) byId[s.Id] = s;
+        var partiesBySession = new Dictionary<string, List<LiantiaoParty>>(StringComparer.Ordinal);
+        foreach (var p in parties)
+        {
+            if (!partiesBySession.TryGetValue(p.SessionId, out var list))
+            {
+                list = new List<LiantiaoParty>();
+                partiesBySession[p.SessionId] = list;
+            }
+            list.Add(p);
+        }
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var lines = new List<(string Id, string Name, string? State, bool Rejected)>();
+        foreach (var s in sessions)
+        {
+            if (!IsTerminal(s)) continue;
+            seen.Add(s.Id);
+            partiesBySession.TryGetValue(s.Id, out var ps);
+            ps ??= new List<LiantiaoParty>();
+            lines.Add((s.Id, RecordName(s, ps), s.State, ps.Any(p => p.Decision == "rejected")));
+        }
+        foreach (var p in parties)
+        {
+            if (p.Decision != "rejected" || seen.Contains(p.SessionId)) continue;
+            if (byId.TryGetValue(p.SessionId, out var s) && IsTerminal(s)) continue;
+            lines.Add((p.SessionId, PartyTitle(p), null, true));
+        }
+        RecordCount.Text = lines.Count.ToString(CultureInfo.InvariantCulture);
+        RecordEmpty.Text = "还没有已拒绝或已结束的会话。";
+        RecordEmpty.Visibility = lines.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var line in lines)
+            RecordHost.Children.Add(RecordRow(line.Id, line.Name, line.State, line.Rejected));
+    }
+
+    static bool IsTerminal(LiantiaoSession s) => s.State is "closed" or "expired" or "stopped";
+
+    static string RecordName(LiantiaoSession s, List<LiantiaoParty> parties)
+    {
+        var names = parties.Select(PartyTitle).Where(n => n.Length > 0 && n != "未命名派单方").Distinct().ToList();
+        if (names.Count > 0) return string.Join("、", names);
+        string pretty = PartyName(s.Dispatcher, s.DispatcherDisplay);
+        if (pretty.Length > 0 && pretty != "—"
+            && !string.Equals(pretty, s.DispatcherKey, StringComparison.Ordinal)
+            && !string.Equals(pretty, s.Dispatcher, StringComparison.Ordinal))
+            return pretty;
+        return "—";
+    }
+
+    UIElement RecordRow(string sessionId, string name, string? state, bool rejected)
+    {
+        var g = new Grid { Margin = new Thickness(0, 6, 0, 6) };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var id = Mono(sessionId, 12);
+        id.Margin = new Thickness(0, 0, 10, 0);
+        var body = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        body.Children.Add(new TextBlock
+        {
+            Text = name,
+            FontSize = 12.5,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        if (!string.IsNullOrEmpty(state))
+        {
+            var (text, kind) = TerminalLabel(state);
+            body.Children.Add(Chip(text, kind));
+        }
+        if (rejected) body.Children.Add(Chip("已拒绝", "fail"));
+        Grid.SetColumn(body, 1);
+        g.Children.Add(id);
+        g.Children.Add(body);
+        return new Border
+        {
+            BorderBrush = Freeze("#F0F0F3"),
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(0, 2, 0, 2),
+            Child = g,
+        };
+    }
+
+    static (string Text, string Kind) TerminalLabel(string state) => state switch
+    {
+        "closed" => ("已关闭", "q"),
+        "expired" => ("已过期", "int"),
+        "stopped" => ("已紧急停止", "fail"),
+        _ => (LiantiaoStore.StateText(state), "q"),
+    };
 
     void SessionPick_Changed(object sender, SelectionChangedEventArgs e)
     {
@@ -1187,13 +1409,38 @@ public partial class LiantiaoWindow : UserControl, ISizeTierAware
         });
         if (t.IsSelfcheck) head.Children.Add(Chip("自检", "self"));
         head.Children.Add(Chip(t.StateLabel, StateKind(t.State)));
+        head.Children.Add(Chip("执行 " + t.StateLabel, StateKind(t.State)));
+        head.Children.Add(Chip("投递 " + LiantiaoStore.EventDelivery(t.Id), "q"));
+        head.Children.Add(Chip("验收 " + AcceptWord(t.AcceptanceStatus), AcceptKind(t.AcceptanceStatus)));
         DetailHost.Children.Add(head);
+        string plan = LiantiaoStore.PlanCaption(t.SessionId);
+        if (plan.Length > 0) DetailHost.Children.Add(Muted(plan));
         var fail = FailCallout(t);
         if (fail != null) DetailHost.Children.Add(fail);
         DetailHost.Children.Add(Section("1", "网页端派了什么", AskBody(t)));
         DetailHost.Children.Add(Section("2", "Grok Build 在干什么", DoingBody(t)));
         DetailHost.Children.Add(Section("3", "交回了什么", ReturnBody(t)));
         Dispatcher.BeginInvoke(() => DetailScroll.ScrollToVerticalOffset(y));
+    }
+
+    static string AcceptWord(string? status)
+    {
+        string accept = string.IsNullOrWhiteSpace(status) ? "PENDING" : status.Trim();
+        return accept switch
+        {
+            "PASSED" => "通过",
+            "REJECTED" => "未通过",
+            "NEEDS_APPROVAL" => "待批准",
+            _ => "待验收",
+        };
+    }
+
+    static string AcceptKind(string? status)
+    {
+        string accept = string.IsNullOrWhiteSpace(status) ? "PENDING" : status.Trim();
+        if (accept == "PASSED") return "ok";
+        if (accept == "REJECTED") return "fail";
+        return "q";
     }
 
     UIElement AskBody(LiantiaoTask t)

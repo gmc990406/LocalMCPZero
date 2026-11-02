@@ -505,7 +505,7 @@ def _stopped() -> bool:
 
 
 def _cap_dir() -> Path:
-    d = Path(NS["JOB_DIR"]) / "ui_captures"
+    d = (Path(NS["CAPTURE_DIR"]) / "ui") if NS.get("CAPTURE_DIR") else (Path(NS["JOB_DIR"]) / "ui_captures")
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -920,7 +920,8 @@ class Browser:
         self._closing = False
         self.state = "starting"
         self.stderr.clear()
-        self.profile = Path(NS["JOB_DIR"]) / "browser" / f"profile_{os.getpid()}_{uuid.uuid4().hex[:12]}"
+        browser_root = (NS["STORAGE"].root / "temp" / "browser") if NS.get("STORAGE") is not None else (Path(NS["JOB_DIR"]) / "browser")
+        self.profile = browser_root / f"profile_{os.getpid()}_{uuid.uuid4().hex[:12]}"
         shutil.rmtree(self.profile, ignore_errors=True)
         self.profile.mkdir(parents=True, exist_ok=True)
         bypass = ";".join(allow + ([] if any(a in ("localhost", "127.0.0.1", "[::1]") for a in allow) else ["<-loopback>"]))
@@ -940,6 +941,9 @@ class Browser:
         except OSError as ex:
             self.proc = None
             self._fail(exe, f"无法启动：{ex.strerror or ex}")
+        if NS.get("STORAGE") is not None:
+            NS["STORAGE"].register(self.profile, "browser", purpose="隔离浏览器缓存", retain=False)
+            NS["STORAGE"].lease(self.profile, self.proc.pid)
         threading.Thread(target=self._drain, args=(self.proc,), daemon=True).start()
         port_file = self.profile / "DevToolsActivePort"
         for _ in range(150):
