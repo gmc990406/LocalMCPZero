@@ -69,6 +69,7 @@ PERM_TOOLS = {
         "liantiao_wait", "liantiao_close", "liantiao_progress", "liantiao_submit",
         "liantiao_review", "liantiao_plan_create", "liantiao_plan_status", "liantiao_dispatch_next",
         "liantiao_capabilities",
+        "liantiao_verify",
     ),
 }
 PERM_TEXT = {"file_read": "读取文件", "file_write": "修改文件", "system": "查看系统信息和进程", "screenshot": "截取屏幕",
@@ -2615,13 +2616,14 @@ if LT_TOOLS:
         "liantiao_plan_create": "memory",
         "liantiao_plan_status": "read",
         "liantiao_dispatch_next": "memory",
+        "liantiao_verify": "memory",
     })
     SCHED_BYPASS.add("liantiao_wait")
     WRITE_TOOLS.update({
         "liantiao_bind", "liantiao_probe_ack", "liantiao_confirm",
         "liantiao_dispatch", "liantiao_result",
         "liantiao_close", "liantiao_progress", "liantiao_submit", "liantiao_review",
-        "liantiao_plan_create", "liantiao_dispatch_next",
+        "liantiao_plan_create", "liantiao_dispatch_next", "liantiao_verify",
     })
 
 # ---------------- 已接入客户端（只记名称/工具名/时间，不记参数），见 zero_clients.py ----------------
@@ -2738,6 +2740,7 @@ def _base_instructions() -> str:
               "关闭会话只允许本机界面和该会话已绑定的派单方；其他会话的参与方、执行方和未绑定的调用方一律拒绝。"
               "紧急停止和关闭联调总开关会中断全部进行中的会话。"
               "执行结束不等于验收通过，派单方用 liantiao_review 记录验收结论。"
+              "accept_cmd 是验收命令的 argv 列表；任务 DONE 后 ZERO 会在导出副本里独立重跑，liantiao_verify 可再跑一次。"
               "多步任务用 liantiao_plan_create 登记，liantiao_dispatch_next 只在前置步骤验收通过后才派下一步。"
               "liantiao_wait 默认100秒，客户端请求期限足够长时可设120秒；到点返回只表示这次查询结束，任务仍在后台。"
               "ready=false 时持续调用 liantiao_wait 并带回 progress_cursor，直到任务终态；不要因一次等待超时结束工作。"

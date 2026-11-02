@@ -28,6 +28,7 @@ from urllib.parse import urlparse
 import zero_gov as G
 import zero_task_runtime as TR
 import zero_grok_capabilities as GC
+import zero_accept as ZA
 
 try:
     import winreg
@@ -58,7 +59,7 @@ TOOLS = (
     "liantiao_dispatch", "liantiao_status", "liantiao_result",
     "liantiao_wait", "liantiao_close", "liantiao_progress", "liantiao_submit",
     "liantiao_review", "liantiao_plan_create", "liantiao_plan_status", "liantiao_dispatch_next",
-    "liantiao_capabilities",
+    "liantiao_capabilities", "liantiao_verify",
 )
 _WAIT_CAP = 120
 _WAIT_DEFAULT = 100  # Leave transport headroom; 120 is opt-in for clients with longer deadlines.
@@ -85,12 +86,15 @@ _RULES = (
     "liantiao/opt/enforcement.json 的 tool_filter 可改为 reject 或 off。"
     "ZERO-Data/liantiao/opt 受保护，write_file、edit_file、make_dir 写入会返回 OPT_PROTECTED。"
     "派给执行方之前会核对 MCP 生产路由双防线，核对不过则该任务失败，错误码 EXECUTOR_MCP_PROD_ROUTE。"
+    "accept_cmd 只能是 argv 列表，不经 shell；程序须在白名单内，路径须留在工作区内，超时不超过 900 秒。"
+    "违规默认拒绝，错误码 ACCEPT_CMD_REJECTED。缺少验收命令时只告警。"
+    "任务以 DONE 交回后，ZERO 在该提交的导出副本里零 token 重跑一次；liantiao_verify 可再手动重跑。"
 )
 _DOCS = {
     "liantiao_bind": "用用户在本次对话里亲口说出的协调码绑定该码所属的会话，并提供回调地址做接收能力探测。每个协调码只属于一个会话，一次有效。新的协调流程不会顶掉其他会话。错误信息不会回显协调码。不能用本工具新建协调流程、自取协调码，或在已有会话上换码。",
     "liantiao_probe_ack": "把回调地址收到的探测编号原样回传。编号相符才算可推送；不相符或超时则需要用户确认后才能派活。",
     "liantiao_confirm": "本机用户确认或拒绝放行。网页端派单方调用会被拒绝。真正生效的是界面写入的确认意图，由巡检执行。",
-    "liantiao_dispatch": "向已放行的本会话派活。支持 context_mode=NEW/AUTO/RESUME/FORK 和 context_from_task；相同权限范围且前置任务验收通过才允许恢复。executor 指定执行方，空则用 Grok Build。返回任务编号。workdir 必须在联调工作根目录内。执行方当时不可用时，这个任务失败并写明原因，不影响同会话或其他会话的任务。派单方不能向自己没绑定的会话派活。",
+    "liantiao_dispatch": "向已放行的本会话派活。支持 context_mode=NEW/AUTO/RESUME/FORK 和 context_from_task；相同权限范围且前置任务验收通过才允许恢复。executor 指定执行方，空则用 Grok Build。返回任务编号。workdir 必须在联调工作根目录内。accept_cmd 是验收命令的 argv 列表（或 JSON 数组字符串），不经 shell；违规时错误码 ACCEPT_CMD_REJECTED。执行方当时不可用时，这个任务失败并写明原因，不影响同会话或其他会话的任务。派单方不能向自己没绑定的会话派活。",
     "liantiao_status": "查看本会话或单个任务的进度。不给 task_id 时只列出本派单方在本会话的任务。其他会话的任务看不到，也不能操作。",
     "liantiao_result": "取回本派单方在本会话自己派的任务结果（汇报、改动文件、STATUS）。其他派单方和其他会话的任务取不到。",
     "liantiao_wait": "长轮询等到任务终态，结束即返回。默认 100 秒；客户端请求期限超过 120 秒时可设 120。每 2 秒检查，不占调度名额；本轮超时不停止任务，ready=false 时继续等待。默认仅返回精简状态，progress_cursor 用于增量进度；details=true 才返回完整日志。",
@@ -100,8 +104,9 @@ _DOCS = {
     "liantiao_review": "派单方记录验收结论。decision 只能是 PASSED、REJECTED 或 NEEDS_APPROVAL。任务必须已经结束。这不会改执行状态，也不会自动再派一个修复任务。",
     "liantiao_plan_create": "登记一个总计划和有依赖的子任务。步骤可设 context_mode=NEW/AUTO/RESUME/FORK；默认 AUTO 仅复用验收通过的单一依赖任务会话。子任务会排队，但只有前置任务验收通过后才会启动。不会因为退出码或交回就把验收标成通过。",
     "liantiao_plan_status": "查看总计划的状态、子任务执行状态、事件投递和验收。这三件事分开，投递成功不等于做完，做完也不等于验收通过。",
-    "liantiao_dispatch_next": "启动下一条依赖已满足且授权仍有效的子任务。前置未验收、等待用户或会话已失效时不会派。",
+    "liantiao_dispatch_next": "启动下一条依赖已满足且授权仍有效的子任务。前置未验收、等待用户或会话已失效时不会派。子任务若带 accept_cmd，派单时已校验，DONE 后会独立重跑。",
     "liantiao_capabilities": "只读查询版本、执行策略和工具能力。不传 session_id 时返回最小视图（version、enforcement、当前可见工具名和数量），不需要会话，也不报错。传入已放行会话时返回 Grok CLI 能力，并带 expires_at（ISO8601，含时区）。默认返回统计，detail=true 才返回近期运行日志观测到的工具名；名称不是实时完整工具目录。网页 AI 选择工具，ZERO 校验权限。",
+    "liantiao_verify": "手动重跑该任务的验收命令。在 git archive 导出的提交副本里执行，不调用模型。返回 rc、passed、duration_s、commit、ts 和 stdout/stderr 尾部。任务须已以 DONE 交回。",
 }
 # 业务层有的拒绝用中文原因当 code。工具边界收成稳定错误码，message 仍是给人看的原因。
 _STABLE = {
@@ -182,6 +187,7 @@ _HINTS = {
     "WAITING_REVIEW": ["用 liantiao_review 验收已结束的步骤，通过后再派下一步"],
     "TOOL_NAME_UNKNOWN": ["用 liantiao_capabilities 查看可用工具名，改成目录里的规范名或常见别名后重派"],
     "TOOL_FILTER_IGNORED": ["执行方调用了白名单以外的工具。收紧任务说明，或检查 liantiao/opt/enforcement.json 的 tool_filter"],
+    "ACCEPT_CMD_REJECTED": ["验收命令必须是 argv 列表，程序在白名单内，路径留在工作区内，超时不超过 900 秒"],
 }
 
 
@@ -207,7 +213,7 @@ def register(mcp, ns: dict) -> list:
         mcp.tool(annotations=ro)(_with_rules(fn))
     for fn in (liantiao_bind, liantiao_probe_ack, liantiao_confirm, liantiao_result, liantiao_close, liantiao_progress, liantiao_review):
         mcp.tool(annotations=note)(_with_rules(fn))
-    for fn in (liantiao_dispatch, liantiao_submit, liantiao_plan_create, liantiao_dispatch_next):
+    for fn in (liantiao_dispatch, liantiao_submit, liantiao_plan_create, liantiao_dispatch_next, liantiao_verify):
         mcp.tool(annotations=rw)(_with_rules(fn))
     return list(TOOLS)
 
@@ -377,13 +383,15 @@ def liantiao_confirm(session_id: str, accept: bool = False) -> str:
 def liantiao_dispatch(session_id: str, title: str, prompt: str, workdir: str, acceptance: str = "", executor: str = "",
                       continue_after_session: bool = True, plan_id: str = "", depends: str = "",
                       idempotency_key: str = "", max_runtime_sec: int = 0,
-                       context_mode: str = "", context_from_task: str = "", tools_json: str = "") -> str:
+                       context_mode: str = "", context_from_task: str = "", tools_json: str = "",
+                       accept_cmd: str = "", accept_timeout: int = 0) -> str:
     """派活。"""
     got = dispatch(
         _caller(), session_id, title, prompt, workdir, acceptance, executor,
         continue_after_session=bool(continue_after_session), plan_id=plan_id, depends=depends,
         idempotency_key=idempotency_key, max_runtime_sec=max_runtime_sec,
         context_mode=context_mode, context_from_task=context_from_task, tools_json=tools_json,
+        accept_cmd=accept_cmd, accept_timeout=accept_timeout,
     )
     _fail(got)
     failed = (got.get("state") or "") == "failed"
@@ -395,7 +403,11 @@ def liantiao_dispatch(session_id: str, title: str, prompt: str, workdir: str, ac
     else:
         message = "已派活"
         nxt = ["用 liantiao_status 查看进度", "用 liantiao_wait 等到结束，再用 liantiao_result 取回"]
-    return _dump({
+    warning = str(got.get("accept_warning") or "")
+    if warning:
+        message = message + "。" + warning
+        nxt = [warning, *nxt]
+    body = {
         "ok": True,
         "task_id": got.get("id") or "",
         "id": got.get("id") or "",
@@ -409,7 +421,10 @@ def liantiao_dispatch(session_id: str, title: str, prompt: str, workdir: str, ac
         "visible_tool_count": int(got.get("visible_tool_count") or 0),
         "message": message,
         "next_actions": nxt,
-    })
+    }
+    if warning:
+        body["accept_warning"] = warning
+    return _dump(body)
 
 
 def _take_status(actor, sid: str, task_id: str) -> dict:
@@ -592,7 +607,22 @@ def liantiao_review(session_id: str, task_id: str, decision: str, note: str = ""
         "session_id": str(session_id or "").strip(),
         "task_id": got.get("task_id") or str(task_id or "").strip(),
         "acceptance_status": got.get("acceptance_status") or "",
+        "verify": _verify_summary(str(task_id or "").strip()),
         "message": "已记录验收结论。执行状态没有改变。",
+    })
+
+
+def liantiao_verify(task_id: str) -> str:
+    """手动重跑验收命令。不调用模型。"""
+    got = verify_accept(_caller(), task_id)
+    _fail(got)
+    verify = got.get("verify") or {}
+    passed = bool(verify.get("passed"))
+    return _dump({
+        "ok": True,
+        "task_id": got.get("task_id") or str(task_id or "").strip(),
+        "verify": verify,
+        "message": "验收命令已通过" if passed else "验收命令未通过",
     })
 
 
@@ -4007,8 +4037,99 @@ def _run_task(tid: str, gov: str = "") -> None:
         _finalize(tid, code, gov, proc)
 
 
+def _schedule_accept(gov: str, tid: str) -> None:
+    """DONE 之后在锁外重跑验收命令，避免占住执行锁。"""
+    if not gov or not tid:
+        return
+    threading.Thread(target=_accept_auto, args=(str(gov), str(tid)), name=f"accept-{tid}", daemon=True).start()
+
+
+def _accept_auto(gov: str, tid: str) -> None:
+    try:
+        row = _fetch(gov, tid)
+        if not row or row["state"] != "done" or str(row["status"] or "").strip().upper() != "DONE":
+            return
+        if int(row["is_selfcheck"] or 0):
+            return
+        ZA.auto_once(row)
+    except Exception:
+        _log(None, f"验收重跑失败：{tid}")
+
+
+def _verify_summary(tid: str):
+    try:
+        return ZA.summary(str(tid or ""))
+    except Exception:
+        return None
+
+
+def _accept_gate(workdir, accept_cmd, accept_timeout) -> dict:
+    try:
+        return ZA.gate(accept_cmd, workdir, accept_timeout)
+    except Exception:
+        return {
+            "action": "reject", "reason": "验收命令无法校验", "warning": "",
+            "argv": None, "timeout": ZA.DEFAULT_TIMEOUT, "runnable": False, "block": "验收命令无法校验",
+        }
+
+
+def _accept_rejected(decision: dict) -> dict:
+    reason = str(decision.get("reason") or "验收命令被拒绝")
+    return {
+        "ok": False, "code": "ACCEPT_CMD_REJECTED", "reason": reason,
+        "detail": reason, "id": "", "released": False,
+    }
+
+
+def _with_accept(result: dict, decision: dict | None) -> dict:
+    if not isinstance(result, dict) or not decision:
+        return result
+    if result.get("ok") and result.get("id"):
+        try:
+            ZA.persist(str(result.get("id") or ""), decision)
+        except Exception:
+            pass
+        warning = str(decision.get("warning") or "")
+        if warning:
+            result["accept_warning"] = warning
+    return result
+
+
+def verify_accept(actor, task_id: str) -> dict:
+    """手动重跑。调用方必须是本任务派单方或本机界面。"""
+    actor = _norm_actor(actor)
+    task_id = str(task_id or "").strip()
+    gov = _gov()
+    if not gov:
+        return _denied("LIANTIAO_DISABLED", "没有治理库", task_id)
+    row = _fetch(gov, task_id)
+    if not row:
+        reject(actor, "verify_accept", "任务不存在", task_id)
+        return _fail_call("任务不存在", task_id)
+    if not (_is_ui(actor) or _task_owned(actor, row)):
+        reject(actor, "verify_accept", "非本任务派单方", task_id)
+        return _fail_call("非本任务派单方", task_id)
+    if int(row["is_selfcheck"] or 0):
+        reject(actor, "verify_accept", "自检任务不能当正式结果取走", task_id)
+        return _fail_call("自检任务不能当正式结果取走", task_id)
+    if row["state"] != "done" or str(row["status"] or "").strip().upper() != "DONE":
+        return {
+            "ok": False, "code": "NOT_READY", "reason": "任务尚未以 DONE 交回",
+            "detail": task_id, "id": task_id, "released": False,
+        }
+    got = ZA.rerun(row)
+    if not got.get("ok"):
+        reason = str(got.get("reason") or "缺少验收命令")
+        return {
+            "ok": False, "code": got.get("code") or "ACCEPT_CMD_REJECTED", "reason": reason,
+            "detail": task_id, "id": task_id, "released": False,
+        }
+    return {"ok": True, "task_id": task_id, "verify": got.get("verify") or {}, "code": "", "detail": ""}
+
+
 def _finalize(tid: str, code, gov: str = "", proc=None) -> None:
     bound = gov or _gov()
+    verify_tid = ""
     with _RUN_LOCK:
         if not bound:
             _cleanup_run(tid)
@@ -4079,10 +4200,14 @@ def _finalize(tid: str, code, gov: str = "", proc=None) -> None:
             _set_report_code(gov, tid, "TOOL_FILTER_IGNORED")
         elif status == "DONE" and str(row["report"] or "").strip():
             _set_report_code(gov, tid, "REPORT_RECEIVED")
-        _terminal_locked(gov, row, state, note, code, cost, duration, now)
+        changed = _terminal_locked(gov, row, state, note, code, cost, duration, now)
         _refresh_plan_for_task(gov, tid)
         _cleanup_run(tid)
         _HALT.discard(tid)
+        if changed and state == "done" and status == "DONE" and not int(row["is_selfcheck"] or 0):
+            verify_tid = tid
+    if verify_tid:
+        _schedule_accept(bound, verify_tid)
     if _gov() == bound:
         start_next()
 
@@ -4126,6 +4251,7 @@ def _interrupt_session(sid: str, reason: str = "") -> None:
 
 def _recover_orphans(gov: str) -> None:
     """重启后：running 但进程已不在，或会话已经结束却还挂着的任务，标为中断。不按进程名结束任何进程。"""
+    verify_ids = []
     with _RUN_LOCK:
         with G.ro(gov) as c:
             rows = list(c.execute("SELECT * FROM liantiao_tasks WHERE state IN ('queued','running')"))
@@ -4160,6 +4286,8 @@ def _recover_orphans(gov: str) -> None:
                     else:
                         mapped, note = "interrupted", "进程已不在，任务中断"
                     _terminal_locked(gov, row, mapped, note, row["exit_code"], None, float(row["duration_sec"] or 0))
+                    if mapped == "done" and status == "DONE" and not int(row["is_selfcheck"] or 0):
+                        verify_ids.append(tid)
                     _set_report_code(gov, tid, "REPORT_PENDING" if status else "NEEDS_RECONCILIATION")
                     _refresh_plan_for_task(gov, tid)
                     continue
@@ -4177,6 +4305,8 @@ def _recover_orphans(gov: str) -> None:
                 continue
             note = "会话结束，任务中断"
             _terminal_locked(gov, row, "interrupted", note, row["exit_code"], None, float(row["duration_sec"] or 0))
+    for tid in verify_ids:
+        _schedule_accept(gov, tid)
 
 
 def start_next() -> list:
@@ -4871,6 +5001,7 @@ def _plan_public(gov: str, plan, rows) -> dict:
             "resume_from_task": str(_cell(row, "resume_from_task") or ""),
             "grok_session_id": str(_cell(row, "grok_session_id") or ""),
             "tools": GC.selected_tools(_cell(row, "tools_json") or "[]"),
+            "verify": _verify_summary(row["id"]),
         })
     state = str(plan["state"] or "")
     nxt = "用 liantiao_plan_status 查看"
@@ -4925,12 +5056,17 @@ def plan_create(actor, sid, title, request, steps, acceptance: str = "", workdir
         reason = "未配置工作根目录" if not root else ("工作目录不存在" if not path.is_dir() else "工作目录不在工作根目录内")
         return _fail_call(reason, workdir[:300])
     # Validate every step before storing the plan (no partial plans on bad tool lists).
+    prepared_accept = []
     try:
         for step in steps:
             if not isinstance(step, dict):
                 return _fail_call("缺少任务原文", sid)
             _context_mode(step.get("context_mode"), "AUTO")
             _validated_tools_json(gov, step.get("tools") or step.get("tools_json") or "")
+            decision = _accept_gate(str(path), step.get("accept_cmd"), step.get("accept_timeout") or 0)
+            if decision.get("action") == "reject":
+                return _accept_rejected(decision)
+            prepared_accept.append(decision)
     except GC.ToolNameUnknown as exc:
         return _unknown_tool_result(exc)
     except ValueError as exc:
@@ -4973,6 +5109,7 @@ def plan_create(actor, sid, title, request, steps, acceptance: str = "", workdir
                 "tools_json": _validated_tools_json(gov, step.get("tools") or step.get("tools_json") or ""),
             },
         )
+        got = _with_accept(got, prepared_accept[i] if i < len(prepared_accept) else None)
         if not got.get("ok"):
             return got
         index_to_id[i] = got["id"]
@@ -5169,7 +5306,8 @@ def _launch_one(tid: str, force: bool) -> None:
 def dispatch(actor, sid, title, prompt, workdir, acceptance, executor: str = "",
              continue_after_session: bool = False, plan_id: str = "", depends: str = "",
              idempotency_key: str = "", max_runtime_sec: int = 0,
-             context_mode: str = "", context_from_task: str = "", tools_json: str = "") -> dict:
+             context_mode: str = "", context_from_task: str = "", tools_json: str = "",
+             accept_cmd=None, accept_timeout: int = 0) -> dict:
     """派发正式任务。派单方已放行后才检查执行方；执行方不可用时这个任务失败，不拖垮同会话的其他任务。"""
     actor = _norm_actor(actor)
     sid = str(sid or "").strip()
@@ -5258,16 +5396,20 @@ def dispatch(actor, sid, title, prompt, workdir, acceptance, executor: str = "",
     if extra["context_from_task"] and extra["context_from_task"] not in dep_ids:
         # Explicit reference also establishes an approval dependency; never inherit arbitrary history.
         return {"ok": False, "code": "DEPENDS_NOT_PASSED", "reason": "必须将要复用的任务列为依赖", "detail": extra["context_from_task"]}
+    decision = _accept_gate(str(path), accept_cmd, accept_timeout)
+    if decision.get("action") == "reject":
+        reject(actor, "dispatch", str(decision.get("reason") or "验收命令被拒绝"), sid)
+        return _accept_rejected(decision)
     ready, why, fix = _executor_ready(gov, canon)
     if not ready:
-        return _with_visible(_create_task(
+        return _with_accept(_with_visible(_create_task(
             sid, title, prompt, str(Path(workdir)), acceptance, False,
             executor=canon, fail=(why, fix), owner=actor, extra=extra,
-        ), validated_tools)
-    return _with_visible(_create_task(
+        ), validated_tools), decision)
+    return _with_accept(_with_visible(_create_task(
         sid, title, prompt, str(Path(workdir)), acceptance, False,
         executor=canon, owner=actor, extra=extra,
-    ), validated_tools)
+    ), validated_tools), decision)
 
 
 def _require_running(actor: dict, sid: str, task_id: str, action: str):
@@ -5479,6 +5621,7 @@ def _view(row) -> dict:
                         ("input_tokens", "cache_read_tokens", "output_tokens", "total_tokens", "model_calls")},
         "first_call_input_tokens": _first_call_input_tokens(str(row["output_path"] or "")),
         "prefix_sha256": _load_prefix_sha256(row["id"]),
+        "verify": _verify_summary(row["id"]),
     }
 
 
