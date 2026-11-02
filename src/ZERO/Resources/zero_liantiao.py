@@ -2396,6 +2396,11 @@ def _output_format(exe: str) -> str:
     return fmt
 
 
+def _local_only() -> bool:
+    """隔离实例和测试显式设置。正式环境不设这个变量，交回仍走 MCP。"""
+    return str(os.environ.get("ZERO_LIANTIAO_LOCAL_ONLY") or "").strip() == "1"
+
+
 def _prompt_text(tid: str, sid: str, title: str, prompt: str, acceptance: str, nonce: str = "", context: Path | None = None) -> str:
     prog, sub = _qualified_tools()
     nonce_line = ""
@@ -2408,9 +2413,14 @@ def _prompt_text(tid: str, sid: str, title: str, prompt: str, acceptance: str, n
     if context is not None:
         helper = Path(TR.__file__).resolve()
         command = subprocess.list2cmdline([sys.executable, str(helper), "--context", str(context.resolve())])
-        bridge = (
+        lead = (
+            "使用 ZERO 已准备的本地结果助手交回；不需要网络、MCP 配置或 Git 登录。\n"
+            if _local_only() else
             "优先使用 ZERO 已准备的本地结果助手；不需要网络、MCP 配置或 Git 登录。\n"
-            "先完成业务任务。简单结果无需再创建报告文件，直接运行：\n"
+        )
+        bridge = (
+            lead
+            + "先完成业务任务。简单结果无需再创建报告文件，直接运行：\n"
             f"{'& ' if os.name == 'nt' else ''}{command} --status DONE --summary \"完成且已验证\" --changed-path \"改动文件的绝对路径\"\n"
             "若没有文件改动则省略 --changed-path。长报告才写 ZERO_REPORT.md，然后运行：\n"
             f"{'& ' if os.name == 'nt' else ''}{command} --status DONE --report-file ZERO_REPORT.md\n"
@@ -2419,17 +2429,21 @@ def _prompt_text(tid: str, sid: str, title: str, prompt: str, acceptance: str, n
             "看到 ZERO_REPORT_SAVED 后立即结束本次执行，不再探索连接方式。不要读取全局凭证、不要修改 Grok 配置。\n"
             "上下文文件内的任务凭证由助手处理，不要复制到报告或日志。结果文件由 ZERO 自动接收并校验。\n\n"
         )
-    transport = (
-        f"本地助手不可用时才使用 MCP 工具 {prog}，即 liantiao_progress(session_id, task_id, text, task_nonce)。\n"
-        f"本地助手已成功保存结果后，不需要再调用 {sub}（liantiao_submit）。\n" if context is not None else
-        f"过程中调用 ZERO 的 MCP 工具 {prog}，也就是 liantiao_progress(session_id, task_id, text, task_nonce) 汇报进度。\n"
-        f"结束时必须调用 {sub}，也就是 liantiao_submit(session_id, task_id, report, changed_files, status, task_nonce)。\n"
-    )
-    fallback = (
-        "本地结果助手负责写入 JSON 信封与校验；不要自行寻找令牌或编写网络请求。信封不是验收通过。\n" if context is not None else
-        "若 MCP 交回失败，把同一份结果写成 JSON 信封：session_id、task_id、status、report、changed_files、checksum、completed_at、nonce。"
-        "先写临时文件，再改成正式文件名。信封不是验收通过。\n"
-    )
+    if _local_only():
+        transport = "进度和结果只通过本地结果助手交回。不要调用 MCP 工具。\n"
+        fallback = "本地结果助手负责写入 JSON 信封与校验；不要自行寻找令牌或编写网络请求。信封不是验收通过。\n"
+    else:
+        transport = (
+            f"本地助手不可用时才使用 MCP 工具 {prog}，即 liantiao_progress(session_id, task_id, text, task_nonce)。\n"
+            f"本地助手已成功保存结果后，不需要再调用 {sub}（liantiao_submit）。\n" if context is not None else
+            f"过程中调用 ZERO 的 MCP 工具 {prog}，也就是 liantiao_progress(session_id, task_id, text, task_nonce) 汇报进度。\n"
+            f"结束时必须调用 {sub}，也就是 liantiao_submit(session_id, task_id, report, changed_files, status, task_nonce)。\n"
+        )
+        fallback = (
+            "本地结果助手负责写入 JSON 信封与校验；不要自行寻找令牌或编写网络请求。信封不是验收通过。\n" if context is not None else
+            "若 MCP 交回失败，把同一份结果写成 JSON 信封：session_id、task_id、status、report、changed_files、checksum、completed_at、nonce。"
+            "先写临时文件，再改成正式文件名。信封不是验收通过。\n"
+        )
     return (
         f"任务编号：{tid}\n"
         f"会话编号：{sid}\n"
@@ -2466,9 +2480,22 @@ def _catalog_dir():
     return Path("__no_logs__")
 
 
+_DISCOVERY_TOOLS = {"search_tool", "use_tool"}
+
+
 def _validated_tools_json(gov: str, value):
     exe = str(settings(G.get_policy(gov)).get("grok_exe") or "")
-    return GC.check_tool_request(value, GC.observed_catalog(_catalog_dir()), GC.cli_info(exe))
+    raw = GC.check_tool_request(value, GC.observed_catalog(_catalog_dir()), GC.cli_info(exe))
+    if not _local_only():
+        return raw
+    try:
+        names = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return raw
+    if not isinstance(names, list):
+        return raw
+    kept = [name for name in names if name not in _DISCOVERY_TOOLS]
+    return json.dumps(kept, ensure_ascii=False)
 
 
 def _unknown_tool_result(exc) -> dict:
@@ -3179,6 +3206,11 @@ def _executor_ready(gov: str, executor: str) -> tuple[bool, str, str]:
         item = _check_proxy(proxy)
         if not item["ok"]:
             return False, "网络不通：" + item["reason"], item["fix"]
+    if _local_only():
+        if not Path(TR.__file__).is_file():
+            return False, "本地结果助手不可用", "确认本机带有 zero_task_runtime.py 后再派活"
+        _save_mcp_health(gov, "本地回传可用", "ZERO_LIANTIAO_LOCAL_ONLY：任务使用本地结果助手", _mcp_fingerprint())
+        return True, "", ""
     if _skip_mcp(str(pol.get("grok_exe") or "")):
         return True, "", ""
     ok, why, fix, progress_name, submit_name = _mcp_probe(gov)
@@ -4061,6 +4093,8 @@ def _qualified_tools() -> tuple[str, str]:
 
 
 def _skip_mcp(exe: str) -> bool:
+    if _local_only():
+        return True
     name = Path(str(exe or "")).name.lower()
     if name.startswith("fake_grok"):
         return True
@@ -4388,6 +4422,34 @@ def _settle_submitted(gov: str) -> None:
                     _kill_run(run)  # No cancellation marker: _finalize consumes the submitted result.
 
 
+_VIEW_TERMINAL = {"done", "failed", "blocked", "interrupted", "stopped", "closed"}
+
+
+def _visible_report_code(row) -> str:
+    """终态视图不再露出 REPORT_PENDING。只改展示，不写库、不加列。"""
+    code = str(_cell(row, "report_code") or "")
+    state = str(row["state"] or "").strip().lower()
+    if state not in _VIEW_TERMINAL or code != "REPORT_PENDING":
+        return code
+    status = str(row["status"] or "").strip().upper()
+    if status == "DONE" or status == "BLOCKED":
+        return "REPORT_RECEIVED"
+    if status == "FAILED":
+        return "EXECUTION_FAILED"
+    reason = str(_cell(row, "fail_reason") or "")
+    if "NEEDS_RECONCILIATION" in reason or state in ("interrupted", "stopped", "closed"):
+        return "NEEDS_RECONCILIATION"
+    if "超过最长运行时间" in reason or "进程退出码" in reason:
+        return "EXECUTION_FAILED"
+    exit_code = _cell(row, "exit_code", None)
+    try:
+        if exit_code not in (None, "") and int(exit_code) != 0:
+            return "EXECUTION_FAILED"
+    except (TypeError, ValueError):
+        pass
+    return "REPORT_CHANNEL_FAILED"
+
+
 def _set_report_code(gov: str, tid: str, code: str) -> None:
     if not gov or not tid or not code:
         return
@@ -4562,7 +4624,7 @@ def _plan_public(gov: str, plan, rows) -> dict:
             "state": row["state"] or "",
             "acceptance_status": str(_cell(row, "acceptance_status") or "PENDING"),
             "event_delivery": _event_delivery(row),
-            "report_code": str(_cell(row, "report_code") or ""),
+            "report_code": _visible_report_code(row),
             "context_mode": str(_cell(row, "context_effective") or _cell(row, "context_mode") or "NEW"),
             "resume_from_task": str(_cell(row, "resume_from_task") or ""),
             "grok_session_id": str(_cell(row, "grok_session_id") or ""),
@@ -5161,7 +5223,7 @@ def _view(row) -> dict:
         "execution_state": row["state"] or "",
         "event_delivery": _event_delivery(row),
         "plan_id": str(_cell(row, "plan_id") or ""),
-        "report_code": str(_cell(row, "report_code") or ""),
+        "report_code": _visible_report_code(row),
         "continue_after_session": int(_cell(row, "continue_after_session") or 0) == 1,
         "context_mode": str(_cell(row, "context_mode") or "NEW"),
         "tools": tools,
