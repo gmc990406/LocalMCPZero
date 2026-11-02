@@ -324,11 +324,11 @@ def test_s72_passcode_once_and_history_redacts():
         assert secret not in _show(body)
         second = inst.call("liantiao_bind", {"code": secret}, headers=hdr)
         again = _body(second)
-        assert second.isError and again.get("ok") is False and again.get("code") == "PASSCODE_USED", _show(again, secret)
+        assert second.isError and again.get("ok") is False and again.get("code") == "PASSCODE_INVALID", _show(again, secret)
         assert again.get("message") and again.get("next_actions")
         wrong = inst.call("liantiao_bind", {"code": "wrong-gate"}, headers=hdr)
         bad = _body(wrong)
-        assert wrong.isError and bad.get("code") == "PASSCODE_WRONG", _show(bad, secret)
+        assert wrong.isError and bad.get("code") == "PASSCODE_INVALID", _show(bad, secret)
         assert "wrong-gate" not in (bad.get("message") or "")
         rej = _rows(inst, "SELECT reason, detail FROM liantiao_rejections WHERE ts>=?", (since,))
         reasons = {r["reason"] for r in rej}

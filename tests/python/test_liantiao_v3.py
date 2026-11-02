@@ -169,7 +169,7 @@ def test_code_binds_once_and_plaintext_stays_out(tmp_path):
             assert box.get("nonce"), "回调没有收到探测编号"
             assert LT.probe_ack(actor, sid, box["nonce"]).get("released")
         again = LT.bind_session(actor, code, url)
-        assert again.get("ok") is False and again.get("code") == "PASSCODE_USED"
+        assert again.get("ok") is False and again.get("code") == "PASSCODE_INVALID"
         row = _one(gov, "SELECT hash, session_id, used_at FROM liantiao_passcodes ORDER BY id DESC")
         assert row["session_id"] == sid and row["used_at"]
         assert row["hash"] != code

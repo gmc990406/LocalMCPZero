@@ -43,6 +43,13 @@ _PASSCODE_MINUTES = (1, 10080)     # 最长 7 天；再大视为配置错误
 _ONLINE_MINUTES = (1, 10080)
 _REFRESH_SECONDS = (0, 604800)     # 0 = 定时刷新关闭
 _LOCK_AFTER = 5
+# 绑定限频：滑动窗口。环境变量可覆盖，不写入治理库。
+_PASSCODE_WINDOW_SEC = 60
+_PASSCODE_ACTOR_MAX = 5
+_PASSCODE_GLOBAL_MAX = 20
+_PASSCODE_WINDOW_ENV = "ZERO_LIANTIAO_PASSCODE_WINDOW_SEC"
+_PASSCODE_ACTOR_ENV = "ZERO_LIANTIAO_PASSCODE_ACTOR_MAX"
+_PASSCODE_GLOBAL_ENV = "ZERO_LIANTIAO_PASSCODE_GLOBAL_MAX"
 
 
 # 派单方与执行方工具。协调码只能由本机界面生成，这里没有“新建协调流程”工具。
@@ -71,6 +78,7 @@ _RULES = (
     "关闭会话只允许本机界面和该会话里已经绑定的派单方，其他会话的参与方、执行方和未绑定的调用方一律拒绝并记入拒收；"
     "紧急停止和关闭联调总开关会中断全部进行中的会话。"
     "执行结束不等于验收通过；派单方用 liantiao_review 记录 PASSED、REJECTED 或 NEEDS_APPROVAL。"
+    "协调码错误、过期、已使用或被锁定时，对外只返回 PASSCODE_INVALID。"
 )
 _DOCS = {
     "liantiao_bind": "用用户在本次对话里亲口说出的协调码绑定该码所属的会话，并提供回调地址做接收能力探测。每个协调码只属于一个会话，一次有效。新的协调流程不会顶掉其他会话。错误信息不会回显协调码。不能用本工具新建协调流程、自取协调码，或在已有会话上换码。",
@@ -123,6 +131,7 @@ _HINTS = {
     "PASSCODE_USED": ["协调码已使用：请用户在 ZERO 再生成一张协调码并在对话中告知"],
     "PASSCODE_EXPIRED": ["协调码已过期：请用户在 ZERO 重新生成协调码并在对话中告知"],
     "PASSCODE_NONE": ["请用户在 ZERO 新建协调流程，并把协调码在对话中告知后再调用 liantiao_bind"],
+    "PASSCODE_INVALID": ["请用户在 ZERO 界面确认协调码仍然有效，并在对话中重新说出后再调用 liantiao_bind"],
     "SESSION_UNBOUND": ["请在请求头提供 x-zero-conversation-id，或保持同一个 MCP 会话后再绑定"],
     "SESSION_MISMATCH": ["用 liantiao_status 确认会话编号后再试"],
     "CLOSE_OTHER_SESSION": ["只能关闭自己已经绑定的那个会话"],
@@ -252,6 +261,7 @@ def _human(raw: str, reason: str, detail: str, code: str) -> str:
             "PASSCODE_USED": "协调码已使用",
             "PASSCODE_EXPIRED": "协调码已过期",
             "PASSCODE_NONE": "没有有效的协调码",
+            "PASSCODE_INVALID": "协调码无效",
             "NOT_RELEASED": _MANUAL_MSG,
             "PROBE_PENDING": "接收能力探测尚未完成",
             "RELEASE_REJECTED": "用户已拒绝放行",
@@ -776,6 +786,8 @@ _REASON_TEXT = {
     "PASSCODE_EXPIRED": "协调码已过期",
     "PASSCODE_USED": "协调码已使用",
     "PASSCODE_NONE": "没有有效的协调码",
+    "PASSCODE_INVALID": "协调码无效",
+    "PASSCODE_LOCKED": "协调码已锁定",
     "REVISION_CONFLICT": "会话刚被修改，请重试",
     "SESSION_CLOSED": "会话已结束",
     "SESSION_EXPIRED": "会话已到期",
@@ -809,10 +821,17 @@ def _norm_actor(actor) -> dict:
     kind = str(actor.get("type") or "").strip()[:40]
     name = str(actor.get("client_name") or display).strip()[:80] or display
     version = str(actor.get("client_version") or "").strip()[:40]
-    return {
+    out = {
         "key": key, "display": display, "source": source, "type": kind,
         "client_name": name, "client_version": version,
     }
+    if "identified" in actor:
+        flag = actor.get("identified")
+        if isinstance(flag, str):
+            out["identified"] = flag.strip().lower() not in ("0", "false", "no", "off", "")
+        else:
+            out["identified"] = bool(flag)
+    return out
 
 
 def conn_tag(key: str) -> str:
@@ -1258,43 +1277,225 @@ def _cell(row, name: str, default=""):
     return default if val is None else val
 
 
-def _take_code_c(c, text: str, who_text: str, now: float) -> tuple[bool, str, str]:
-    """消费绑定了会话的协调码。session_id 为空的旧口令行不参与，避免被绑定流程烧掉。"""
-    rows = c.execute(
-        "SELECT id, salt, hash, expires_at, used_at, attempts, session_id FROM liantiao_passcodes ORDER BY id DESC"
-    ).fetchall()
-    coord = [row for row in rows if str(_cell(row, "session_id"))]
-    if not coord:
-        return False, "PASSCODE_NONE", ""
+_PASS_SQL = (
+    "SELECT id, salt, hash, expires_at, used_at, used_by, attempts, session_id "
+    "FROM liantiao_passcodes ORDER BY id DESC"
+)
+# 限频按治理库分开计，同一进程里的多个库不会互相占额度。
+_PASS_LOCK = threading.Lock()
+_AUDIT_LOCK = threading.Lock()
+_PASS_ACTOR_HITS: dict = {}
+_PASS_GLOBAL_HITS: dict = {}
+_AUDIT_REASONS = frozenset({
+    "bound", "disabled", "bad_argument", "session_unbound", "unidentified",
+    "session_closed", "session_expired", "rate_limited",
+    "passcode_wrong", "passcode_expired", "passcode_used", "passcode_none", "locked",
+})
+_PASSCODE_AUDIT = {
+    "PASSCODE_WRONG": "passcode_wrong",
+    "PASSCODE_EXPIRED": "passcode_expired",
+    "PASSCODE_USED": "passcode_used",
+    "PASSCODE_NONE": "passcode_none",
+    "PASSCODE_LOCKED": "locked",
+}
+
+
+def _passcode_limits() -> tuple[int, int, int]:
+    """窗口秒数、每调用方次数、全局次数。环境变量优先于常量。"""
+    def pick(name: str, default: int) -> int:
+        raw = os.environ.get(name, "").strip()
+        if re.fullmatch(r"[1-9]\d{0,5}", raw):
+            return int(raw)
+        return default if default > 0 else 1
+
+    return (
+        pick(_PASSCODE_WINDOW_ENV, _PASSCODE_WINDOW_SEC),
+        pick(_PASSCODE_ACTOR_ENV, _PASSCODE_ACTOR_MAX),
+        pick(_PASSCODE_GLOBAL_ENV, _PASSCODE_GLOBAL_MAX),
+    )
+
+
+def _rate_scope(gov: str) -> str:
+    try:
+        return os.path.normcase(os.path.abspath(gov))
+    except (OSError, ValueError):
+        return str(gov or "")
+
+
+def _caller_limit_key(actor: dict) -> str:
+    """限频桶用规范化后的调用方身份，不使用协调码。"""
+    return "|".join((
+        str(actor.get("key") or ""),
+        str(actor.get("source") or ""),
+        str(actor.get("type") or ""),
+    ))
+
+
+def _passcode_rate_blocked(gov: str, actor: dict, now: float) -> bool:
+    """滑动窗口已满则拒绝。放行的尝试才计入窗口。"""
+    window, actor_max, global_max = _passcode_limits()
+    scope = _rate_scope(gov)
+    caller = _caller_limit_key(actor)
+    with _PASS_LOCK:
+        gkey = scope
+        akey = scope + "\0" + caller
+        global_hits = [t for t in _PASS_GLOBAL_HITS.get(gkey, []) if now - t < window]
+        actor_hits = [t for t in _PASS_ACTOR_HITS.get(akey, []) if now - t < window]
+        if len(global_hits) >= global_max or len(actor_hits) >= actor_max:
+            _PASS_GLOBAL_HITS[gkey] = global_hits
+            _PASS_ACTOR_HITS[akey] = actor_hits
+            return True
+        global_hits.append(now)
+        actor_hits.append(now)
+        _PASS_GLOBAL_HITS[gkey] = global_hits
+        _PASS_ACTOR_HITS[akey] = actor_hits
+        return False
+
+
+def _data_root() -> Path:
+    """ZERO-Data 根。优先服务命名空间里的存储根，否则走 zero_storage.default_root。"""
+    storage = NS.get("STORAGE")
+    root = getattr(storage, "root", None) if storage is not None else None
+    if root:
+        return Path(str(root))
+    data = NS.get("DATA_ROOT")
+    if data:
+        return Path(str(data))
+    import zero_storage as ZS
+    return ZS.default_root()
+
+
+def _passcode_audit(actor: dict, session: str, result: str, reason: str) -> None:
+    """追加一行绑定审计。失败只记日志，不影响绑定结果。不写码值，也不写码的哈希。"""
+    try:
+        reason_text = reason if reason in _AUDIT_REASONS else "other"
+        actor_text = str((actor or {}).get("key") or "").replace("\r", " ").replace("\n", " ")[:200]
+        session_text = str(session or "").replace("\r", " ").replace("\n", " ")[:80]
+        rec = {
+            "ts": round(time.time(), 3),
+            "actor": actor_text,
+            "session": session_text,
+            "result": "ok" if result == "ok" else "denied",
+            "reason": reason_text,
+        }
+        line = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
+        month = datetime.datetime.now().strftime("%Y%m")
+        folder = Path(_data_root()) / "liantiao" / "opt" / "audit"
+        path = folder / f"passcode-{month}.jsonl"
+        with _AUDIT_LOCK:
+            folder.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+    except Exception as exc:
+        _log(None, f"协调码审计写入失败：{type(exc).__name__}")
+
+
+def _bind_out(actor: dict, result: dict, reason: str, session: str = "") -> dict:
+    outcome = "ok" if isinstance(result, dict) and result.get("ok") else "denied"
+    who = actor if isinstance(actor, dict) else {}
+    _passcode_audit(who, session, outcome, reason)
+    return result
+
+
+def _public_passcode() -> dict:
+    """码错误、过期、已用、锁定、限频对外都是这一条，不带内部原因。"""
+    return {
+        "ok": False, "code": "PASSCODE_INVALID", "reason": "PASSCODE_INVALID",
+        "detail": "协调码无效", "id": "", "released": False,
+    }
+
+
+def _match_passcode(rows, text: str):
+    """常量时间比较全部候选。命中第一张后仍把剩下的哈希算完。"""
     matched = None
-    for row in coord:
-        digest = _hash(row["salt"] or "", text)
+    sample = "" if text is None else str(text)
+    for row in rows:
+        digest = _hash(row["salt"] or "", sample)
         if _eq(digest, (row["hash"] or "").lower()) and matched is None:
             matched = row
+    return matched
+
+
+def _coord_rows(c):
+    rows = c.execute(_PASS_SQL).fetchall()
+    return [row for row in rows if str(_cell(row, "session_id"))]
+
+
+def _session_fate(c, sid: str, now: float) -> str:
+    """会话已结束或已到期时返回原因，否则返回空字符串。不改库。"""
+    if not sid:
+        return "SESSION_CLOSED"
+    sess = c.execute(
+        "SELECT state, closed_at, expires_at FROM liantiao_sessions WHERE id=?", (sid,),
+    ).fetchone()
+    if not sess or sess["state"] in _TERMINAL or sess["closed_at"] is not None:
+        return "SESSION_CLOSED"
+    if float(sess["expires_at"] or 0) <= now:
+        return "SESSION_EXPIRED"
+    return ""
+
+
+def _peek_session_block(gov: str, text: str, now: float) -> tuple[str, str]:
+    """码能对上、且会话已结束或已到期时返回 (原因, 会话编号)。只读，不消耗码。"""
+    sample = "" if text is None else str(text).strip()
+    if not sample:
+        return "", ""
+    with G.ro(gov) as c:
+        matched = _match_passcode(_coord_rows(c), sample)
+        if matched is None:
+            return "", ""
+        sid = str(_cell(matched, "session_id"))
+        fate = _session_fate(c, sid, now)
+        if fate:
+            return fate, sid
+    return "", ""
+
+
+def _take_code_c(c, text: str, who_text: str, now: float) -> tuple[bool, str, str]:
+    """在当前写事务里校验并作废协调码。会话已结束或已到期时不改 used_at。
+
+    成功返回 (True, "", 会话编号)。失败返回 (False, 内部原因, 会话编号或空)。
+    同一条未使用码错满 _LOCK_AFTER 次后作废（used_by=locked），原因是 PASSCODE_LOCKED。
+    条件更新保证并发下同一张码只有一次把 used_at 从空写成已用。
+    session_id 为空的旧口令行不参与。
+    """
+    coord = _coord_rows(c)
+    if not coord:
+        return False, "PASSCODE_NONE", ""
+    matched = _match_passcode(coord, text)
     if matched is not None:
+        sid = str(_cell(matched, "session_id"))
         if matched["used_at"]:
-            return False, "PASSCODE_USED", ""
+            why = "PASSCODE_LOCKED" if str(_cell(matched, "used_by")) == "locked" else "PASSCODE_USED"
+            return False, why, sid
         if float(matched["expires_at"] or 0) <= now:
-            return False, "PASSCODE_EXPIRED", ""
+            return False, "PASSCODE_EXPIRED", sid
+        fate = _session_fate(c, sid, now)
+        if fate:
+            return False, fate, sid
         c.execute(
             "UPDATE liantiao_passcodes SET used_at=?, used_by=? WHERE id=? AND used_at IS NULL",
             (now, who_text, matched["id"]),
         )
         if c.execute("SELECT changes()").fetchone()[0] == 0:
-            return False, "PASSCODE_USED", ""
-        return True, "", str(matched["session_id"] or "")
+            return False, "PASSCODE_USED", sid
+        return True, "", sid
     # 多张未使用的协调码并存时，错码不能算到其中任意一张上，否则会锁死别的会话。
     unused = [row for row in coord if not row["used_at"]]
     target = unused[0] if len(unused) == 1 else None
     if target is not None:
         attempts = int(target["attempts"] or 0) + 1
+        sid = str(_cell(target, "session_id"))
         if attempts >= _LOCK_AFTER:
             c.execute(
                 "UPDATE liantiao_passcodes SET attempts=?, used_at=?, used_by='locked' WHERE id=? AND used_at IS NULL",
                 (attempts, now, target["id"]),
             )
-        else:
-            c.execute("UPDATE liantiao_passcodes SET attempts=? WHERE id=?", (attempts, target["id"]))
+            if c.execute("SELECT changes()").fetchone()[0] == 0:
+                return False, "PASSCODE_USED", sid
+            return False, "PASSCODE_LOCKED", sid
+        c.execute("UPDATE liantiao_passcodes SET attempts=? WHERE id=?", (attempts, target["id"]))
+        return False, "PASSCODE_WRONG", sid
     return False, "PASSCODE_WRONG", ""
 
 
@@ -1373,48 +1574,88 @@ def _read_party(gov: str, sid: str, key: str):
 
 
 def bind_session(actor, code, callback_url: str = "") -> dict:
-    """用协调码把当前连接登记为会话的派单方，并向回调地址发探测。码在无法识别的连接上不会被消费。"""
+    """用协调码把当前连接登记为会话的派单方，并向回调地址发探测。
+
+    顺序：身份 → identified 为 false 直接拒绝 → 会话已结束或已到期则拒绝 → 限频 →
+    同一事务里校验并作废协调码 → 绑定。
+    未识别、会话已结束或已到期都不消耗码，也不计入错误次数。
+    码错误、过期、已用、锁定和限频对外都是 PASSCODE_INVALID。
+    """
     actor = _norm_actor(actor)
     gov = _gov()
     if not gov:
-        return _denied("LIANTIAO_DISABLED", "没有治理库")
+        return _bind_out(actor, _denied("LIANTIAO_DISABLED", "没有治理库"), "disabled")
     _ready(gov)
     if not enabled():
         detail = _REASON_TEXT["LIANTIAO_DISABLED"]
         reject(actor, "bind_session", "LIANTIAO_DISABLED", detail)
-        return _denied("LIANTIAO_DISABLED", detail)
+        return _bind_out(actor, _denied("LIANTIAO_DISABLED", detail), "disabled")
     url = "" if callback_url is None else str(callback_url).strip()
     if not _callback_ok(url):
         reject(actor, "bind_session", "回调地址无效", "")
-        return {"ok": False, "code": "BAD_ARGUMENT", "reason": "回调地址无效", "detail": "", "id": "", "released": False}
+        denied = {"ok": False, "code": "BAD_ARGUMENT", "reason": "回调地址无效", "detail": "", "id": "", "released": False}
+        return _bind_out(actor, denied, "bad_argument")
     if actor["source"] == "none" or not actor["key"]:
         detail = "无法识别连接，需要保持同一 MCP 会话（请在请求头提供 x-zero-conversation-id，或保持同一个 MCP 会话后再绑定）"
         reject(actor, "bind_session", "SESSION_UNBOUND", detail)
-        return _denied("SESSION_UNBOUND", detail)
+        return _bind_out(actor, _denied("SESSION_UNBOUND", detail), "session_unbound")
+    if not actor.get("identified", True):
+        detail = "无法确认调用方身份，需要保持同一 MCP 会话（请在请求头提供 x-zero-conversation-id，或保持同一个 MCP 会话后再绑定）"
+        reject(actor, "bind_session", "SESSION_UNBOUND", detail)
+        return _bind_out(actor, _denied("SESSION_UNBOUND", detail), "unidentified")
 
     now = time.time()
+    text = "" if code is None else str(code).strip()
+    fate, fate_sid = _peek_session_block(gov, text, now)
+    if fate == "SESSION_CLOSED":
+        reject(actor, "bind_session", "会话已结束", fate_sid)
+        denied = {"ok": False, "code": "SESSION_CLOSED", "reason": "会话已结束", "detail": fate_sid, "id": fate_sid, "released": False}
+        return _bind_out(actor, denied, "session_closed", fate_sid)
+    if fate == "SESSION_EXPIRED":
+        reject(actor, "bind_session", "SESSION_EXPIRED", fate_sid)
+        return _bind_out(actor, _denied("SESSION_EXPIRED", "会话已到期", fate_sid), "session_expired", fate_sid)
+    if _passcode_rate_blocked(gov, actor, now):
+        with G.tx(gov) as c:
+            _reject_c(c, actor, "bind_session", "rate_limited", "")
+        _audit("bind_session", "", "reject", False, "rate_limited")
+        return _bind_out(actor, _public_passcode(), "rate_limited")
+
     nonce = secrets.token_hex(16) if url else ""
     salt = secrets.token_bytes(16).hex() if url else ""
     digest = _hash(salt, nonce) if url else ""
     deadline = now + _PROBE_SEC if url else None
     probe = "pending" if url else "manual"
     denied = None
+    denied_reason = ""
+    denied_sid = ""
     bound = None
     with G.tx(gov) as c:
-        text = "" if code is None else str(code).strip()
         ok, why, sid = _take_code_c(c, text, _source_label(actor)[:200], now)
         if not ok:
-            detail = _REASON_TEXT.get(why, why)
-            _reject_c(c, actor, "bind_session", why, detail)
-            denied = _denied(why, detail)
+            if why == "SESSION_CLOSED":
+                _reject_c(c, actor, "bind_session", "会话已结束", sid)
+                denied = {"ok": False, "code": "SESSION_CLOSED", "reason": "会话已结束", "detail": sid, "id": sid, "released": False}
+                denied_reason, denied_sid = "session_closed", sid
+            elif why == "SESSION_EXPIRED":
+                _reject_c(c, actor, "bind_session", "SESSION_EXPIRED", sid)
+                denied = _denied("SESSION_EXPIRED", "会话已到期", sid)
+                denied_reason, denied_sid = "session_expired", sid
+            else:
+                detail = _REASON_TEXT.get(why, "协调码无效")
+                _reject_c(c, actor, "bind_session", why, detail)
+                denied = _public_passcode()
+                denied_reason = _PASSCODE_AUDIT.get(why, "passcode_wrong")
+                denied_sid = sid
         else:
             sess = c.execute("SELECT * FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
             if not sess or sess["state"] in _TERMINAL or sess["closed_at"] is not None:
                 _reject_c(c, actor, "bind_session", "会话已结束", sid)
                 denied = {"ok": False, "code": "SESSION_CLOSED", "reason": "会话已结束", "detail": sid, "id": sid, "released": False}
+                denied_reason, denied_sid = "session_closed", sid
             elif float(sess["expires_at"] or 0) <= now:
                 _reject_c(c, actor, "bind_session", "SESSION_EXPIRED", sid)
                 denied = _denied("SESSION_EXPIRED", "会话已到期", sid)
+                denied_reason, denied_sid = "session_expired", sid
             else:
                 if not (sess["dispatcher_key"] or ""):
                     c.execute(
@@ -1427,20 +1668,22 @@ def bind_session(actor, code, callback_url: str = "") -> dict:
                 bound = (sid, state, conn_tag(actor["key"]))
     if denied is not None:
         _audit("bind_session", denied.get("id") or "", "reject", False, f"{denied['code']} {denied.get('detail') or ''}")
-        return denied
+        return _bind_out(actor, denied, denied_reason, denied_sid)
     sid, state, tag = bound
     _audit("liantiao_party", sid, "bind", True, "已绑定派单方")
     if not url:
-        return _bind_view(sid, state, False, "manual", tag, _MANUAL_MSG)
+        return _bind_out(actor, _bind_view(sid, state, False, "manual", tag, _MANUAL_MSG), "bound", sid)
     posted = _post_json(url, {"type": "liantiao_probe", "session_id": sid, "nonce": nonce})
     party = _read_party(gov, sid, actor["key"])
     if party is not None and (party["probe"] or "") == "push":
-        return _bind_view(sid, _read_state(gov, sid) or state, True, "push", tag, "可以推送，已放行")
+        view = _bind_view(sid, _read_state(gov, sid) or state, True, "push", tag, "可以推送，已放行")
+        return _bind_out(actor, view, "bound", sid)
     if not posted:
         _mark_manual(gov, sid, actor["key"])
         _audit("liantiao_probe", sid, "manual", False, "回调没有接受探测")
-        return _bind_view(sid, _read_state(gov, sid) or "awaiting_confirm", False, "manual", tag, _MANUAL_MSG)
-    return _bind_view(sid, state, False, "pending", tag, "探测已发出，请原样回传编号")
+        view = _bind_view(sid, _read_state(gov, sid) or "awaiting_confirm", False, "manual", tag, _MANUAL_MSG)
+        return _bind_out(actor, view, "bound", sid)
+    return _bind_out(actor, _bind_view(sid, state, False, "pending", tag, "探测已发出，请原样回传编号"), "bound", sid)
 
 
 def probe_ack(actor, session_id, nonce) -> dict:

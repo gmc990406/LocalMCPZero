@@ -197,11 +197,11 @@ def test_passcode_open_reuse_and_wrong(tmp_path, monkeypatch):
     assert row["state"] == "awaiting_confirm"
     assert abs(float(row["expires_at"]) - float(row["opened_at"]) - 1800) < 2
     again = LT.open_session(actor, code)
-    assert again["ok"] is False and again["code"] == "PASSCODE_USED"
+    assert again["ok"] is False and again["code"] == "PASSCODE_INVALID"
     fresh_code, _exp = LT.new_passcode(gov)
     wrong = f"{(int(fresh_code) + 1) % 1_000_000:06d}"
     bad = LT.open_session(actor, wrong)
-    assert bad["ok"] is False and bad["code"] == "PASSCODE_WRONG"
+    assert bad["ok"] is False and bad["code"] == "PASSCODE_INVALID"
     assert _one(gov, "SELECT used_at FROM liantiao_passcodes WHERE used_at IS NULL")["used_at"] is None
     reasons = {r["reason"] for r in _rows(gov, "SELECT reason FROM liantiao_rejections")}
     assert "PASSCODE_USED" in reasons and "PASSCODE_WRONG" in reasons
