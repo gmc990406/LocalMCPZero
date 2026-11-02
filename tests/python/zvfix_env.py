@@ -27,7 +27,8 @@ REPO = HERE.parent.parent
 RESOURCES = REPO / "src" / "ZERO" / "Resources"
 ARTIFACTS = Path(os.environ.get("ZERO_TEST_ARTIFACTS") or (REPO / "tests" / "artifacts"))
 LIVE_PORT = 8766
-SCRIPTS = ("server.py", "zero_gov.py", "zero_ui.py", "zero_visual.py", "zero_liantiao.py", "zero_task_runtime.py", "zero_storage.py", "zero_events.py", "zero_clients.py", "zero_histq.py", "zero_schema.json")
+SCRIPTS = ("server.py", "zero_gov.py", "zero_ui.py", "zero_visual.py", "zero_liantiao.py", "zero_task_runtime.py", "zero_storage.py", "zero_events.py", "zero_clients.py", "zero_histq.py", "zero_schema.json",
+           "zero_grok_capabilities.py")   # 第 0 批：WIP 新模块，缺它时隔离实例的联调模块无法导入
 ALL_PERMS = ("file_read,file_write,system,screenshot,command,jobs,history,memory_read,memory_write,tasks,governance,"
              "ui_read,ui_capture,ui_control,browser_read,browser_control,liantiao")
 TEST_POLICY = {"browser.headless": "1", "ui.stop": "0", "ui.observe_mode.full": "all",
@@ -84,7 +85,8 @@ class Isolated:
         self.jobs = self.root / "jobs"
         self.resources = Path(resources)
         self.zero_exe = zero_exe
-        self.copy_live = copy_live
+        # ZVFIX_NO_LIVE_COPY=1: never read %LOCALAPPDATA%\ZERO (batch-0 boundary); use empty DBs
+        self.copy_live = copy_live and os.environ.get("ZVFIX_NO_LIVE_COPY") != "1"
         self.policy = dict(TEST_POLICY, **(policy or {}))
         self.port = port or free_port()
         assert self.port != LIVE_PORT, "隔离实例不能使用生产端口 8766"
@@ -121,7 +123,9 @@ class Isolated:
         return self
 
     def env(self) -> dict:
-        e = {k: v for k, v in os.environ.items() if not k.startswith("MCP_")}
+        # 第 0 批：ZERO MCP 的 shell 会注入 ZERO_DATA_ROOT 等生产存储路径；隔离实例必须剥掉，
+        # 否则 zero_storage / 联调工作根目录会落到生产 ZERO-Data（system\storage.db、logs\liantiao、work\sessions）。
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("MCP_", "ZERO_"))}
         e.update({
             "MCP_TOKEN": self.token, "MCP_MODE": "full", "MCP_TRUST": "0", "MCP_PORT": str(self.port),
             "MCP_WORKSPACE": str(self.root / "workspace"), "MCP_JOBDIR": str(self.jobs), "MCP_PROTECT": str(self.data),
