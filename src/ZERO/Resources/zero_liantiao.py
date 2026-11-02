@@ -83,6 +83,7 @@ _RULES = (
     "（含未知名字和可用名字）并拒派。白名单模式下不向执行方暴露 search_tool 和 use_tool。"
     "执行方若仍调用白名单外的工具，记 TOOL_FILTER_IGNORED：默认只告警不失败，"
     "liantiao/opt/enforcement.json 的 tool_filter 可改为 reject 或 off。"
+    "ZERO-Data/liantiao/opt 受保护，write_file、edit_file、make_dir 写入会返回 OPT_PROTECTED。"
 )
 _DOCS = {
     "liantiao_bind": "用用户在本次对话里亲口说出的协调码绑定该码所属的会话，并提供回调地址做接收能力探测。每个协调码只属于一个会话，一次有效。新的协调流程不会顶掉其他会话。错误信息不会回显协调码。不能用本工具新建协调流程、自取协调码，或在已有会话上换码。",
@@ -99,7 +100,7 @@ _DOCS = {
     "liantiao_plan_create": "登记一个总计划和有依赖的子任务。步骤可设 context_mode=NEW/AUTO/RESUME/FORK；默认 AUTO 仅复用验收通过的单一依赖任务会话。子任务会排队，但只有前置任务验收通过后才会启动。不会因为退出码或交回就把验收标成通过。",
     "liantiao_plan_status": "查看总计划的状态、子任务执行状态、事件投递和验收。这三件事分开，投递成功不等于做完，做完也不等于验收通过。",
     "liantiao_dispatch_next": "启动下一条依赖已满足且授权仍有效的子任务。前置未验收、等待用户或会话已失效时不会派。",
-    "liantiao_capabilities": "授权派单方只读查询 Grok CLI 版本与工具能力。默认返回统计，detail=true 才返回近期运行日志观测到的工具名；名称不是实时完整工具目录。网页 AI 选择工具，ZERO 校验权限。",
+    "liantiao_capabilities": "只读查询版本、执行策略和工具能力。不传 session_id 时返回最小视图（version、enforcement、当前可见工具名和数量），不需要会话，也不报错。传入已放行会话时返回 Grok CLI 能力，并带 expires_at（ISO8601，含时区）。默认返回统计，detail=true 才返回近期运行日志观测到的工具名；名称不是实时完整工具目录。网页 AI 选择工具，ZERO 校验权限。",
 }
 # 业务层有的拒绝用中文原因当 code。工具边界收成稳定错误码，message 仍是给人看的原因。
 _STABLE = {
@@ -172,6 +173,7 @@ _HINTS = {
     "SUBMIT_CONFLICT": ["任务已经交过另一种 STATUS。用 liantiao_result 查看，不要改口"],
     "EXECUTOR_MCP_TOOLS_MISSING": ["确认本机 Grok 的用户级 MCP 名是 zero，并且能看到 liantiao_progress 和 liantiao_submit"],
     "EXECUTOR_MCP_UNREACHABLE": ["确认 ZERO 正在运行，并且 zero 指向这次启动的 127.0.0.1 地址"],
+    "OPT_PROTECTED": ["liantiao/opt 只能由用户在本机修改，不要用 write_file、edit_file 或 make_dir 写入"],
     "PLAN_NOT_FOUND": ["用 liantiao_plan_status 确认计划编号"],
     "WAITING_USER": ["这一步要用户处理。处理完再 liantiao_dispatch_next"],
     "WAITING_REVIEW": ["用 liantiao_review 验收已结束的步骤，通过后再派下一步"],
@@ -2523,13 +2525,71 @@ def _context_checkpoint(parent, mode: str, pol: dict) -> str:
     return "\n".join(result) + "\n"
 
 
-def liantiao_capabilities(session_id: str, detail: bool = False) -> str:
-    gate = assert_dispatcher(_caller(), session_id)
+def _version_blob(record: bool = False) -> dict:
+    fallback = {
+        "ok": False, "git_commit": "unknown", "build_time": "", "git_dirty": None,
+        "scripts": {}, "opt": {}, "opt_hash": "", "opt_changed": False,
+        "enforcement": {"default": "warn"}, "enforcement_default": True,
+    }
+    try:
+        import zero_version as ZV
+    except Exception:
+        return fallback
+    storage = NS.get("STORAGE")
+    root = getattr(storage, "root", None) if storage is not None else None
+    try:
+        return ZV.version_info(root, record=record)
+    except Exception:
+        return fallback
+
+
+def _visible_tool_summary() -> dict:
+    mcp = NS.get("mcp")
+    names: list[str] = []
+    manager = getattr(mcp, "_tool_manager", None) if mcp is not None else None
+    if manager is not None and hasattr(manager, "list_tools"):
+        try:
+            names = sorted({str(tool.name) for tool in manager.list_tools() if getattr(tool, "name", "")})
+        except Exception:
+            names = []
+    return {"names": names, "count": len(names)}
+
+
+def _session_expires_iso(gov: str, sid: str) -> str:
+    if not gov or not sid:
+        return ""
+    with G.ro(gov) as c:
+        row = c.execute("SELECT expires_at FROM liantiao_sessions WHERE id=?", (sid,)).fetchone()
+    if not row:
+        return ""
+    try:
+        value = float(row["expires_at"] or 0)
+    except (TypeError, ValueError):
+        return ""
+    if value <= 0:
+        return ""
+    return datetime.datetime.fromtimestamp(value, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def liantiao_capabilities(session_id: str = "", detail: bool = False) -> str:
+    sid = str(session_id or "").strip()
+    if not sid:
+        info = _version_blob(record=False)
+        return _dump({
+            "ok": True,
+            "view": "minimal",
+            "version": info,
+            "enforcement": info.get("enforcement") or {"default": "warn"},
+            "enforcement_default": bool(info.get("enforcement_default", True)),
+            "tools": _visible_tool_summary(),
+        })
+    gate = assert_dispatcher(_caller(), sid)
     _fail(gate)
     gov = _gov()
     exe = str(settings(G.get_policy(gov)).get("grok_exe") or "")
-    return _dump({"ok": True, "session_id": str(session_id),
-                  **GC.snapshot(exe, _catalog_dir(), bool(detail))})
+    body = {"ok": True, "session_id": sid, **GC.snapshot(exe, _catalog_dir(), bool(detail))}
+    body["expires_at"] = _session_expires_iso(gov, sid)
+    return _dump(body)
 
 _CONTEXT_MODES = {"NEW", "AUTO", "RESUME", "FORK"}
 
@@ -3335,6 +3395,104 @@ def _cost_of(path: str):
     if usd:
         return usd[-1]
     return None
+
+
+# 内置默认价格。opt/prices.json 不存在时 estimate_cost 用这张表，不把文件写进 opt。
+# cache_creation 未校准，数字与 input 相同。output 已含 reasoning，不另计。
+DEFAULT_PRICES_DOCUMENT = {
+    "_comment": "Default content for opt/prices.json; user-editable. USD per 1M tokens. Not written automatically.",
+    "currency": "USD",
+    "unit": "per_1m_tokens",
+    "models": {
+        "grok-4.7-build": {
+            "input": 0.68,
+            "cache_read": 0.17,
+            "cache_creation": 0.68,
+            "output": 2.04,
+        }
+    },
+    "notes": {
+        "input": "input_tokens exclude cache_read tokens",
+        "output": "output_tokens already include reasoning_tokens; reasoning is not billed separately",
+        "cache_creation": "UNCALIBRATED: no non-zero cache_creation in any log; defaulted to input price",
+    },
+}
+_PRICE_KEYS = ("input", "cache_read", "cache_creation", "output")
+
+
+def default_prices_document() -> dict:
+    return json.loads(json.dumps(DEFAULT_PRICES_DOCUMENT))
+
+
+def _price_root(root):
+    if root is not None:
+        return Path(root)
+    storage = NS.get("STORAGE")
+    if storage is not None and getattr(storage, "root", None):
+        return Path(storage.root)
+    return None
+
+
+def _model_prices(doc) -> dict:
+    base = dict(DEFAULT_PRICES_DOCUMENT["models"]["grok-4.7-build"])
+    chosen = None
+    if isinstance(doc, dict):
+        models = doc.get("models")
+        if isinstance(models, dict) and models:
+            picked = models.get("grok-4.7-build")
+            if isinstance(picked, dict):
+                chosen = picked
+            else:
+                chosen = next((item for item in models.values() if isinstance(item, dict)), None)
+        elif "input" in doc:
+            chosen = doc
+    if not isinstance(chosen, dict):
+        return base
+    for key in _PRICE_KEYS:
+        val = chosen.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            base[key] = float(val)
+    return base
+
+
+def load_prices(root=None) -> tuple[dict, str]:
+    """返回 (单价, source)。source 为 file 或 default。不创建 prices.json。"""
+    base_root = _price_root(root)
+    path = None if base_root is None else Path(base_root) / "liantiao" / "opt" / "prices.json"
+    if path is not None and path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            data = None
+        if isinstance(data, dict):
+            return _model_prices(data), "file"
+    return _model_prices(DEFAULT_PRICES_DOCUMENT), "default"
+
+
+def _usage_num(usage, names: tuple[str, ...]) -> float:
+    if not isinstance(usage, dict):
+        return 0.0
+    for name in names:
+        val = usage.get(name)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            return float(val)
+    return 0.0
+
+
+def estimate_cost(usage, root=None) -> float:
+    """按价格表估算美元费用。reasoning 已含在 output 里，不重复加。不改 _cost_of，也不写 opt。"""
+    prices, _source = load_prices(root)
+    inp = _usage_num(usage, ("input_tokens", "input"))
+    cache_read = _usage_num(usage, ("cache_read_input_tokens", "cache_read_tokens", "cache_read"))
+    cache_creation = _usage_num(usage, ("cache_creation_input_tokens", "cache_creation_tokens", "cache_creation"))
+    output = _usage_num(usage, ("output_tokens", "output"))
+    usd = (
+        inp * prices["input"]
+        + cache_read * prices["cache_read"]
+        + cache_creation * prices["cache_creation"]
+        + output * prices["output"]
+    ) / 1_000_000
+    return float(usd)
 
 
 def _output_tail(path: str, fmt: str = "") -> str:
