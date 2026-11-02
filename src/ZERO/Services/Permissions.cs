@@ -32,7 +32,7 @@ public static class Permissions
         new("ui_control", "视觉工作台", "操作窗口控件", "点击、输入、选择窗口里的控件。只能操作「视觉工作台」观测范围内的进程（不需要逐个窗口授权），可随时紧急停止", "ui_action", true, false, false, true),
         new("browser_read", "视觉工作台", "打开和查看网页", "用独立的浏览器配置打开允许列表中的网址（默认只允许本机），查看页面结构和截图", "browser_open · browser_inspect · browser_close", false, false, false),
         new("browser_control", "视觉工作台", "操作网页", "在 AI 打开的网页里点击、输入、执行脚本", "browser_action", true, false, false, true),
-        new("liantiao", "联调", "联调", "绑定协调码、回传探测、确认放行、派活、查看进度、取回或等待结果、关闭本会话；执行方汇报进度和交回结果。可以同时有多个会话，派单方只能操作自己所在会话的任务。关闭会话只允许本机界面和该会话已绑定的派单方。总开关关闭时全部会话中断，调用会被拒绝并记入拒收与审计", "liantiao_bind · liantiao_probe_ack · liantiao_confirm · liantiao_dispatch · liantiao_status · liantiao_result · liantiao_wait · liantiao_close · liantiao_progress · liantiao_submit · liantiao_review · liantiao_plan_create · liantiao_plan_status · liantiao_dispatch_next", true, false, false),
+        new("liantiao", "联调", "联调", "绑定协调码、回传探测、确认放行、派活、查看进度、取回或等待结果、关闭本会话；执行方汇报进度和交回结果。可以同时有多个会话，派单方只能操作自己所在会话的任务。关闭会话只允许本机界面和该会话已绑定的派单方。总开关关闭时全部会话中断，调用会被拒绝并记入拒收与审计", "liantiao_bind · liantiao_probe_ack · liantiao_confirm · liantiao_dispatch · liantiao_status · liantiao_result · liantiao_wait · liantiao_close · liantiao_progress · liantiao_submit · liantiao_review · liantiao_plan_create · liantiao_plan_status · liantiao_dispatch_next · liantiao_verify", true, false, false),
     };
 
     /// <summary>依赖关系：开启前一项需要先开启后一项（与 server.py 的 DEPENDS 一致）</summary>

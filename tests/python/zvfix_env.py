@@ -27,7 +27,7 @@ REPO = HERE.parent.parent
 RESOURCES = REPO / "src" / "ZERO" / "Resources"
 ARTIFACTS = Path(os.environ.get("ZERO_TEST_ARTIFACTS") or (REPO / "tests" / "artifacts"))
 LIVE_PORT = 8766
-SCRIPTS = ("server.py", "zero_gov.py", "zero_ui.py", "zero_visual.py", "zero_liantiao.py", "zero_task_runtime.py", "zero_storage.py", "zero_events.py", "zero_clients.py", "zero_histq.py", "zero_schema.json",
+SCRIPTS = ("server.py", "zero_gov.py", "zero_ui.py", "zero_visual.py", "zero_liantiao.py", "zero_accept.py", "zero_task_runtime.py", "zero_storage.py", "zero_events.py", "zero_clients.py", "zero_histq.py", "zero_schema.json",
            "zero_grok_capabilities.py")   # 第 0 批：WIP 新模块，缺它时隔离实例的联调模块无法导入
 ALL_PERMS = ("file_read,file_write,system,screenshot,command,jobs,history,memory_read,memory_write,tasks,governance,"
              "ui_read,ui_capture,ui_control,browser_read,browser_control,liantiao")

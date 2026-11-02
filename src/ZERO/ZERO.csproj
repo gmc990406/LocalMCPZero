@@ -37,6 +37,7 @@
     <EmbeddedResource Include="Resources\zero_ui.py" LogicalName="zero_ui.py" />
     <EmbeddedResource Include="Resources\zero_visual.py" LogicalName="zero_visual.py" />
     <EmbeddedResource Include="Resources\zero_liantiao.py" LogicalName="zero_liantiao.py" />
+    <EmbeddedResource Include="Resources\zero_accept.py" LogicalName="zero_accept.py" />
     <EmbeddedResource Include="Resources\zero_grok_capabilities.py" LogicalName="zero_grok_capabilities.py" />
     <EmbeddedResource Include="Resources\zero_task_runtime.py" LogicalName="zero_task_runtime.py" />
     <EmbeddedResource Include="Resources\zero_storage.py" LogicalName="zero_storage.py" />
