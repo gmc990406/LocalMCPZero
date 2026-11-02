@@ -47,7 +47,7 @@ for _temp_var in ("TEMP", "TMP", "TMPDIR"):
 
 # ---------------- 权限（由 ZERO 的「权限」窗口按访问模式分别设置） ----------------
 PERM_TOOLS = {
-    "file_read": ("list_files", "read_file", "search_files", "data_list", "data_scope"),
+    "file_read": ("list_files", "read_file", "search_files", "data_list", "data_scope", "zero_version"),
     "file_write": ("write_file", "edit_file", "make_dir", "data_register", "data_maintain"),
     "system": ("system_info", "list_processes"),
     "screenshot": ("screenshot",),
@@ -115,6 +115,11 @@ try:
 except Exception as _e:             # 缺失时基础工具照常可用，记忆与治理功能停用
     G = None
     print(f"治理模块不可用：{_e}", flush=True)
+try:
+    import zero_version as ZV
+except Exception as _e:
+    ZV = None
+    print(f"版本模块不可用：{_e}", flush=True)
 GOV_DB = os.environ.get("MCP_GOV_DB", "").strip() if G else ""
 
 
@@ -746,7 +751,7 @@ def gov_after(name: str, ctx: dict, ok: bool) -> str:
 
 # 各类工具同时具备多 Worker；按会话和资源池双重限额，避免同一 Agent 独占整个 ZERO。
 _PARALLEL_KIND = {
- "list_files":"read", "read_file":"read", "system_info":"read", "list_processes":"read",
+ "list_files":"read", "read_file":"read", "system_info":"read", "list_processes":"read", "zero_version":"read",
  "search_files":"search", "write_file":"write", "edit_file":"write", "make_dir":"write",
  "run_command":"command", "start_job":"command", "stop_job":"command", "job_status":"command", "list_jobs":"command",
  **dict.fromkeys(("memory_search","memory_save","memory_update","memory_delete","memory_versions",
@@ -912,19 +917,30 @@ SCHED = ParallelScheduler()
 @mcp.tool(annotations=RO)
 def zero_runtime_status() -> str:
     """只读：查看各 Worker 池的执行中/排队数、每个执行中调用（工具、会话、已运行时长）、排队耗时与 RESOURCE_BUSY 统计，
-    以及本次调用的会话能否被稳定识别（session_identified）。本工具不占用 Worker 池，不计入统计。"""
+    以及本次调用的会话能否被稳定识别（session_identified），并附带 version。本工具不占用 Worker 池，不计入统计。"""
     result = SCHED.snapshot()
     a = _actor()
     result["session_identified"] = a["identified"]
     result["session"] = {"session_id": _session_label(a["session"]), "source": a["source"], "identified": a["identified"],
                          "session_calls": a["session_calls"]}
     result["mcp_sessions"] = SESS.stats()
+    result["version"] = _version_snapshot(record=False)
     if not a["identified"]:
         result["session_notice"] = SESSION_NOTICE.get(a["source"], SESSION_NOTICE["none"]) + SESSION_FIX
     return json.dumps(result,ensure_ascii=False)
 
 
-SCHED_BYPASS = {"zero_runtime_status"}      # 只读状态查询：不排队、不占名额，统计不含自身
+@mcp.tool(annotations=RO)
+def zero_version() -> str:
+    """只读：编译版本、运行脚本哈希、opt 配置哈希和执行策略。不需要会话，不需要协调码。
+    opt 配置相对上次看到的哈希有变化时 opt_changed 为 true，并写一行告警日志。"""
+    info = _version_snapshot(record=True)
+    if info.get("opt_changed"):
+        log("告警：liantiao/opt 配置哈希已变化 opt_hash=" + str(info.get("opt_hash") or ""))
+    return json.dumps(info, ensure_ascii=False)
+
+
+SCHED_BYPASS = {"zero_runtime_status", "zero_version"}      # 只读状态查询：不排队、不占名额，统计不含自身
 
 
 def _governed(name: str, fn):
@@ -1033,6 +1049,7 @@ DEFAULT_NEXT_ACTIONS = {
     "PROTECTED_WINDOW": ["该窗口受保护，不能观察或操作；请换用其他目标或请用户手动处理"],
     "SENSITIVE_FIELD": ["敏感字段（密码等）不能由 AI 读取或输入，请用户手动处理"],
     "PATH_DENIED": ["该路径不允许访问，请换用允许的路径或请用户处理"],
+    "OPT_PROTECTED": ["liantiao/opt 只能由用户在本机修改，不要用 write_file、edit_file 或 make_dir 写入"],
     "URL_BLOCKED": ["该网址不在允许列表中：请用户在 ZERO 治理中心 → 策略设置中添加，或换用允许的网址"],
     "WINDOW_NOT_FOUND": ["ui_list_windows 重新查找目标窗口；视觉会话请 visual_observe 重新定位"],
     "WINDOW_CHANGED": ["目标窗口已变化，旧句柄不再使用：visual_observe 重新定位后再决定下一步"],
@@ -1249,6 +1266,37 @@ def safe_path(p: str, *, new_artifact: bool = False) -> Path:
     return target
 
 
+def _reject_opt(path: Path) -> None:
+    """拒绝写入 ZERO-Data/liantiao/opt。run_command 不经过这里，改动靠 opt 哈希告警。"""
+    protected = False
+    if ZV is not None:
+        protected = ZV.is_opt_protected(path, DATA_ROOT)
+    else:
+        folded = os.path.normcase(os.path.normpath(str(path)))
+        marker = os.path.normcase(os.sep + os.path.join("zero-data", "liantiao", "opt"))
+        protected = marker in folded and (folded.endswith(marker) or (marker + os.sep) in folded)
+    if protected:
+        raise _gerr(
+            "OPT_PROTECTED",
+            "ZERO-Data/liantiao/opt 受保护，不能用文件工具写入。请用户在本机修改。",
+            ["请用户直接编辑该配置，或在本机运行 tools/write_default_prices.py 生成价格表"],
+        )
+
+
+def _version_snapshot(record: bool = False) -> dict:
+    if ZV is None:
+        return {"ok": False, "git_commit": "unknown", "build_time": "", "git_dirty": None,
+                "scripts": {}, "opt": {}, "opt_hash": "", "opt_changed": False,
+                "enforcement": {"default": "warn"}, "enforcement_default": True}
+    try:
+        return ZV.version_info(DATA_ROOT, record=record)
+    except Exception as e:
+        log(f"版本信息读取失败：{e}")
+        return {"ok": False, "git_commit": "unknown", "build_time": "", "git_dirty": None,
+                "scripts": {}, "opt": {}, "opt_hash": "", "opt_changed": False,
+                "enforcement": {"default": "warn"}, "enforcement_default": True}
+
+
 def disp(f: Path) -> str:
     try:
         return f.relative_to(BASE).as_posix()
@@ -1360,8 +1408,10 @@ def read_file(path: str, start_line: int = 1, end_line: int = 0) -> str:
 
 @mcp.tool(annotations=RW)
 def write_file(path: str, content: str, expected_sha256: str = "") -> str:
-    """原子创建或覆盖文件。相对新文件固定放入 ZERO-Data 的当前任务目录；明确指定业务项目绝对路径则原地修改。已有文件建议携带 SHA256。"""
+    """原子创建或覆盖文件。相对新文件固定放入 ZERO-Data 的当前任务目录；明确指定业务项目绝对路径则原地修改。已有文件建议携带 SHA256。
+    ZERO-Data/liantiao/opt 受保护，写入返回 OPT_PROTECTED。"""
     f = safe_path(path, new_artifact=True)
+    _reject_opt(f)
     actor = _actor()["key"]
     with _file_lock(f):
         _check_revision(f, expected_sha256, actor, full_replace=True)
@@ -1372,8 +1422,10 @@ def write_file(path: str, content: str, expected_sha256: str = "") -> str:
 
 @mcp.tool(annotations=RW)
 def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False, expected_sha256: str = "") -> str:
-    """串行化同文件精确文本替换，支持 expected_sha256 乐观锁；不同文件仍能并发。"""
+    """串行化同文件精确文本替换，支持 expected_sha256 乐观锁；不同文件仍能并发。
+    ZERO-Data/liantiao/opt 受保护，写入返回 OPT_PROTECTED。"""
     f = safe_path(path)
+    _reject_opt(f)
     actor = _actor()["key"]
     with _file_lock(f):
         raw, _ = _check_revision(f, expected_sha256, actor)
@@ -1390,8 +1442,10 @@ def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False
 
 @mcp.tool(annotations=RW)
 def make_dir(path: str) -> str:
-    """创建目录。相对路径一律创建于 ZERO-Data/work/sessions 的当前任务目录。"""
+    """创建目录。相对路径一律创建于 ZERO-Data/work/sessions 的当前任务目录。
+    ZERO-Data/liantiao/opt 受保护，创建返回 OPT_PROTECTED。"""
     f = safe_path(path, new_artifact=True)
+    _reject_opt(f)
     log(f"make_dir {disp(f)}")
     f.mkdir(parents=True, exist_ok=True)
     return f"已创建 {disp(f)}"

@@ -16,7 +16,7 @@ public static class Permissions
 {
     public static readonly PermissionInfo[] All =
     {
-        new("file_read", "文件", "读取文件", "浏览文件夹、读取和搜索文件内容、查看数据管理清单", "list_files · read_file · search_files · data_list", false, false, true),
+        new("file_read", "文件", "读取文件", "浏览文件夹、读取和搜索文件内容、查看数据管理清单和版本信息", "list_files · read_file · search_files · data_list · zero_version", false, false, true),
         new("file_write", "文件", "修改文件", "创建、覆盖和编辑文件，新建文件夹，登记产物及维护受管理数据", "write_file · edit_file · make_dir · data_register · data_maintain", true, false, true),
         new("system", "电脑", "查看系统信息", "系统版本、CPU、内存、磁盘、IP 地址和正在运行的进程（只读）", "system_info · list_processes", false, false, false),
         new("screenshot", "电脑", "截取屏幕", "截取桌面画面，AI 能看到屏幕上显示的所有内容", "screenshot", true, false, false),
