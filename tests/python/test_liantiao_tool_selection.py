@@ -30,8 +30,9 @@ def test_validation_rejects_non_observed_tool_and_injection():
     catalog={"names":["read_file","run_terminal_command"]}
     cli={"supports_tool_filter":True}
     assert json.loads(GC.check_tool_request(["read_file","run_terminal_command"],catalog,cli))==["read_file","run_terminal_command"]
-    with pytest.raises(ValueError,match="TOOL_NOT_OBSERVED"):
+    with pytest.raises(ValueError,match="TOOL_NAME_UNKNOWN") as unknown:
         GC.check_tool_request(["unknown_tool"],catalog,cli)
+    assert "unknown_tool" in str(unknown.value) and "read_file" in str(unknown.value)
     with pytest.raises(ValueError,match="TOOL_REPORT_ROUTE_MISSING"):
         GC.check_tool_request(["read_file"],catalog,cli)
     with pytest.raises(ValueError,match="无效"):

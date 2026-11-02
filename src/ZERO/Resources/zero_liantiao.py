@@ -71,6 +71,10 @@ _RULES = (
     "关闭会话只允许本机界面和该会话里已经绑定的派单方，其他会话的参与方、执行方和未绑定的调用方一律拒绝并记入拒收；"
     "紧急停止和关闭联调总开关会中断全部进行中的会话。"
     "执行结束不等于验收通过；派单方用 liantiao_review 记录 PASSED、REJECTED 或 NEEDS_APPROVAL。"
+    "派单指定工具白名单时，名称按大小写和常见别名映射到已观测的 Grok 内置工具；对不上返回 TOOL_NAME_UNKNOWN"
+    "（含未知名字和可用名字）并拒派。白名单模式下不向执行方暴露 search_tool 和 use_tool。"
+    "执行方若仍调用白名单外的工具，记 TOOL_FILTER_IGNORED：默认只告警不失败，"
+    "liantiao/opt/enforcement.json 的 tool_filter 可改为 reject 或 off。"
 )
 _DOCS = {
     "liantiao_bind": "用用户在本次对话里亲口说出的协调码绑定该码所属的会话，并提供回调地址做接收能力探测。每个协调码只属于一个会话，一次有效。新的协调流程不会顶掉其他会话。错误信息不会回显协调码。不能用本工具新建协调流程、自取协调码，或在已有会话上换码。",
@@ -162,6 +166,8 @@ _HINTS = {
     "PLAN_NOT_FOUND": ["用 liantiao_plan_status 确认计划编号"],
     "WAITING_USER": ["这一步要用户处理。处理完再 liantiao_dispatch_next"],
     "WAITING_REVIEW": ["用 liantiao_review 验收已结束的步骤，通过后再派下一步"],
+    "TOOL_NAME_UNKNOWN": ["用 liantiao_capabilities 查看可用工具名，改成目录里的规范名或常见别名后重派"],
+    "TOOL_FILTER_IGNORED": ["执行方调用了白名单以外的工具。收紧任务说明，或检查 liantiao/opt/enforcement.json 的 tool_filter"],
 }
 
 
@@ -272,7 +278,13 @@ def _fail(result: dict, secret: str = "") -> None:
     code = _STABLE.get(raw) or _STABLE.get(reason) or raw or "REJECTED"
     if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", code):
         code = "REJECTED"
-    raise G.GovError(code, _scrubbed(_human(raw, reason, detail, code), secret), _hints(code))
+    data = None
+    if "unknown_tools" in result or "available_tools" in result:
+        data = {
+            "unknown_tools": list(result.get("unknown_tools") or []),
+            "available_tools": list(result.get("available_tools") or []),
+        }
+    raise G.GovError(code, _scrubbed(_human(raw, reason, detail, code), secret), _hints(code), data)
 
 
 def _dump(payload: dict) -> str:
@@ -377,6 +389,8 @@ def liantiao_dispatch(session_id: str, title: str, prompt: str, workdir: str, ac
         "executor": got.get("executor") or "",
         "fail_reason": reason,
         "fail_fix": fix,
+        "visible_tools": list(got.get("visible_tools") or []),
+        "visible_tool_count": int(got.get("visible_tool_count") or 0),
         "message": message,
         "next_actions": nxt,
     })
@@ -2212,6 +2226,35 @@ def _validated_tools_json(gov: str, value):
     return GC.check_tool_request(value, GC.observed_catalog(_catalog_dir()), GC.cli_info(exe))
 
 
+def _unknown_tool_result(exc) -> dict:
+    unknown = list(getattr(exc, "unknown", []) or [])
+    available = list(getattr(exc, "available", []) or [])
+    return {
+        "ok": False,
+        "code": "TOOL_NAME_UNKNOWN",
+        "reason": "未知工具：" + ",".join(unknown) + "。可用：" + ",".join(available),
+        "unknown_tools": unknown,
+        "available_tools": available,
+        "detail": ",".join(unknown),
+        "id": "",
+        "released": False,
+    }
+
+
+def _visible_fields(tools_json) -> dict:
+    try:
+        names = GC.executor_visible_tools(GC.selected_tools(tools_json or "[]"))
+    except ValueError:
+        names = []
+    return {"visible_tools": names, "visible_tool_count": len(names)}
+
+
+def _with_visible(got: dict, tools_json) -> dict:
+    if isinstance(got, dict) and got.get("ok"):
+        got.update(_visible_fields(tools_json))
+    return got
+
+
 def _context_checkpoint(parent, mode: str, pol: dict) -> str:
     """Zero-model-cost bounded checkpoint; not a claim of native compaction."""
     result = ["# ZERO 已验收前序任务检查点",
@@ -2336,6 +2379,186 @@ def _grok_end_metadata(path: str) -> dict:
             "model_calls": max(0, int(item.get("num_turns") or 0)),
         }
     return result
+
+
+_USAGE_FIELDS = (
+    "input_tokens", "output_tokens", "cache_read_input_tokens",
+    "cache_creation_input_tokens", "reasoning_tokens",
+)
+_FILTER_MODES = ("warn", "reject", "off")
+
+
+def _bounded_token(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+        return 0
+    return int(val)
+
+
+def _json_lines(path: str):
+    """Yield JSON objects from a grok .out log. Non-JSON lines are skipped."""
+    if not path:
+        return
+    p = Path(path)
+    try:
+        if not p.is_file():
+            return
+        fh = p.open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    try:
+        with fh:
+            for raw in fh:
+                line = raw.strip().lstrip("\ufeff")
+                if not line or line[0] != "{":
+                    continue
+                try:
+                    item = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(item, dict):
+                    yield item
+    except OSError:
+        return
+
+
+def _usage_bucket(item: dict) -> dict:
+    """Token fields of one usage event. reasoning_tokens are already inside output_tokens."""
+    nested = item.get("usage")
+    bucket = nested if isinstance(nested, dict) else item
+    return {name: _bounded_token(bucket.get(name)) for name in _USAGE_FIELDS}
+
+
+def _usage_events(path: str) -> list:
+    """Every type=usage line. Missing token fields are 0. An end event is not a usage event."""
+    return [_usage_bucket(item) for item in _json_lines(path) if item.get("type") == "usage"]
+
+
+def _first_call_input_tokens(path: str):
+    """input_tokens of the first usage event, or None when the log has none. Not derived from cost."""
+    for item in _json_lines(path):
+        if item.get("type") == "usage":
+            return _usage_bucket(item)["input_tokens"]
+    return None
+
+
+def _event_tool_name(obj: dict) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    for key in ("toolName", "tool_name", "name"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    tool = obj.get("tool")
+    if isinstance(tool, str) and tool.strip():
+        return tool.strip()
+    if isinstance(tool, dict):
+        for key in ("toolName", "tool_name", "name"):
+            val = tool.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _invocation_keys(item: dict):
+    """Actual tool invocations. tool_call_update and available_commands are not calls."""
+    kind = str(item.get("type") or "")
+    if kind == "tool_call":
+        name = _event_tool_name(item)
+        if name:
+            yield str(item.get("toolCallId") or item.get("id") or ""), name
+        return
+    if kind in ("tool_call_update", "available_commands", "usage", "end", "text", "thought", "plan", "error"):
+        return
+    content = item.get("content")
+    message = item.get("message")
+    if isinstance(message, dict) and not isinstance(content, list):
+        content = message.get("content")
+    if not isinstance(content, list):
+        return
+    for part in content:
+        if not isinstance(part, dict) or part.get("type") not in ("tool_use", "tool_call"):
+            continue
+        name = _event_tool_name(part)
+        if not name:
+            continue
+        yield str(part.get("id") or part.get("toolCallId") or ""), name
+
+
+def _called_tool_counts(path: str) -> dict:
+    counts = {}
+    seen = set()
+    seq = 0
+    for item in _json_lines(path):
+        for key, name in _invocation_keys(item):
+            if not key:
+                seq += 1
+                key = f"anon:{seq}:{name}"
+            if key in seen:
+                continue
+            seen.add(key)
+            counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def _data_root() -> Path | None:
+    storage = NS.get("STORAGE")
+    root = getattr(storage, "root", None) if storage is not None else None
+    if root:
+        return Path(root)
+    env = str(os.environ.get("ZERO_DATA_ROOT") or "").strip()
+    return Path(env) if env else None
+
+
+def _tool_filter_mode() -> str:
+    """warn (default) / reject / off. Missing, unreadable, or unknown values stay warn."""
+    root = _data_root()
+    if root is None:
+        return "warn"
+    path = root / "liantiao" / "opt" / "enforcement.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return "warn"
+        mode = str(data.get("tool_filter") or "warn").strip().lower()
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return "warn"
+    return mode if mode in _FILTER_MODES else "warn"
+
+
+def _whitelist_violations(row, path: str) -> dict:
+    """Calls whose names are outside the stored whitelist. No whitelist means no filter."""
+    try:
+        allowed = GC.selected_tools(_cell(row, "tools_json") or "[]")
+    except ValueError:
+        return {}
+    if not allowed:
+        return {}
+    allowed_set = set(allowed)
+    bad = {}
+    for name, count in _called_tool_counts(path).items():
+        canon = GC.canonical_tool_name(name, allowed)
+        if canon in allowed_set:
+            continue
+        bad[name] = bad.get(name, 0) + int(count)
+    return bad
+
+
+def _filter_ignored_note(counts: dict) -> str:
+    parts = [f"{name}={counts[name]}" for name in sorted(counts)]
+    return "TOOL_FILTER_IGNORED: " + ", ".join(parts)
+
+
+def _task_warnings(row) -> list:
+    if _tool_filter_mode() == "off":
+        return []
+    counts = _whitelist_violations(row, str(_cell(row, "output_path") or ""))
+    if not counts:
+        return []
+    return [{
+        "code": "TOOL_FILTER_IGNORED",
+        "tools": [{"name": name, "count": counts[name]} for name in sorted(counts)],
+        "message": _filter_ignored_note(counts),
+    }]
 
 
 def _prepare_tree(row, pol: dict) -> tuple[Path, str, Path, Path]:
@@ -3168,7 +3391,18 @@ def _finalize(tid: str, code, gov: str = "", proc=None) -> None:
                     (meta["grok_session_id"], meta["input_tokens"], meta["cache_read_tokens"],
                      meta["output_tokens"], meta["total_tokens"], meta["model_calls"], tid),
                 )
-        if status == "DONE" and str(row["report"] or "").strip():
+        filter_mode = _tool_filter_mode()
+        violations = {} if filter_mode == "off" else _whitelist_violations(row, str(out))
+        if violations and filter_mode == "reject" and tid not in _HALT:
+            ignored = _filter_ignored_note(violations)
+            if state == "done":
+                state, note = "failed", ignored
+            else:
+                state = "failed"
+                if ignored not in note:
+                    note = (note + "；" + ignored) if note else ignored
+            _set_report_code(gov, tid, "TOOL_FILTER_IGNORED")
+        elif status == "DONE" and str(row["report"] or "").strip():
             _set_report_code(gov, tid, "REPORT_RECEIVED")
         _terminal_locked(gov, row, state, note, code, cost, duration, now)
         _refresh_plan_for_task(gov, tid)
@@ -3992,6 +4226,8 @@ def plan_create(actor, sid, title, request, steps, acceptance: str = "", workdir
                 return _fail_call("缺少任务原文", sid)
             _context_mode(step.get("context_mode"), "AUTO")
             _validated_tools_json(gov, step.get("tools") or step.get("tools_json") or "")
+    except GC.ToolNameUnknown as exc:
+        return _unknown_tool_result(exc)
     except ValueError as exc:
         return {"ok": False, "code": "BAD_ARGUMENT", "reason": str(exc)[:300],
                 "detail": "请修正任务工具配置"}
@@ -4278,17 +4514,17 @@ def dispatch(actor, sid, title, prompt, workdir, acceptance, executor: str = "",
     if idem:
         with G.ro(gov) as c:
             prev = c.execute(
-                "SELECT id, state, gov_task_id, executor, fail_reason, fail_fix FROM liantiao_tasks"
+                "SELECT id, state, gov_task_id, executor, fail_reason, fail_fix, tools_json FROM liantiao_tasks"
                 " WHERE session_id=? AND idempotency_key=? AND idempotency_key<>'' ORDER BY created_at LIMIT 1",
                 (sid, idem),
             ).fetchone()
         if prev:
-            return {
+            return _with_visible({
                 "ok": True, "id": prev["id"], "state": prev["state"] or "",
                 "gov_task_id": prev["gov_task_id"] or "", "code": "", "detail": "idempotent",
                 "executor": prev["executor"] or "", "fail_reason": prev["fail_reason"] or "",
                 "fail_fix": prev["fail_fix"] or "", "idempotent": True,
-            }
+            }, prev["tools_json"])
     dep_ids = _depends_list(depends)
     if dep_ids and not _depends_ids_met(gov, dep_ids):
         reject(actor, "dispatch", "前置任务尚未验收通过", sid)
@@ -4299,6 +4535,8 @@ def dispatch(actor, sid, title, prompt, workdir, acceptance, executor: str = "",
     try:
         validated_tools = _validated_tools_json(gov, tools_json)
         validated_context = _context_mode(context_mode, str(G.get_policy(gov).get("liantiao.context_default") or "AUTO"))
+    except GC.ToolNameUnknown as exc:
+        return _unknown_tool_result(exc)
     except ValueError as exc:
         return {"ok": False, "code": "BAD_ARGUMENT", "reason": str(exc)[:300],
                 "detail": "请重新查询 liantiao_capabilities 并选择有效工具"}
@@ -4317,14 +4555,14 @@ def dispatch(actor, sid, title, prompt, workdir, acceptance, executor: str = "",
         return {"ok": False, "code": "DEPENDS_NOT_PASSED", "reason": "必须将要复用的任务列为依赖", "detail": extra["context_from_task"]}
     ready, why, fix = _executor_ready(gov, canon)
     if not ready:
-        return _create_task(
+        return _with_visible(_create_task(
             sid, title, prompt, str(Path(workdir)), acceptance, False,
             executor=canon, fail=(why, fix), owner=actor, extra=extra,
-        )
-    return _create_task(
+        ), validated_tools)
+    return _with_visible(_create_task(
         sid, title, prompt, str(Path(workdir)), acceptance, False,
         executor=canon, owner=actor, extra=extra,
-    )
+    ), validated_tools)
 
 
 def _require_running(actor: dict, sid: str, task_id: str, action: str):
@@ -4487,6 +4725,8 @@ def review_result(actor, sid, task_id, decision, note: str = "") -> dict:
 
 def _view(row) -> dict:
     run = _RUNS.get(row["id"]) or {}
+    tools = GC.selected_tools(_cell(row, "tools_json") or "[]")
+    visible = GC.executor_visible_tools(tools)
     return {
         "id": row["id"],
         "session_id": row["session_id"],
@@ -4523,12 +4763,16 @@ def _view(row) -> dict:
         "report_code": str(_cell(row, "report_code") or ""),
         "continue_after_session": int(_cell(row, "continue_after_session") or 0) == 1,
         "context_mode": str(_cell(row, "context_mode") or "NEW"),
-        "tools": GC.selected_tools(_cell(row, "tools_json") or "[]"),
+        "tools": tools,
+        "visible_tools": visible,
+        "visible_tool_count": len(visible),
+        "warnings": _task_warnings(row),
         "context_effective": str(_cell(row, "context_effective") or ""),
         "resume_from_task": str(_cell(row, "resume_from_task") or ""),
         "grok_session_id": str(_cell(row, "grok_session_id") or ""),
         "token_usage": {key: int(_cell(row, key) or 0) for key in
                         ("input_tokens", "cache_read_tokens", "output_tokens", "total_tokens", "model_calls")},
+        "first_call_input_tokens": _first_call_input_tokens(str(row["output_path"] or "")),
     }
 
 
