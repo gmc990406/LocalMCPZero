@@ -68,6 +68,7 @@ PERM_TOOLS = {
         "liantiao_dispatch", "liantiao_status", "liantiao_result",
         "liantiao_wait", "liantiao_close", "liantiao_progress", "liantiao_submit",
         "liantiao_review", "liantiao_plan_create", "liantiao_plan_status", "liantiao_dispatch_next",
+        "liantiao_capabilities",
     ),
 }
 PERM_TEXT = {"file_read": "读取文件", "file_write": "修改文件", "system": "查看系统信息和进程", "screenshot": "截取屏幕",
