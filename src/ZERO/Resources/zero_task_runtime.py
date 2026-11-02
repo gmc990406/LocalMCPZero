@@ -30,6 +30,7 @@ _DEFAULT_EXCLUDES = (
     ".env", ".env.*", "!.env.example", "*.pem", "*.key", "*.pfx", "*.p12",
     "node_modules/", ".venv/", "venv/", "__pycache__/", ".pytest_cache/",
     ".vs/", "bin/", "obj/", ".mcp_jobs/", "*.log", "*.tmp",
+    ".grok/",
 )
 
 
@@ -120,6 +121,31 @@ def git(exe: str, repo: Path, args: list, *, env=None, data=None, timeout=120):
     return result
 
 
+def ensure_snapshot_excludes(exe: str, repo: Path) -> None:
+    """把快照排除写进仓库本地 exclude。info/exclude 不会进入提交，工作区里的 .grok/ 也不会被 add 带走。"""
+    path = None
+    result = git(exe, repo, ["rev-parse", "--git-path", "info/exclude"])
+    if result.returncode == 0:
+        raw = result.stdout.decode("utf-8", "replace").strip()
+        if raw:
+            candidate = Path(raw)
+            path = candidate if candidate.is_absolute() else (repo / candidate).resolve()
+    if path is None and (repo / ".git").is_dir():
+        path = repo / ".git" / "info" / "exclude"
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = path.read_text(encoding="utf-8") if path.is_file() else ""
+    have = set(existing.splitlines())
+    missing = [line for line in _DEFAULT_EXCLUDES if line not in have]
+    if not missing:
+        return
+    with path.open("a", encoding="utf-8") as out:
+        if existing and not existing.endswith("\n"):
+            out.write("\n")
+        out.write("# ZERO task snapshots\n" + "\n".join(missing) + "\n")
+
+
 def prepare_snapshot(workdir: Path, task_id: str, runtime: Path | None = None):
     """Snapshot current nonignored files via a temporary index, preserving user's index/branch."""
     exe = ensure_git(runtime)
@@ -144,10 +170,6 @@ def prepare_snapshot(workdir: Path, task_id: str, runtime: Path | None = None):
             if result.returncode:
                 raise RuntimeError("无法初始化任务仓库")
             repo = workdir
-            exclude = repo / ".git" / "info" / "exclude"
-            exclude.parent.mkdir(parents=True, exist_ok=True)
-            with exclude.open("a", encoding="utf-8") as out:
-                out.write("\n# ZERO task snapshots\n" + "\n".join(_DEFAULT_EXCLUDES) + "\n")
             for key, value in (("user.name", "ZERO Local Tasks"), ("user.email", "zero@localhost")):
                 git(exe, repo, ["config", "--local", key, value])
         else:
@@ -166,6 +188,7 @@ def prepare_snapshot(workdir: Path, task_id: str, runtime: Path | None = None):
                     "GIT_AUTHOR_EMAIL": "zero@localhost", "GIT_COMMITTER_NAME": "ZERO Local Tasks",
                     "GIT_COMMITTER_EMAIL": "zero@localhost"})
         try:
+            ensure_snapshot_excludes(exe, repo)
             commands = [["read-tree", head] if head else ["read-tree", "--empty"], ["add", "-A"], ["write-tree"]]
             for args in commands:
                 result = git(exe, repo, args, env=env)

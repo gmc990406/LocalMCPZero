@@ -71,6 +71,7 @@ _RULES = (
     "关闭会话只允许本机界面和该会话里已经绑定的派单方，其他会话的参与方、执行方和未绑定的调用方一律拒绝并记入拒收；"
     "紧急停止和关闭联调总开关会中断全部进行中的会话。"
     "执行结束不等于验收通过；派单方用 liantiao_review 记录 PASSED、REJECTED 或 NEEDS_APPROVAL。"
+    "派给执行方之前会核对 MCP 生产路由双防线，核对不过则该任务失败，错误码 EXECUTOR_MCP_PROD_ROUTE。"
 )
 _DOCS = {
     "liantiao_bind": "用用户在本次对话里亲口说出的协调码绑定该码所属的会话，并提供回调地址做接收能力探测。每个协调码只属于一个会话，一次有效。新的协调流程不会顶掉其他会话。错误信息不会回显协调码。不能用本工具新建协调流程、自取协调码，或在已有会话上换码。",
@@ -116,6 +117,7 @@ _STABLE = {
     "同一任务不能改成另一个 STATUS": "SUBMIT_CONFLICT",
     "MCP 工具缺失": "EXECUTOR_MCP_TOOLS_MISSING",
     "MCP 连不上": "EXECUTOR_MCP_UNREACHABLE",
+    "MCP 生产路由未切断": "EXECUTOR_MCP_PROD_ROUTE",
 }
 _HINTS = {
     "LIANTIAO_DISABLED": ["请用户在 ZERO 中打开联调总开关后再试"],
@@ -159,6 +161,7 @@ _HINTS = {
     "SUBMIT_CONFLICT": ["任务已经交过另一种 STATUS。用 liantiao_result 查看，不要改口"],
     "EXECUTOR_MCP_TOOLS_MISSING": ["确认本机 Grok 的用户级 MCP 名是 zero，并且能看到 liantiao_progress 和 liantiao_submit"],
     "EXECUTOR_MCP_UNREACHABLE": ["确认 ZERO 正在运行，并且 zero 指向这次启动的 127.0.0.1 地址"],
+    "EXECUTOR_MCP_PROD_ROUTE": ["确认派单参数包含 --deny MCPTool(*)，并且任务工作区 .grok/config.toml 里每个 MCP 服务器都写了 url 或 command，同时 enabled = false"],
     "PLAN_NOT_FOUND": ["用 liantiao_plan_status 确认计划编号"],
     "WAITING_USER": ["这一步要用户处理。处理完再 liantiao_dispatch_next"],
     "WAITING_REVIEW": ["用 liantiao_review 验收已结束的步骤，通过后再派下一步"],
@@ -256,6 +259,7 @@ def _human(raw: str, reason: str, detail: str, code: str) -> str:
             "PROBE_PENDING": "接收能力探测尚未完成",
             "RELEASE_REJECTED": "用户已拒绝放行",
             "NOT_USER": "请用户在 ZERO 界面确认或拒绝",
+            "EXECUTOR_MCP_PROD_ROUTE": "MCP 生产路由双防线未通过",
         }.get(code, "已拒绝")
     if detail and text and detail not in text and any(k in text for k in ("目录", "工作", "代理")):
         text = f"{text}：{detail}"
@@ -905,10 +909,20 @@ def _item(key: str, ok: bool, reason: str, fix: str, ms: int = 0) -> dict:
     }
 
 
+_CMD_META = re.compile(r"[\s\"*?()&|<>^!]")
+
+
 def _argv(exe: str, args: list) -> list:
     path = str(exe)
     if Path(path).suffix.lower() in {".cmd", ".bat"}:
-        return ["cmd.exe", "/d", "/c", subprocess.list2cmdline([path, *args])]
+        parts = []
+        for part in [path, *(str(item) for item in args)]:
+            # cmd.exe 会展开未加引号的 * 和括号。MCPTool(*) 必须作为一整段传给假 grok。
+            if _CMD_META.search(part):
+                parts.append('"' + part.replace('"', '""') + '"')
+            else:
+                parts.append(part)
+        return ["cmd.exe", "/d", "/c", " ".join(parts)]
     return [path, *args]
 
 
@@ -2137,58 +2151,273 @@ def _output_format(exe: str) -> str:
     return fmt
 
 
-def _prompt_text(tid: str, sid: str, title: str, prompt: str, acceptance: str, nonce: str = "", context: Path | None = None) -> str:
+# 固定区到此结束。后面的交接槽位、任务号、命令路径和检查点都算动态区。
+_PREFIX_END = "----- ZERO 固定区结束 -----\n"
+# 项目级覆盖要写传输字段，只写 enabled=false 会回落到用户级 MCP。
+_MCP_OVERRIDE_SERVERS = ("zero", "codegraph")
+_DENY_MCP = "MCPTool(*)"
+
+
+def _prompt_prefix(sid: str, *, bridge: bool) -> str:
+    """同一会话、同一执行者工具配置下逐字不变。不要写入任务号、时间、随机数或带任务号的路径。"""
     prog, sub = _qualified_tools()
-    nonce_line = ""
-    if nonce and context is None:
-        nonce_line = (
-            "进度和交回都带上 task_nonce。凭证只放在工具参数里，不要写进汇报正文，不要写进日志。\n"
-            f"task_nonce={nonce}\n"
+    sid_s = str(sid or "")
+    if bridge:
+        transport = (
+            f"本地助手不可用时才使用 MCP 工具 {prog}，即 liantiao_progress(session_id, task_id, text, task_nonce)。\n"
+            f"本地助手已成功保存结果后，不需要再调用 {sub}（liantiao_submit）。\n"
         )
-    bridge = ""
-    if context is not None:
-        helper = Path(TR.__file__).resolve()
-        command = subprocess.list2cmdline([sys.executable, str(helper), "--context", str(context.resolve())])
-        bridge = (
+        helper = (
             "优先使用 ZERO 已准备的本地结果助手；不需要网络、MCP 配置或 Git 登录。\n"
-            "先完成业务任务。简单结果无需再创建报告文件，直接运行：\n"
-            f"{'& ' if os.name == 'nt' else ''}{command} --status DONE --summary \"完成且已验证\" --changed-path \"改动文件的绝对路径\"\n"
-            "若没有文件改动则省略 --changed-path。长报告才写 ZERO_REPORT.md，然后运行：\n"
-            f"{'& ' if os.name == 'nt' else ''}{command} --status DONE --report-file ZERO_REPORT.md\n"
+            "先完成业务任务。简单结果无需再创建报告文件，直接运行动态区中的本地助手命令。\n"
+            "若没有文件改动则省略 --changed-path。长报告才写 ZERO_REPORT.md，然后运行动态区中的报告命令。\n"
             "失败或阻塞时改用 FAILED 或 BLOCKED；可多次使用 --changed-path 附改动文件，不要为了交回结果搜索助手源码或全局配置。\n"
-            f"进度汇报：{'& ' if os.name == 'nt' else ''}{command} --progress \"正在执行的步骤\"\n"
+            "进度汇报使用动态区中的进度命令。\n"
             "看到 ZERO_REPORT_SAVED 后立即结束本次执行，不再探索连接方式。不要读取全局凭证、不要修改 Grok 配置。\n"
-            "上下文文件内的任务凭证由助手处理，不要复制到报告或日志。结果文件由 ZERO 自动接收并校验。\n\n"
+            "上下文文件内的任务凭证由助手处理，不要复制到报告或日志。结果文件由 ZERO 自动接收并校验。\n"
+            "本地结果助手负责写入 JSON 信封与校验；不要自行寻找令牌或编写网络请求。信封不是验收通过。\n"
         )
-    transport = (
-        f"本地助手不可用时才使用 MCP 工具 {prog}，即 liantiao_progress(session_id, task_id, text, task_nonce)。\n"
-        f"本地助手已成功保存结果后，不需要再调用 {sub}（liantiao_submit）。\n" if context is not None else
-        f"过程中调用 ZERO 的 MCP 工具 {prog}，也就是 liantiao_progress(session_id, task_id, text, task_nonce) 汇报进度。\n"
-        f"结束时必须调用 {sub}，也就是 liantiao_submit(session_id, task_id, report, changed_files, status, task_nonce)。\n"
-    )
-    fallback = (
-        "本地结果助手负责写入 JSON 信封与校验；不要自行寻找令牌或编写网络请求。信封不是验收通过。\n" if context is not None else
-        "若 MCP 交回失败，把同一份结果写成 JSON 信封：session_id、task_id、status、report、changed_files、checksum、completed_at、nonce。"
-        "先写临时文件，再改成正式文件名。信封不是验收通过。\n"
-    )
+    else:
+        transport = (
+            f"过程中调用 ZERO 的 MCP 工具 {prog}，也就是 liantiao_progress(session_id, task_id, text, task_nonce) 汇报进度。\n"
+            f"结束时必须调用 {sub}，也就是 liantiao_submit(session_id, task_id, report, changed_files, status, task_nonce)。\n"
+        )
+        helper = (
+            "进度和交回都带上 task_nonce。凭证只放在工具参数里，不要写进汇报正文，不要写进日志。\n"
+            "若 MCP 交回失败，把同一份结果写成 JSON 信封：session_id、task_id、status、report、changed_files、checksum、completed_at、nonce。"
+            "先写临时文件，再改成正式文件名。信封不是验收通过。\n"
+        )
     return (
-        f"任务编号：{tid}\n"
-        f"会话编号：{sid}\n"
         "交回规则：你是这个任务的执行方。只在当前工作目录里干活，不要关闭会话，不要新建或猜测协调码。\n"
-        f"{bridge}"
+        f"{helper}"
         f"{transport}"
         "status 只能是 DONE、FAILED 或 BLOCKED。交回只表示执行结束，不表示验收通过。\n"
         "汇报进度和交回结果时必须同时带上任务编号和会话编号，对不上会被拒收。\n"
-        f"本任务 session_id={sid} task_id={tid}。\n"
-        f"{nonce_line}"
-        f"{fallback}"
-        f"汇报文件名：{tid}.md\n"
-        "\n"
-        f"# {title}\n\n"
-        f"{str(prompt or '').rstrip()}\n\n"
-        "# 验收要求\n\n"
-        f"{str(acceptance or '').rstrip()}\n"
+        f"本会话 session_id={sid_s}。\n"
+        f"{_PREFIX_END}"
     )
+
+
+def _prompt_dynamic(tid: str, sid: str, title: str, prompt: str, acceptance: str, nonce: str = "", context: Path | None = None, *, handoff_body: str = "", handoff_ref: str = "", checkpoint: str = "") -> str:
+    """末尾动态区。交接内容留给 NEW 注入全文，交接引用留给 RESUME 注入路径和提交号。空槽位也保留标题。"""
+    lines = [
+        "交接内容：",
+        str(handoff_body or "").rstrip(),
+        "",
+        "交接引用：",
+        str(handoff_ref or "").rstrip(),
+        "",
+        f"任务编号：{tid}",
+        f"本任务 session_id={sid} task_id={tid}。",
+    ]
+    if nonce:
+        lines.append(f"task_nonce={nonce}")
+    lines.append(f"汇报文件名：{tid}.md")
+    if context is not None:
+        helper = Path(TR.__file__).resolve()
+        command = subprocess.list2cmdline([sys.executable, str(helper), "--context", str(context.resolve())])
+        amp = "& " if os.name == "nt" else ""
+        lines.extend([
+            "直接运行：",
+            f"{amp}{command} --status DONE --summary \"完成且已验证\" --changed-path \"改动文件的绝对路径\"",
+            "然后运行：",
+            f"{amp}{command} --status DONE --report-file ZERO_REPORT.md",
+            f"进度汇报：{amp}{command} --progress \"正在执行的步骤\"",
+        ])
+    lines.extend(["", f"# {title}", "", str(prompt or "").rstrip(), "", "# 验收要求", "", str(acceptance or "").rstrip(), ""])
+    if str(checkpoint or "").strip():
+        lines.extend([str(checkpoint).rstrip(), ""])
+    return "\n".join(lines)
+
+
+def _prompt_text(tid: str, sid: str, title: str, prompt: str, acceptance: str, nonce: str = "", context: Path | None = None, *, handoff_body: str = "", handoff_ref: str = "", checkpoint: str = "") -> str:
+    prefix = _prompt_prefix(sid, bridge=context is not None)
+    dynamic = _prompt_dynamic(
+        tid, sid, title, prompt, acceptance, nonce, context,
+        handoff_body=handoff_body, handoff_ref=handoff_ref, checkpoint=checkpoint,
+    )
+    return prefix + dynamic
+
+
+def _data_root() -> Path | None:
+    env = str(os.environ.get("ZERO_DATA_ROOT") or "").strip()
+    if env:
+        return Path(env).resolve()
+    storage = NS.get("STORAGE")
+    if storage is not None:
+        return Path(storage.root).resolve()
+    job = NS.get("JOB_DIR") or os.environ.get("MCP_JOBDIR") or ""
+    if not job:
+        return None
+    job_path = Path(str(job)).resolve()
+    for parent in (job_path, *job_path.parents):
+        if parent.name.casefold() == "zero-data":
+            return parent
+    if job_path.parent.name.casefold() == "work":
+        return job_path.parent.parent
+    return job_path.parent
+
+
+def _prompt_hash_file(tid: str) -> Path | None:
+    root = _data_root()
+    if root is None:
+        return None
+    name = str(tid or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", name):
+        name = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:80] or "task"
+    return root / "liantiao" / "opt" / "prompt_hash" / f"{name}.json"
+
+
+def _save_prefix_hash(tid: str, prefix: str) -> None:
+    path = _prompt_hash_file(tid)
+    if path is None:
+        return
+    TR.atomic_json(path, {
+        "tid": str(tid),
+        "prefix_sha256": hashlib.sha256(prefix.encode("utf-8")).hexdigest(),
+        "prefix_chars": len(prefix),
+        "ts": time.time(),
+    })
+
+
+def _load_prefix_sha256(tid: str) -> str:
+    try:
+        path = _prompt_hash_file(tid)
+        if path is None or not path.is_file():
+            return ""
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return str(data.get("prefix_sha256") or "") if isinstance(data, dict) else ""
+    except Exception:
+        return ""
+
+
+def _policy_raw() -> dict:
+    gov = _gov()
+    if not gov:
+        return {}
+    try:
+        return G.get_policy(gov)
+    except Exception:
+        return {}
+
+
+def _mcp_override_servers(policy: dict | None = None) -> list[str]:
+    names: list[str] = []
+    for name in _MCP_OVERRIDE_SERVERS:
+        if name not in names:
+            names.append(name)
+    raw = policy if policy is not None else _policy_raw()
+    extra = str(raw.get("liantiao.mcp_disable_servers") or "")
+    for part in re.split(r"[,，;\s]+", extra):
+        item = part.strip()
+        if item and item not in names and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", item):
+            names.append(item)
+    return names
+
+
+def _mcp_override_toml(names: list[str]) -> str:
+    blocks = []
+    for name in names:
+        if name == "zero":
+            blocks.append('[mcp_servers.zero]\nurl = "http://127.0.0.1:9/mcp"\nenabled = false')
+        else:
+            blocks.append(f'[mcp_servers.{name}]\ncommand = "zero_mcp_disabled"\nenabled = false')
+    return "\n".join(blocks) + "\n"
+
+
+def _git_worktree_root(path: Path) -> Path:
+    cur = path.resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for parent in (cur, *cur.parents):
+        if (parent / ".git").exists():
+            return parent
+    return cur
+
+
+def _write_mcp_override(wt_root: Path, policy: dict | None = None) -> Path:
+    dest = wt_root / ".grok" / "config.toml"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    text = _mcp_override_toml(_mcp_override_servers(policy))
+    dest.write_text(text, encoding="utf-8", newline="\n")
+    return dest
+
+
+def _check_mcp_override(path: Path, policy: dict | None = None) -> tuple[bool, str]:
+    if not path.is_file():
+        return False, "SEC-3(b) 任务工作区缺少 .grok/config.toml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return False, "SEC-3(b) 无法读取 .grok/config.toml"
+    parts = re.split(r"(?m)^\[mcp_servers\.([A-Za-z_][A-Za-z0-9_-]*)\][ \t]*$", text)
+    if len(parts) < 3:
+        return False, "SEC-3(b) .grok/config.toml 没有 mcp_servers 条目"
+    found: dict[str, bool] = {}
+    seq = parts[1:]
+    for index in range(0, len(seq) - 1, 2):
+        name, body = seq[index], seq[index + 1]
+        has_transport = re.search(r"(?m)^[ \t]*(?:url|command)[ \t]*=[ \t]*\S", body) is not None
+        disabled = re.search(r"(?m)^[ \t]*enabled[ \t]*=[ \t]*false[ \t]*$", body) is not None
+        if not has_transport or not disabled:
+            return False, f"SEC-3(b) .grok/config.toml 的 {name} 缺少 url 或 command，或未 enabled = false"
+        found[name] = True
+    missing = [name for name in _mcp_override_servers(policy) if name not in found]
+    if missing:
+        return False, "SEC-3(b) .grok/config.toml 缺少服务器 " + ",".join(missing)
+    return True, ""
+
+
+def _is_fake_grok(exe: str) -> bool:
+    return Path(str(exe or "")).name.lower().startswith("fake_grok")
+
+
+def _inspect_enabled(policy: dict | None) -> bool:
+    raw = policy if policy is not None else _policy_raw()
+    return str(raw.get("liantiao.preflight_inspect") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _inspect_mcp_servers(exe: str, cwd: Path) -> tuple[bool, str]:
+    kw = {"capture_output": True, "timeout": 20, "stdin": subprocess.DEVNULL, "cwd": str(cwd)}
+    if os.name == "nt":
+        kw["creationflags"] = _NOWIN
+    try:
+        proc = subprocess.run(_argv(exe, ["inspect", "--json"]), **kw)
+    except (OSError, subprocess.TimeoutExpired):
+        return False, "SEC-3(c) grok inspect --json 未能执行"
+    if proc.returncode != 0:
+        return False, "SEC-3(c) grok inspect --json 未通过"
+    try:
+        data = json.loads((proc.stdout or b"").decode("utf-8", "replace") or "{}")
+    except json.JSONDecodeError:
+        return False, "SEC-3(c) grok inspect --json 不是 JSON"
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if servers != []:
+        return False, "SEC-3(c) grok inspect 的 mcpServers 不为空"
+    return True, ""
+
+
+def _preflight_mcp_route(exe: str, logical_args: list, wt: Path, policy: dict | None = None) -> tuple[bool, str]:
+    """真 grok 与 fake_grok 都要过 (a)(b)。(c) 只在 liantiao.preflight_inspect 打开且不是 fake_grok 时跑。"""
+    try:
+        deny_at = list(logical_args).index("--deny")
+    except ValueError:
+        deny_at = -1
+    if deny_at < 0 or deny_at + 1 >= len(logical_args) or logical_args[deny_at + 1] != _DENY_MCP:
+        return False, "SEC-3(a) argv 缺少 --deny MCPTool(*)"
+    root = _git_worktree_root(wt)
+    ok, why = _check_mcp_override(root / ".grok" / "config.toml", policy)
+    if not ok:
+        return False, why
+    if _is_fake_grok(exe) or not _inspect_enabled(policy):
+        return True, ""
+    return _inspect_mcp_servers(exe, root)
+
+
+def _refuse_prod_route(gov: str, row, why: str) -> None:
+    note = f"EXECUTOR_MCP_PROD_ROUTE：{why}"
+    _terminal_locked(gov, row, "failed", note, None, None, 0.0)
+    _set_report_code(gov, row["id"], "EXECUTOR_MCP_PROD_ROUTE")
 
 
 def _git(repo: str, args: list, timeout: float = 30):
@@ -2370,11 +2599,25 @@ def _prepare_tree(row, pol: dict) -> tuple[Path, str, Path, Path]:
         "progress_path": str((_envelope_path(tid).parent / f"{tid}.progress.json").resolve()),
     })
     prompt = job / "liantiao" / f"{tid}.prompt.md"
+    # 检查点只接在动态区末尾。交接槽位本批留空，空与非空都不改固定区。
+    checkpoint = _context_checkpoint(parent, mode, pol) if parent is not None else ""
     task_text = _prompt_text(tid, sid, row["title"], row["prompt"], row["acceptance"],
-                             str(_cell(row, "submit_nonce") or ""), context)
-    if parent is not None:
-        task_text += "\n" + _context_checkpoint(parent, mode, pol)
+                             str(_cell(row, "submit_nonce") or ""), context, checkpoint=checkpoint)
+    prefix = _prompt_prefix(sid, bridge=True)
+    if not task_text.startswith(prefix):
+        raise RuntimeError("提示词固定区被动态内容插入")
     prompt.write_text(task_text, encoding="utf-8")
+    try:
+        _save_prefix_hash(tid, prefix)
+    except Exception:
+        pass
+    policy = _policy_raw()
+    root = _git_worktree_root(wt)
+    _write_mcp_override(root, policy)
+    try:
+        TR.ensure_snapshot_excludes(TR.ensure_git(), root)
+    except Exception:
+        pass
     output_dir = (NS["STORAGE"].root / "logs" / "liantiao") if NS.get("STORAGE") is not None else (job / "liantiao")
     output_dir.mkdir(parents=True, exist_ok=True)
     return wt / relative, branch, prompt, output_dir / f"{tid}.out", mode, grok_session, (parent["id"] if parent is not None else "")
@@ -2682,22 +2925,29 @@ def _apply_child_proxy(env: dict, proxy: str) -> None:
     env["no_proxy"] = "localhost,127.0.0.1"
 
 
-def _popen(pol: dict, prompt: Path, wt: Path, out_path: Path, fmt: str, executor: str = "", *, context_mode: str = "NEW", grok_session: str = "", tools_json: str = ""):
-    exe = str(pol.get("grok_exe") or "")
-    argv = _argv(exe, [
+def _spawn_args(prompt: Path, wt: Path, fmt: str, *, context_mode: str = "NEW", grok_session: str = "", tools_json: str = "") -> list:
+    args = [
         "--prompt-file", str(prompt), "--cwd", str(wt), "--output-format", fmt,
         "--no-subagents", "--always-approve",
-    ])
-    tools = GC.selected_tools(tools_json)
+    ]
+    tools = sorted(set(GC.selected_tools(tools_json)))
     if tools:
-        argv.extend(["--tools", ",".join(tools)])
+        args.extend(["--tools", ",".join(tools)])
     if context_mode in ("RESUME", "FORK"):
         session = _valid_grok_session(grok_session)
         if not session:
             raise RuntimeError("CONTEXT_UNAVAILABLE：Grok 会话 ID 不可用")
-        argv.extend(["--resume", session])
+        args.extend(["--resume", session])
         if context_mode == "FORK":
-            argv.append("--fork-session")
+            args.append("--fork-session")
+    args.extend(["--deny", _DENY_MCP])
+    return args
+
+
+def _popen(pol: dict, prompt: Path, wt: Path, out_path: Path, fmt: str, executor: str = "", *, context_mode: str = "NEW", grok_session: str = "", tools_json: str = ""):
+    exe = str(pol.get("grok_exe") or "")
+    logical = _spawn_args(prompt, wt, fmt, context_mode=context_mode, grok_session=grok_session, tools_json=tools_json)
+    argv = _argv(exe, logical)
     env = os.environ.copy()
     env.pop("MCP_TOKEN", None)
     storage = NS.get("STORAGE")
@@ -3061,11 +3311,15 @@ def _launch_locked(tid: str, force: bool) -> None:
     fmt = _output_format(str(pol.get("grok_exe") or ""))
     try:
         tool_choice = str(_cell(row, "tools_json") or "[]")
-        if context_mode == "NEW" and not GC.selected_tools(tool_choice):
-            proc, job, fh = _popen(pol, prompt, wt, out_path, fmt, str(row["executor"] or "grok_build"))
-        else:
-            proc, job, fh = _popen(pol, prompt, wt, out_path, fmt, str(row["executor"] or "grok_build"),
-                                   context_mode=context_mode, grok_session=grok_session, tools_json=tool_choice)
+        spawn_kw = {} if context_mode == "NEW" and not GC.selected_tools(tool_choice) else {
+            "context_mode": context_mode, "grok_session": grok_session, "tools_json": tool_choice,
+        }
+        logical = _spawn_args(prompt, wt, fmt, **spawn_kw)
+        route_ok, route_why = _preflight_mcp_route(str(pol.get("grok_exe") or ""), logical, wt, _policy_raw())
+        if not route_ok:
+            _refuse_prod_route(gov, row, route_why)
+            return
+        proc, job, fh = _popen(pol, prompt, wt, out_path, fmt, str(row["executor"] or "grok_build"), **spawn_kw)
     except Exception as exc:
         _terminal_locked(gov, row, "failed", f"无法启动执行进程：{type(exc).__name__}", None, None, 0.0)
         return
@@ -4529,6 +4783,7 @@ def _view(row) -> dict:
         "grok_session_id": str(_cell(row, "grok_session_id") or ""),
         "token_usage": {key: int(_cell(row, key) or 0) for key in
                         ("input_tokens", "cache_read_tokens", "output_tokens", "total_tokens", "model_calls")},
+        "prefix_sha256": _load_prefix_sha256(row["id"]),
     }
 
 
