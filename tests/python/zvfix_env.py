@@ -138,6 +138,10 @@ class Isolated:
             "MCP_ALLOW_SHUTDOWN": "1",          # 仅隔离实例：允许 stop() 通过已鉴权的 /zero/shutdown 优雅退出
         })
         e.update(self.extra_env)
+        # 隔离服务只走本地结果助手。生产不设这个变量。端口必须避开 8766。
+        if str(e.get("MCP_PORT") or "") == str(LIVE_PORT) or int(self.port) == LIVE_PORT:
+            raise AssertionError("隔离实例不能使用生产端口 8766")
+        e["ZERO_LIANTIAO_LOCAL_ONLY"] = "1"
         return e
 
     # ---------- 启停 ----------

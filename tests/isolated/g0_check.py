@@ -76,7 +76,12 @@ def sec1():
             "protect_isolated": Path(env["MCP_PROTECT"]).resolve().is_relative_to(inst.root.resolve()),
             "no_live_copy": not inst.copy_live,
             "prod_data_not_referenced": all(str(PROD_DATA).lower() not in str(v).lower() for v in env.values()),
-            "no_zero_env_inherited": not any(k.startswith("ZERO_") for k in env),
+            # ZERO_LIANTIAO_LOCAL_ONLY 由隔离夹具显式写入，不是从生产环境继承来的。
+            "no_zero_env_inherited": not any(
+                k.startswith("ZERO_") and k != "ZERO_LIANTIAO_LOCAL_ONLY" for k in env
+            ),
+            "local_only_handoff": env.get("ZERO_LIANTIAO_LOCAL_ONLY") == "1",
+            "mcp_port_not_8766": str(env.get("MCP_PORT") or "") != "8766",
         }
         ver = inst.call("zero_version", {})
         checks["isolated_server_answers"] = bool(ver)
