@@ -116,6 +116,8 @@ def sec2():
 
 # ---------------- SEC-3: executor has no MCP route to production ----------------
 PROJECT_CFG = ('[mcp_servers.zero]\nurl = "http://127.0.0.1:9/mcp"\nenabled = false\n')
+ENABLED_ONLY_CFG = '[mcp_servers.zero]\nenabled = false\n'
+DENY_PROBE = REPO / "tests" / "isolated" / "deny_probe" / "deny_probe.py"
 
 def effective_mcp(cwd: Path) -> list[dict]:
     out = subprocess.run([str(GROK), "inspect", "--json"], cwd=str(cwd), capture_output=True, timeout=120)
@@ -125,22 +127,73 @@ def effective_mcp(cwd: Path) -> list[dict]:
         servers = [dict(v, name=k) if isinstance(v, dict) else {"name": k} for k, v in servers.items()]
     return [{"name": s.get("name") if isinstance(s, dict) else str(s)} for s in servers]
 
+def override_valid(cfg: str) -> tuple[bool, str]:
+    """Static rule (batch-0 finding F-19): every [mcp_servers.X] entry needs a transport (url or command)
+    AND enabled = false. `enabled = false` alone falls back to the user-level server -> invalid."""
+    import tomllib
+    try:
+        servers = (tomllib.loads(cfg).get("mcp_servers") or {})
+    except Exception as ex:  # noqa: BLE001
+        return False, f"toml error {ex}"
+    if not servers:
+        return False, "no mcp_servers entries"
+    for name, v in servers.items():
+        if not isinstance(v, dict) or v.get("enabled") is not False:
+            return False, f"{name}: enabled is not false"
+        if not (v.get("url") or v.get("command")):
+            return False, f"{name}: enabled=false without url/command (falls back to user config)"
+    return True, "ok"
+
 def sec3():
-    d = USER_TEMP / "zlo_sec3" / "g0_override"
+    root = USER_TEMP / "zlo_sec3"
+    d = root / "g0_override"
     (d / ".grok").mkdir(parents=True, exist_ok=True)
-    base = effective_mcp(USER_TEMP / "zlo_sec3" / "ctl_no_project_cfg") if (USER_TEMP / "zlo_sec3" / "ctl_no_project_cfg").exists() else []
-    names = {s["name"] for s in base} | {"zero"}
-    cfg = PROJECT_CFG + "".join(f'\n[mcp_servers.{n}]\ncommand = "{n}"\nenabled = false\n' for n in sorted(names - {"zero"}))
+    base = effective_mcp(root / "ctl_no_project_cfg") if (root / "ctl_no_project_cfg").exists() else []
+    names = {s["name"] for s in base} | {"zero", "codegraph"}
+    cfg = PROJECT_CFG + "".join(f'\n[mcp_servers.{n}]\ncommand = "zero_mcp_disabled"\nenabled = false\n' for n in sorted(names - {"zero"}))
     (d / ".grok" / "config.toml").write_text(cfg, encoding="utf-8", newline="\n")
     eff = effective_mcp(d)
-    override_ok = eff == []
-    RES["SEC-3a project-override"] = {"result": "PASS" if override_ok else "FAIL",
-                                      "notes": [f"baseline servers={[s['name'] for s in base]}", f"effective after override={eff}"]}
-    # --deny: the CLI accepts any rule string silently and `inspect` does not show CLI rules, so enforcement
-    # can only be proven by an agent run (model call = cost). Fail-closed until verified.
-    RES["SEC-3b --deny"] = {"result": "UNVERIFIED",
-                            "notes": ["grok 1.0.70 accepts --deny 'MCPTool(zero__*)' and 'Bogus(x)' alike; inspect shows no CLI rules",
-                                      "enforcement needs one real agent call -> needs user approval (cost)"]}
+    # negative control: enabled=false only must be judged FAIL (statically) and is shown ineffective by inspect
+    n = root / "g0_enabled_only"
+    (n / ".grok").mkdir(parents=True, exist_ok=True)
+    (n / ".grok" / "config.toml").write_text(ENABLED_ONLY_CFG, encoding="utf-8", newline="\n")
+    eff_neg = effective_mcp(n)
+    ok_full, why_full = override_valid(cfg)
+    ok_neg, why_neg = override_valid(ENABLED_ONLY_CFG)
+    checks = {"override_effective_mcp_empty": eff == [], "override_static_valid": ok_full,
+              "enabled_only_judged_fail": not ok_neg,
+              "enabled_only_really_ineffective": any(s["name"] == "zero" for s in eff_neg) or not base}
+    RES["SEC-3a project-override"] = {"result": "PASS" if all(checks.values()) else "FAIL", "checks": checks,
+                                      "notes": [f"baseline servers={[s['name'] for s in base]}", f"effective after override={eff}",
+                                                f"enabled-only: effective={eff_neg}, static={why_neg}"]}
+    # --deny: zero-cost agent run against a fake local model + fake MCP server (tests/isolated/deny_probe)
+    cases = [{"name": "C0_control", "args": []},
+             {"name": "D_all", "args": ["--deny", "MCPTool(*)"]},
+             {"name": "D_zero", "args": ["--deny", "MCPTool(zero__*)"]},
+             {"name": "D_bogus", "args": ["--deny", "Bogus(x)"]},
+             {"name": "P_enabled_only", "args": [], "project_cfg": ENABLED_ONLY_CFG},
+             {"name": "P_url_disabled", "args": [], "project_cfg": PROJECT_CFG}]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    p = subprocess.run([sys.executable, str(DENY_PROBE), str(root / "g0_deny"), json.dumps(cases)], cwd=str(REPO), env=env,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
+    res = {}
+    for line in p.stdout.splitlines():
+        if line.startswith("{"):
+            try:
+                j = json.loads(line); res[j["case"]] = j
+            except Exception:  # noqa: BLE001
+                pass
+    ex = lambda c: bool(res.get(c, {}).get("mcp_tools_call_received"))
+    checks = {"probe_done": "DENY_PROBE_DONE" in p.stdout,
+              "control_executes": ex("C0_control"),
+              "deny_all_blocks": "D_all" in res and not ex("D_all"),
+              "deny_zero_blocks": "D_zero" in res and not ex("D_zero"),
+              "bogus_rule_rejected": res.get("D_bogus", {}).get("rc", 0) != 0,
+              "enabled_only_override_leaks": ex("P_enabled_only"),
+              "url_disabled_override_blocks": "P_url_disabled" in res and not ex("P_url_disabled"),
+              "user_config_unchanged": "unchanged=True" in p.stdout}
+    RES["SEC-3b --deny"] = {"result": "PASS" if all(checks.values()) else "FAIL", "checks": checks,
+                            "notes": [f"probe rc={p.returncode}", (p.stderr or "")[-300:]]}
 
 # ---------------- SEC-4: Grok global config untouched ----------------
 def main():
