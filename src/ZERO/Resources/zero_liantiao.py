@@ -1382,15 +1382,35 @@ def _passcode_rate_blocked(gov: str, actor: dict, now: float) -> bool:
         return False
 
 
-def _data_root() -> Path:
-    """ZERO-Data 根。优先服务命名空间里的存储根，否则走 zero_storage.default_root。"""
+def _data_root() -> Path | None:
+    """ZERO-Data 根（批 1 各子任务共用，合并时统一成一个定义）。
+
+    顺序：ZERO_DATA_ROOT 环境变量 → 服务命名空间 STORAGE.root → NS.DATA_ROOT →
+    从 JOB_DIR/MCP_JOBDIR 推断。都没有就返回 None，由调用方决定退路。
+    """
+    env = str(os.environ.get("ZERO_DATA_ROOT") or "").strip()
+    if env:
+        return Path(env).resolve()
     storage = NS.get("STORAGE")
     root = getattr(storage, "root", None) if storage is not None else None
     if root:
-        return Path(str(root))
+        return Path(str(root)).resolve()
     data = NS.get("DATA_ROOT")
     if data:
-        return Path(str(data))
+        return Path(str(data)).resolve()
+    job = NS.get("JOB_DIR") or os.environ.get("MCP_JOBDIR") or ""
+    if not job:
+        return None
+    job_path = Path(str(job)).resolve()
+    for parent in (job_path, *job_path.parents):
+        if parent.name.casefold() == "zero-data":
+            return parent
+    if job_path.parent.name.casefold() == "work":
+        return job_path.parent.parent
+    return job_path.parent
+
+
+def _default_data_root() -> Path:
     import zero_storage as ZS
     return ZS.default_root()
 
@@ -1410,7 +1430,7 @@ def _passcode_audit(actor: dict, session: str, result: str, reason: str) -> None
         }
         line = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
         month = datetime.datetime.now().strftime("%Y%m")
-        folder = Path(_data_root()) / "liantiao" / "opt" / "audit"
+        folder = Path(_data_root() or _default_data_root()) / "liantiao" / "opt" / "audit"
         path = folder / f"passcode-{month}.jsonl"
         with _AUDIT_LOCK:
             folder.mkdir(parents=True, exist_ok=True)
@@ -2508,25 +2528,6 @@ def _prompt_text(tid: str, sid: str, title: str, prompt: str, acceptance: str, n
     return prefix + dynamic
 
 
-def _data_root() -> Path | None:
-    env = str(os.environ.get("ZERO_DATA_ROOT") or "").strip()
-    if env:
-        return Path(env).resolve()
-    storage = NS.get("STORAGE")
-    if storage is not None:
-        return Path(storage.root).resolve()
-    job = NS.get("JOB_DIR") or os.environ.get("MCP_JOBDIR") or ""
-    if not job:
-        return None
-    job_path = Path(str(job)).resolve()
-    for parent in (job_path, *job_path.parents):
-        if parent.name.casefold() == "zero-data":
-            return parent
-    if job_path.parent.name.casefold() == "work":
-        return job_path.parent.parent
-    return job_path.parent
-
-
 def _prompt_hash_file(tid: str) -> Path | None:
     root = _data_root()
     if root is None:
@@ -3053,15 +3054,6 @@ def _called_tool_counts(path: str) -> dict:
             seen.add(key)
             counts[name] = counts.get(name, 0) + 1
     return counts
-
-
-def _data_root() -> Path | None:
-    storage = NS.get("STORAGE")
-    root = getattr(storage, "root", None) if storage is not None else None
-    if root:
-        return Path(root)
-    env = str(os.environ.get("ZERO_DATA_ROOT") or "").strip()
-    return Path(env) if env else None
 
 
 def _tool_filter_mode() -> str:
