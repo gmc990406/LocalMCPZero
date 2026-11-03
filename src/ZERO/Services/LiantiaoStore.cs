@@ -136,7 +136,7 @@ public static class LiantiaoStore
         ReadInt("liantiao.max_parallel", ParallelLo, ParallelHi, 2),
         ReadInt("liantiao.session_minutes", SessionLo, SessionHi, 120),
         ReadInt("liantiao.passcode_minutes", PassLo, PassHi, 10),
-        ReadText("liantiao.workroot", "", true),
+        StoragePaths.Category("work"),
         ReadText("liantiao.grok_exe", @"C:\Users\Administrator\.grok\bin\grok.exe", false),
         ReadText("liantiao.proxy", "", true),
         ReadInt("clients.online_minutes", OnlineLo, OnlineHi, 5),
@@ -152,7 +152,7 @@ public static class LiantiaoStore
         GovernanceStore.Set("liantiao.max_parallel", s.MaxParallel.ToString(CultureInfo.InvariantCulture));
         GovernanceStore.Set("liantiao.session_minutes", s.SessionMinutes.ToString(CultureInfo.InvariantCulture));
         GovernanceStore.Set("liantiao.passcode_minutes", s.PasscodeMinutes.ToString(CultureInfo.InvariantCulture));
-        GovernanceStore.Set("liantiao.workroot", s.Workroot);
+        GovernanceStore.Set("liantiao.workroot", StoragePaths.Category("work"));
         GovernanceStore.Set("liantiao.grok_exe", s.GrokExe);
         GovernanceStore.Set("liantiao.proxy", s.Proxy);
         GovernanceStore.Set("clients.online_minutes", s.OnlineMinutes.ToString(CultureInfo.InvariantCulture));
@@ -725,7 +725,7 @@ public static class LiantiaoStore
         return list;
     }
 
-    /// <summary>设置页的已登记参与方。按最近更新排列，界面只展示显示名和探测结果。</summary>
+    /// <summary>参与方按最近更新排列。设置页自行藏起已拒绝和已结束的会话，看板的联调记录负责展示。</summary>
     public static List<LiantiaoParty> RecentParties(int limit)
     {
         int n = limit < 1 ? 40 : Math.Min(limit, 200);
@@ -931,6 +931,62 @@ public static class LiantiaoStore
             }
         }
         return true;
+    }
+
+    /// <summary>事件投递。和任务执行、最终验收分开。读不到队列时显示未投递。</summary>
+    public static string EventDelivery(string? taskId)
+    {
+        string id = (taskId ?? "").Trim();
+        if (id.Length == 0) return "未投递";
+        try
+        {
+            using var c = Open();
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT delivery_state, COUNT(*) FROM mcp_event_outbox WHERE task_id=$id GROUP BY delivery_state";
+            cmd.Parameters.AddWithValue("$id", id);
+            bool any = false, pending = false, failed = false, delivered = false;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                any = true;
+                string state = S(r, 0);
+                if (state == "pending" || state == "sending") pending = true;
+                else if (state == "failed" || state == "dropped") failed = true;
+                else if (state == "delivered") delivered = true;
+            }
+            if (!any) return "未投递";
+            if (pending) return "投递中";
+            if (failed && !delivered) return "投递失败";
+            if (delivered) return "已投递";
+            return "未投递";
+        }
+        catch (Exception)
+        {
+            return "未投递";
+        }
+    }
+
+    /// <summary>本会话计划的一行摘要。没有计划表或没有计划时返回空。</summary>
+    public static string PlanCaption(string? sessionId)
+    {
+        string sid = (sessionId ?? "").Trim();
+        if (sid.Length == 0) return "";
+        try
+        {
+            using var c = Open();
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT id, state, title FROM liantiao_plans WHERE session_id=$sid ORDER BY created_at DESC LIMIT 1";
+            cmd.Parameters.AddWithValue("$sid", sid);
+            using var r = cmd.ExecuteReader();
+            if (!r.Read()) return "";
+            string title = S(r, 2);
+            if (title.Length == 0) title = S(r, 0);
+            return "计划 " + S(r, 0) + " · " + title + " · " + S(r, 1);
+        }
+        catch (Exception)
+        {
+            return "";
+        }
     }
 
     static SqliteConnection Open()

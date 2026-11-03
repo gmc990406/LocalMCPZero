@@ -890,3 +890,73 @@ def install() -> None:
         LT.register_session_end(lambda sid: stop_session(LT._gov() or "", sid))
     except Exception:
         return
+
+
+def delivery_label(gov: str, task_id: str) -> str:
+    """事件投递状态。不含密钥、正文和回调地址。投递成功不等于任务完成，也不等于验收通过。"""
+    if not gov or not task_id:
+        return "未投递"
+    try:
+        with G.ro(gov) as c:
+            rows = c.execute(
+                "SELECT delivery_state, COUNT(*) AS n FROM mcp_event_outbox WHERE task_id=? GROUP BY delivery_state",
+                (task_id,),
+            ).fetchall()
+    except Exception:
+        return "未投递"
+    if not rows:
+        return "未投递"
+    counts = {str(row["delivery_state"] or ""): int(row["n"] or 0) for row in rows}
+    if counts.get("pending") or counts.get("sending"):
+        return "投递中"
+    if counts.get("failed"):
+        return "投递失败"
+    if counts.get("dropped") and not counts.get("delivered"):
+        return "投递失败"
+    if counts.get("delivered"):
+        return "已投递"
+    return "未投递"
+
+
+def renewal_warnings(gov: str, session_id: str = "", within_sec: float = 300) -> list:
+    """订阅快到期或已过期时给出提醒。不返回密钥和回调地址。重新订阅由调用方自己做，这里不改订阅行。"""
+    if not gov:
+        return []
+    try:
+        within = float(within_sec)
+    except (TypeError, ValueError):
+        within = 300.0
+    if within < 0:
+        within = 0.0
+    now = time.time()
+    try:
+        with G.ro(gov) as c:
+            if session_id:
+                rows = c.execute(
+                    "SELECT id, session_id, event_name, refresh_before, state FROM mcp_event_subscriptions"
+                    " WHERE session_id=? AND state='active'",
+                    (session_id,),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT id, session_id, event_name, refresh_before, state FROM mcp_event_subscriptions"
+                    " WHERE state='active'"
+                ).fetchall()
+    except Exception:
+        return []
+    out = []
+    for row in rows:
+        refresh = float(row["refresh_before"] or 0)
+        if refresh <= 0:
+            continue
+        left = refresh - now
+        if left > within:
+            continue
+        out.append({
+            "id": row["id"],
+            "session_id": row["session_id"] or "",
+            "event_name": row["event_name"] or "",
+            "refresh_before": refresh,
+            "warn": "订阅已过期，请重新订阅" if left <= 0 else "订阅即将到期，请重新订阅",
+        })
+    return out

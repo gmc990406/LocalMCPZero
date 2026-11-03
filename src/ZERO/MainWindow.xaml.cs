@@ -19,11 +19,13 @@ namespace ZERO;
 
 public partial class MainWindow : Window, IServiceHost
 {
-    readonly AppSettings _settings = AppSettings.Load();
+    readonly AppSettings _settings;
     readonly EnvironmentSetup _env = new();
     bool _autoStarted;
     bool _clientsReady;
     DispatcherTimer? _clientsTimer;
+    DispatcherTimer? _taskFeedTimer;
+    bool _taskPollBusy;
     readonly ManagedProcess _server = new();
     readonly ManagedProcess _tunnel = new();
     Forms.NotifyIcon? _tray;
@@ -38,8 +40,9 @@ public partial class MainWindow : Window, IServiceHost
     static readonly Regex TunnelUrlRx = new(@"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", RegexOptions.IgnoreCase);
     static readonly Regex AnsiRx = new(@"\x1B\[[0-9;]*[A-Za-z]");
 
-    public MainWindow()
+    public MainWindow(AppSettings? preloadedSettings = null)
     {
+        _settings = preloadedSettings ?? AppSettings.Load();
         InitializeComponent();
         _loadingUi = true;
         ModeRestricted.IsChecked = _settings.Mode != "full";
@@ -71,6 +74,9 @@ public partial class MainWindow : Window, IServiceHost
                 LoadClientsCard();
                 StartSnapshotIfRequested(); ApplySizeTier(); return;
             }
+            // Show visible feedback before the heavy first-run dependency and database checks.
+            ShowOverlay(true);
+            InitOperationCenter();
             InitTray(); StartMaintenanceTimers(); InitGovernance(); LoadClientsCard(); StartSnapshotIfRequested();
             await RunSetupAsync();
         };
@@ -192,8 +198,48 @@ public partial class MainWindow : Window, IServiceHost
         else _spin?.Stop();
     }
 
+    void InitOperationCenter()
+    {
+        TaskFeed.ItemsSource = OperationCenter.Entries;
+        TaskTickerDetail.Text = "启动检查中 · 打开查看进度";
+        _taskFeedTimer?.Stop();
+        _taskFeedTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        _taskFeedTimer.Tick += async (_, _) =>
+        {
+            int active = OperationCenter.Entries.Count(x => x.Active);
+            TaskTickerDetail.Text = active > 0 ? $"{active} 项执行中 · 点击查看" : $"暂无运行中 · 最近 {OperationCenter.Entries.Count} 项";
+            if (_taskPollBusy) return;
+            _taskPollBusy = true;
+            try
+            {
+                // MCP publishes a small atomic activity file in ZERO-Data/runtime.
+                // Reading it never blocks a running tool or submits another MCP request.
+                var calls = await Task.Run(OperationCenter.ReadRuntimeCalls);
+                OperationCenter.SyncRuntime(calls);
+                if (_govReady)
+                {
+                    var tasks = await Task.Run(() => GovernanceStore.Tasks("active"));
+                    OperationCenter.SyncGovernance(tasks);
+                }
+            }
+            catch (Exception ex) { AppLog.Write("任务进度", ex.Message); }
+            finally { _taskPollBusy = false; }
+        };
+        _taskFeedTimer.Start();
+        Closed += (_, _) => _taskFeedTimer?.Stop();
+    }
+
+    void TaskTicker_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        TaskPopup.IsOpen = !TaskPopup.IsOpen;
+        e.Handled = true;
+    }
+
     async Task RunSetupAsync()
     {
+        ShowOverlay(true);
+        var startupOperation = OperationCenter.Begin("初始化 ZERO 运行环境", "启动");
+        startupOperation.Report("正在准备 Python、MCP 依赖与隧道组件…");
         StepList.Children.Clear(); _steps.Clear();
         AddStep("py", "Python 运行时（便携版）");
         AddStep("deps", "MCP 依赖（mcp、uvicorn）");
@@ -210,7 +256,7 @@ public partial class MainWindow : Window, IServiceHost
         void OnLog(string m) => Dispatcher.BeginInvoke(() =>
         {
             var t = m.TrimStart('\r').Trim();
-            if (t.Length > 0) SetupDetail.Text = t;
+            if (t.Length > 0) { SetupDetail.Text = t; startupOperation.Report(t); }
         });
         void OnProg(double? v) => Dispatcher.BeginInvoke(() => SetProgress(v));
         _env.Log += OnLog; _env.Progress += OnProg;
@@ -223,9 +269,10 @@ public partial class MainWindow : Window, IServiceHost
             _env.WriteServerScript();
             needUi = !_env.HasPython() || !_env.FindCloudflared();
             if (!needUi) needUi = !await _env.HasDepsAsync();
-            if (needUi) ShowOverlay(true);
+            // 即使依赖已经安装，首次扫描与初始化也可能较慢；始终显示当前工作。
 
             current = "py";
+            startupOperation.Report("步骤 1/3 · 检查 Python 运行时", 8);
             if (_env.HasPython()) MarkStep("py", "ok", "已就绪");
             else
             {
@@ -236,6 +283,7 @@ public partial class MainWindow : Window, IServiceHost
             }
 
             current = "deps";
+            startupOperation.Report("步骤 2/3 · 检查 MCP 依赖", 38);
             if (await _env.HasDepsAsync()) MarkStep("deps", "ok", "已就绪");
             else
             {
@@ -246,6 +294,7 @@ public partial class MainWindow : Window, IServiceHost
             }
 
             current = "cf";
+            startupOperation.Report("步骤 3/3 · 检查 Cloudflare 隧道", 72);
             if (_env.FindCloudflared()) MarkStep("cf", "ok", "已就绪");
             else
             {
@@ -256,6 +305,7 @@ public partial class MainWindow : Window, IServiceHost
             }
 
             SetProgress(1);
+            startupOperation.Complete("所有运行依赖检测完成");
             SetupTitle.Text = "环境已就绪";
             if (needUi) await Task.Delay(700);
             ShowOverlay(false);
@@ -273,6 +323,7 @@ public partial class MainWindow : Window, IServiceHost
         catch (Exception ex)
         {
             AppLog.Write("环境", $"步骤 {current} 失败：{ex}");
+            startupOperation.Complete("环境准备失败：" + ex.Message, true);
             ShowOverlay(true);
             _spin?.Stop();
             MarkStep(current, "fail", "失败");
@@ -348,6 +399,7 @@ public partial class MainWindow : Window, IServiceHost
             }
             if (!_serverReady) throw new Exception("MCP 服务启动超时");
             SetDot(ServerDot, ServerState, "Green", $"运行中 · 127.0.0.1:{_port}");
+            _ = GrokMcpConnectionManager.CheckAsync(_port, _settings.Token);
 
             SetState(State.Starting, "正在建立 Cloudflare 隧道…");
             SetDot(TunnelDot, TunnelState, "Orange", "连接中");
@@ -361,6 +413,7 @@ public partial class MainWindow : Window, IServiceHost
             if (_publicUrl == null) throw new Exception("等待隧道地址超时（60 秒）");
             SetState(State.Running);
             StartSupervision();
+            _ = Task.Run(StoragePaths.RetireLegacy);
         }
         catch (Exception ex)
         {
@@ -372,7 +425,7 @@ public partial class MainWindow : Window, IServiceHost
     /// <summary>MCP 服务的环境变量（访问模式、权限、历史与记忆库）</summary>
     Dictionary<string, string> BuildServerEnv(bool full, string ws)
     {
-        var jobDir = System.IO.Path.Combine(AppSettings.DataDir, "jobs");
+        var jobDir = System.IO.Path.Combine(StoragePaths.Category("work"), "jobs");
         return new Dictionary<string, string>
         {
             ["MCP_TOKEN"] = _settings.Token,
@@ -381,6 +434,13 @@ public partial class MainWindow : Window, IServiceHost
             ["MCP_WORKSPACE"] = ws,
             ["MCP_PORT"] = _port.ToString(),
             ["MCP_JOBDIR"] = jobDir,
+            ["ZERO_DATA_ROOT"] = StoragePaths.Root,
+            ["MCP_CAPTUREDIR"] = StoragePaths.Category("captures"),
+            ["TEMP"] = StoragePaths.Category("temp"),
+            ["TMP"] = StoragePaths.Category("temp"),
+            ["TMPDIR"] = StoragePaths.Category("temp"),
+            ["PYTHONPYCACHEPREFIX"] = System.IO.Path.Combine(StoragePaths.Category("temp"), "python-cache"),
+            ["PIP_CACHE_DIR"] = System.IO.Path.Combine(StoragePaths.Category("tools"), "cache", "pip"),
             ["MCP_PROTECT"] = AppSettings.DataDir,
             ["MCP_HISTORY_DB"] = _settings.HistoryEnabled ? HistoryStore.DbPath : "",
             ["MCP_HISTORY_SHARE"] = _settings.HistoryEnabled && Permissions.IsEffective(_settings, full, "history") ? "1" : "0",
@@ -392,7 +452,7 @@ public partial class MainWindow : Window, IServiceHost
             ["MCP_ZERO_EXE"] = Environment.ProcessPath ?? "",
             ["MCP_HOST_PID"] = Environment.ProcessId.ToString(),
             // 诊断用：记录最近 300 个请求的请求头和 _meta（不含 Token、Cookie、请求内容），用于判断 AI 客户端提供了哪些会话标识
-            ["MCP_REQLOG"] = System.IO.Path.Combine(AppSettings.DataDir, "diagnostics", "requests.jsonl"),
+            ["MCP_REQLOG"] = System.IO.Path.Combine(StoragePaths.Category("logs"), "diagnostics", "requests.jsonl"),
             ["PYTHONIOENCODING"] = "utf-8",
             ["PYTHONUTF8"] = "1",
             ["PYTHONUNBUFFERED"] = "1",
@@ -428,6 +488,7 @@ public partial class MainWindow : Window, IServiceHost
             }
             if (!_serverReady) throw new Exception("MCP 服务启动超时");
             SetDot(ServerDot, ServerState, "Green", $"运行中 · 127.0.0.1:{_port}");
+            _ = GrokMcpConnectionManager.CheckAsync(_port, _settings.Token);
             _perms?.RefreshFooter();
             return true;
         }
@@ -663,6 +724,8 @@ public partial class MainWindow : Window, IServiceHost
     GovernanceWindow? _gov;
     VisionWindow? _vision;
     LiantiaoWindow? _liantiao;
+    DataWindow? _data;
+    public bool IsDataLoading => _data?.IsLoading ?? false;
     string _page = "overview";
 
     void Nav_Checked(object s, RoutedEventArgs e)
@@ -675,8 +738,10 @@ public partial class MainWindow : Window, IServiceHost
     {
         _page = page;
         bool overview = page == "overview";
+        bool clients = page == "clients";
         OverviewHost.Visibility = overview ? Visibility.Visible : Visibility.Collapsed;
-        PageHost.Visibility = overview ? Visibility.Collapsed : Visibility.Visible;
+        ClientsHost.Visibility = clients ? Visibility.Visible : Visibility.Collapsed;
+        PageHost.Visibility = overview || clients ? Visibility.Collapsed : Visibility.Visible;
 
         RadioButton? target = page switch
         {
@@ -687,14 +752,17 @@ public partial class MainWindow : Window, IServiceHost
             "gov" => NavGov,
             "vision" => NavVision,
             "history" => NavHistory,
+            "data" => NavData,
+            "clients" => NavClients,
             _ => NavOverview
         };
         if (target != null && target.IsChecked != true)
             target.IsChecked = true;
 
-        if (overview)
+        if (overview || clients)
         {
             PageHost.Content = null;
+            if (clients) ReloadClients();
             return;
         }
 
@@ -706,6 +774,7 @@ public partial class MainWindow : Window, IServiceHost
             "gov" => EnsureGov(),
             "vision" => EnsureVision(),
             "history" => EnsureHistory(),
+            "data" => _data ??= new DataWindow(),
             _ => EnsurePerms()
         };
         PageHost.Content = pageCtrl;
@@ -833,6 +902,8 @@ public partial class MainWindow : Window, IServiceHost
         try
         {
             GovernanceStore.EnsureReady();
+            // 联调仅允许写入 ZERO-Data/work；锁定历史可变的外部目录。
+            GovernanceStore.Set("liantiao.workroot", StoragePaths.Category("work"));
             _govReady = true;
             VisionWindow.EmergencyStopChanged += () => Dispatcher.BeginInvoke(RefreshEStop);
             RefreshEStop();
@@ -1206,7 +1277,7 @@ public partial class MainWindow : Window, IServiceHost
 
     void LayoutOverview(string tier, double gap)
     {
-        if (OvLayout == null || OvStatus == null || OvMode == null || OvConn == null || OvLogs == null || OvClients == null) return;
+        if (OvLayout == null || OvStatus == null || OvMode == null || OvConn == null || OvLogs == null) return;
         OvLayout.RowDefinitions.Clear();
         OvLayout.ColumnDefinitions.Clear();
 
@@ -1227,20 +1298,16 @@ public partial class MainWindow : Window, IServiceHost
         {
             // status | status
             // mode   | conn
-            // clients| clients
             // logs   | logs   (logs internal: 2 columns)
             OvLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             OvLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             Place(OvStatus, 0, 0, 1, 2, new Thickness(0));
             Place(OvMode, 1, 0, 1, 1, new Thickness(0, gap, gap / 2, 0));
             Place(OvConn, 1, 1, 1, 1, new Thickness(gap / 2, gap, 0, 0));
-            Place(OvClients, 2, 0, 1, 2, new Thickness(0, gap, 0, 0));
-            Place(OvLogs, 3, 0, 1, 2, new Thickness(0, gap, 0, 0));
-            OvClients.MaxHeight = 200;
+            Place(OvLogs, 2, 0, 1, 2, new Thickness(0, gap, 0, 0));
             OvLogs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             OvLogs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(gap) });
             OvLogs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1271,13 +1338,10 @@ public partial class MainWindow : Window, IServiceHost
                 OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
                 OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             }
-            OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             Place(OvStatus, 0, 0, 1, 2, new Thickness(0));
             Place(OvMode, 1, 0, 1, 1, new Thickness(0, gap, gap / 2, 0));
             Place(OvConn, 2, 0, 1, 1, new Thickness(0, gap, gap / 2, 0));
             Place(OvLogs, 1, 1, 2, 1, new Thickness(gap / 2, gap, 0, 0));
-            Place(OvClients, 3, 0, 1, 2, new Thickness(0, gap, 0, 0));
-            OvClients.MaxHeight = tier == "size-l" ? 220 : 190;
             OvLogs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             OvLogs.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             OvLogs.RowDefinitions.Add(new RowDefinition { Height = new GridLength(gap) });
@@ -1360,6 +1424,8 @@ public partial class MainWindow : Window, IServiceHost
         menu.Items.Add(TrayItem("治理中心", "Icon.Governance", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("gov"); })));
         menu.Items.Add(TrayItem("视觉工作台", "Icon.Vision", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("vision"); })));
         menu.Items.Add(TrayItem("历史记录", "Icon.History", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("history"); })));
+            menu.Items.Add(TrayItem("数据管理", "Icon.History", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("data"); })));
+        menu.Items.Add(TrayItem("已接入", "Icon.Clients", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("clients"); })));
         menu.Items.Add(new Forms.ToolStripSeparator());
         _trayStop = TrayItem("紧急停止视觉操作", "Icon.Stop", (_, _) => Dispatcher.Invoke(TrayEmergencyStop));
         menu.Items.Add(_trayStop);

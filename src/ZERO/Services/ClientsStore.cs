@@ -6,7 +6,7 @@ using Microsoft.Data.Sqlite;
 
 namespace ZERO.Services;
 
-/// <summary>总览「已接入」读取治理库 mcp_clients / mcp_client_calls。只含名称、版本、工具名和时间。</summary>
+/// <summary>侧栏「已接入」读取治理库 mcp_clients / mcp_client_calls。只含名称、版本、工具名和时间。</summary>
 public sealed record McpClientRow(
     string Key,
     string Name,

@@ -232,6 +232,7 @@ public partial class App : Application
             w.ApplySizeTierPublic();
             var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
             int step = 0;
+            int storageWait = 0;
             t.Tick += (_, _) =>
             {
                 if (step == 0) { w.Navigate(page); step++; return; }
@@ -241,6 +242,7 @@ public partial class App : Application
                     step++;
                     return;
                 }
+                if (page == "data" && w.IsDataLoading && storageWait++ < 85) return;
                 t.Stop(); w.SaveSnapshot(path); Shutdown();
             };
             t.Start();
@@ -264,7 +266,52 @@ public partial class App : Application
         if (Array.Exists(e.Args, a => a.StartsWith("--snapshot=")))
             System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
         base.OnStartup(e);
-        new MainWindow().Show();
+        // Render a real, responsive first-run splash *before* reading/migrating settings
+        // and opening databases. No blocking disk work is performed on this frame.
+        var splashBody = new System.Windows.Controls.StackPanel { Margin = new Thickness(26) };
+        splashBody.Children.Add(new System.Windows.Controls.TextBlock
+        {
+            Text = "ZERO · 正在启动", FontSize = 20, FontWeight = FontWeights.SemiBold,
+            Foreground = System.Windows.Media.Brushes.Black
+        });
+        splashBody.Children.Add(new System.Windows.Controls.TextBlock
+        {
+            Text = "正在校验统一数据目录、加载配置和恢复运行环境…",
+            FontSize = 12.5, Foreground = System.Windows.Media.Brushes.DimGray,
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 14, 0, 17)
+        });
+        splashBody.Children.Add(new System.Windows.Controls.ProgressBar
+        {
+            IsIndeterminate = true, Height = 6, BorderThickness = new Thickness(0),
+            Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(58, 131, 224))
+        });
+        var splash = new Window
+        {
+            Title = "ZERO · 正在启动", Width = 410, Height = 172, ResizeMode = ResizeMode.NoResize,
+            WindowStyle = WindowStyle.None, AllowsTransparency = true,
+            Background = System.Windows.Media.Brushes.White, Content = splashBody,
+            WindowStartupLocation = WindowStartupLocation.CenterScreen, ShowInTaskbar = false
+        };
+        splash.Show();
+        // A previous startup migrated large databases on the UI thread, appearing frozen.
+        Dispatcher.BeginInvoke(new Action(async () =>
+        {
+            try
+            {
+                var settings = await System.Threading.Tasks.Task.Run(Services.AppSettings.Load);
+                var window = new MainWindow(settings);
+                MainWindow = window;
+                window.Show();
+                splash.Close();
+            }
+            catch (Exception ex)
+            {
+                Services.AppLog.Error("启动", ex);
+                splash.Close();
+                ZeroDialog.Show(null, new DialogSpec("启动失败", ex.Message, DialogKind.Error, "好", null));
+                Shutdown(1);
+            }
+        }), System.Windows.Threading.DispatcherPriority.Background);
     }
 
     static readonly System.Text.Json.JsonSerializerOptions JsonOut = new()

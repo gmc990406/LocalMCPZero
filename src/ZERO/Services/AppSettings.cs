@@ -10,7 +10,7 @@ public sealed class AppSettings
 {
     public string Mode { get; set; } = "restricted";          // restricted | full
     public string Workspace { get; set; } =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "ZERO-Workspace");
+        Path.Combine(StoragePaths.Root, "work", "default");
     public string Token { get; set; } = "";
     public int Port { get; set; } = 8766;
     public bool Trust { get; set; }                            // 免确认模式（仅全电脑访问有效，默认关闭）
@@ -25,17 +25,30 @@ public sealed class AppSettings
     public Dictionary<string, bool>? PermsRestricted { get; set; }
     public Dictionary<string, bool>? PermsFull { get; set; }
 
-    public static string DataDir { get; } =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZERO");
+    public static string DataDir => StoragePaths.SystemDir;
     static string FilePath => Path.Combine(DataDir, "settings.json");
 
     public static AppSettings Load()
     {
+        StoragePaths.MigrateLegacy();
         MigrateFromOldVersions();
         AppSettings s;
         try { s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath)) ?? new(); }
         catch { s = new(); }
         if (string.IsNullOrWhiteSpace(s.Token) || s.Token.Length < 24) { s.Token = NewToken(); s.Save(); }
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string oldDefault = Path.Combine(profile, "ZERO-Workspace");
+        string oldNotionWork = Path.Combine(profile, "notion-work");
+        // These two former default workspaces have been migrated under ZERO-Data.
+        // Preserve deliberately chosen project workspaces; never move user projects automatically.
+        if (string.IsNullOrWhiteSpace(s.Workspace) ||
+            string.Equals(Path.GetFullPath(s.Workspace), Path.GetFullPath(oldDefault), StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(Path.GetFullPath(s.Workspace), Path.GetFullPath(oldNotionWork), StringComparison.OrdinalIgnoreCase))
+        {
+            s.Workspace = Path.Combine(StoragePaths.Category("work"), "default");
+            Directory.CreateDirectory(s.Workspace);
+            s.Save();
+        }
         return s;
     }
 

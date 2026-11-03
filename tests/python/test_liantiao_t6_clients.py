@@ -189,6 +189,7 @@ def _wait_rows(path):
 def test_two_clients_idle_and_refresh_default():
     inst = Z.Isolated(
         "t6_clients",
+        copy_live=False,
         policy={"clients.online_minutes": "5", "clients.auto_refresh_seconds": "0"},
     ).start()
     try:

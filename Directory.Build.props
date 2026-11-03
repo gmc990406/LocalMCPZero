@@ -1,0 +1,9 @@
+<Project>
+  <!-- MCP sets ZERO_BUILD_ROOT per task; normal user builds keep their existing layout. -->
+  <PropertyGroup Condition="'$(ZERO_BUILD_ROOT)' != ''">
+    <ZeroBuildProject>$([System.Text.RegularExpressions.Regex]::Replace('$(MSBuildProjectName)', '_[^_]+_wpftmp$', ''))</ZeroBuildProject>
+    <BaseIntermediateOutputPath>$(ZERO_BUILD_ROOT)\$(ZeroBuildProject)\obj\</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(ZERO_BUILD_ROOT)\$(ZeroBuildProject)\bin\</BaseOutputPath>
+    <DefaultItemExcludes>$(DefaultItemExcludes);**\obj\**;**\bin\**;**\ZERO-Data\**</DefaultItemExcludes>
+  </PropertyGroup>
+</Project>
