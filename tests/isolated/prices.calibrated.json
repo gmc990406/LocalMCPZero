@@ -1,0 +1,20 @@
+{
+  "_comment": "Batch 0 calibration from production T-00xx .out logs (28 tasks with end event, exact least-squares fit, max residual $0.000000). Default content for opt\\prices.json; user-editable. USD per 1M tokens.",
+  "currency": "USD",
+  "unit": "per_1m_tokens",
+  "models": {
+    "grok-4.7-build": {
+      "input": 0.68,
+      "cache_read": 0.17,
+      "cache_creation": 0.68,
+      "output": 2.04
+    }
+  },
+  "notes": {
+    "input": "input_tokens exclude cache_read tokens",
+    "output": "output_tokens already include reasoning_tokens; reasoning is not billed separately",
+    "cache_creation": "UNCALIBRATED: no non-zero cache_creation in any log; defaulted to input price"
+  },
+  "calibrated_at": "2026-11-02 JST",
+  "source": "tests/isolated/usage_calibrate.py"
+}

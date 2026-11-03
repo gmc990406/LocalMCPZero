@@ -34,7 +34,16 @@
 <SolidColorBrush x:Key="Green" Color="#34C759"/>
         <SolidColorBrush x:Key="Orange" Color="#FF9F0A"/>
         <SolidColorBrush x:Key="Red" Color="#FF3B30"/>
+        <!-- 深红：白字底色（紧急停止指示），白字对比度约 5:1 -->
+        <SolidColorBrush x:Key="RedStrong" Color="#D70015"/>
         <SolidColorBrush x:Key="Gray" Color="#C7C7CC"/>
+        <!-- 文字用的橙色（白底对比度 ≥ 4.5:1）；图标仍用 Orange -->
+        <!-- 浅底色：统计胶囊 / 分段轨道 / 提示条 / 紧急停止 -->
+        <SolidColorBrush x:Key="ChipBg" Color="#F2F3F7"/>
+        <SolidColorBrush x:Key="SegmentTrack" Color="#E9E9EE"/>
+        <SolidColorBrush x:Key="InfoTintBg" Color="#EFF3FA"/>
+        <SolidColorBrush x:Key="WarnTintBg" Color="#FFF4E5"/>
+        <SolidColorBrush x:Key="DangerTintBg" Color="#FDECEC"/>
         <SolidColorBrush x:Key="LogBg" Color="#1C1C1E"/>
         <SolidColorBrush x:Key="LogText" Color="#D1D1D6"/>
 

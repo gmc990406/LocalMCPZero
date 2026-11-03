@@ -35,7 +35,7 @@
     ]
   },
   "governance": {
-    "version": 1,
+    "version": 8,
     "base": [],
     "steps": [
       {
@@ -54,6 +54,112 @@
           "CREATE TABLE IF NOT EXISTS ui_actions(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, client TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT '', tool TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', action TEXT NOT NULL DEFAULT '', ok INTEGER NOT NULL DEFAULT 1, detail TEXT NOT NULL DEFAULT '')",
           "CREATE INDEX IF NOT EXISTS ix_uiact_ts ON ui_actions(ts)",
           "CREATE TABLE IF NOT EXISTS scan_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, started REAL NOT NULL, finished REAL NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 0, trigger TEXT NOT NULL DEFAULT '', stats_json TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT '')"
+        ]
+      },
+      {
+        "v": 2,
+        "note": "视觉任务会话：visual_sessions / visual_events / visual_observations（增量新增，不改动 v1 表；回滚 = 停止使用新表，不 DROP）",
+        "sql": [
+          "CREATE TABLE IF NOT EXISTS visual_sessions(id TEXT PRIMARY KEY, mode TEXT DEFAULT '', owner_key TEXT DEFAULT '', owner_reliable INTEGER DEFAULT 0, client_display TEXT DEFAULT '', session_label TEXT DEFAULT '', task_id TEXT DEFAULT '', kind TEXT DEFAULT 'desktop_uia', goal TEXT DEFAULT '', target_json TEXT DEFAULT '{}', window_json TEXT DEFAULT '{}', state TEXT DEFAULT 'created', phase TEXT DEFAULT '', step_id TEXT DEFAULT '', last_action TEXT DEFAULT '', last_result_code TEXT DEFAULT '', last_observation_id TEXT DEFAULT '', last_success_at REAL DEFAULT 0, queued_at REAL DEFAULT 0, created_at REAL NOT NULL, started_at REAL DEFAULT 0, updated_at REAL NOT NULL, activity_at REAL DEFAULT 0, heartbeat_at REAL DEFAULT 0, heartbeat_kind TEXT DEFAULT '', disconnected_at REAL DEFAULT 0, finished_at REAL DEFAULT 0, expires_at REAL DEFAULT 0, retry_count INTEGER DEFAULT 0, recovery_strategy TEXT DEFAULT '', wait_reason TEXT DEFAULT '', op_count INTEGER DEFAULT 0, revision INTEGER DEFAULT 1, cancel_requested INTEGER DEFAULT 0, last_error_code TEXT DEFAULT '', last_error TEXT DEFAULT '', outcome TEXT DEFAULT '', summary TEXT DEFAULT '', evidence_json TEXT DEFAULT '[]', capabilities_json TEXT DEFAULT '{}', metadata_json TEXT DEFAULT '{}', trace_id TEXT DEFAULT '')",
+          "CREATE INDEX IF NOT EXISTS ix_vs_state ON visual_sessions(state, updated_at)",
+          "CREATE INDEX IF NOT EXISTS ix_vs_owner ON visual_sessions(owner_key, state)",
+          "CREATE INDEX IF NOT EXISTS ix_vs_task ON visual_sessions(task_id)",
+          "CREATE TABLE IF NOT EXISTS visual_events(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, seq INTEGER NOT NULL, ts REAL NOT NULL, event TEXT NOT NULL, from_state TEXT DEFAULT '', to_state TEXT DEFAULT '', reason TEXT DEFAULT '', trigger TEXT DEFAULT '', source TEXT DEFAULT '', actor TEXT DEFAULT '', revision INTEGER DEFAULT 0, detail_json TEXT DEFAULT '{}', trace_id TEXT DEFAULT '', UNIQUE(session_id, seq))",
+          "CREATE INDEX IF NOT EXISTS ix_ve_session ON visual_events(session_id, seq)",
+          "CREATE INDEX IF NOT EXISTS ix_ve_ts ON visual_events(ts)",
+          "CREATE TABLE IF NOT EXISTS visual_observations(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, ts REAL NOT NULL, source TEXT DEFAULT '', window_revision INTEGER DEFAULT 0, freshness TEXT DEFAULT '', capture_file TEXT, sha256 TEXT DEFAULT '', width INTEGER DEFAULT 0, height INTEGER DEFAULT 0, bytes INTEGER DEFAULT 0, confidence REAL DEFAULT 0, element_path TEXT DEFAULT '', node_count INTEGER DEFAULT 0, window_json TEXT DEFAULT '{}', detail_json TEXT DEFAULT '{}', pruned_at REAL)",
+          "CREATE INDEX IF NOT EXISTS ix_vo_session ON visual_observations(session_id, ts)",
+          "CREATE INDEX IF NOT EXISTS ix_vo_ts ON visual_observations(ts)"
+        ]
+      },
+      {
+        "v": 3,
+        "note": "联调：门禁口令、会话、任务、拒收，以及已接入客户端（只追加表；口令不存明文）",
+        "sql": [
+          "CREATE TABLE IF NOT EXISTS liantiao_passcodes(id INTEGER PRIMARY KEY AUTOINCREMENT, salt TEXT NOT NULL, hash TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL, used_at REAL, used_by TEXT, attempts INTEGER NOT NULL DEFAULT 0)",
+          "CREATE INDEX IF NOT EXISTS ix_lt_pass_open ON liantiao_passcodes(used_at, id)",
+          "CREATE TABLE IF NOT EXISTS liantiao_sessions(id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'checking', dispatcher TEXT NOT NULL DEFAULT '', executor TEXT NOT NULL DEFAULT '', dispatcher_key TEXT NOT NULL DEFAULT '', dispatcher_display TEXT NOT NULL DEFAULT '', conn_tag TEXT NOT NULL DEFAULT '', opened_at REAL, expires_at REAL, closed_at REAL, close_reason TEXT NOT NULL DEFAULT '', check_json TEXT NOT NULL DEFAULT '{}', recheck_requested INTEGER NOT NULL DEFAULT 0, extend_requested INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1)",
+          "CREATE INDEX IF NOT EXISTS ix_lt_sess_state ON liantiao_sessions(state, opened_at)",
+          "CREATE TABLE IF NOT EXISTS liantiao_tasks(id TEXT PRIMARY KEY, session_id TEXT NOT NULL DEFAULT '', gov_task_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL DEFAULT '', workdir TEXT NOT NULL DEFAULT '', acceptance TEXT NOT NULL DEFAULT '', worktree TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'queued', is_selfcheck INTEGER NOT NULL DEFAULT 0, dispatcher_key TEXT NOT NULL DEFAULT '', executor TEXT NOT NULL DEFAULT '', pid INTEGER, exit_code INTEGER, duration_sec REAL, cost_usd REAL, report TEXT NOT NULL DEFAULT '', changed_files_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT '', output_path TEXT NOT NULL DEFAULT '', progress_json TEXT NOT NULL DEFAULT '[]', created_at REAL NOT NULL, started_at REAL, finished_at REAL, revision INTEGER NOT NULL DEFAULT 1)",
+          "CREATE INDEX IF NOT EXISTS ix_lt_task_sess ON liantiao_tasks(session_id, state)",
+          "CREATE INDEX IF NOT EXISTS ix_lt_task_created ON liantiao_tasks(created_at)",
+          "CREATE TABLE IF NOT EXISTS liantiao_rejections(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, source TEXT NOT NULL DEFAULT '', conn_tag TEXT NOT NULL DEFAULT '', action TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '')",
+          "CREATE INDEX IF NOT EXISTS ix_lt_rej_ts ON liantiao_rejections(ts)",
+          "CREATE TABLE IF NOT EXISTS mcp_clients(key TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', access TEXT NOT NULL DEFAULT '', first_seen REAL NOT NULL, last_seen REAL NOT NULL, calls INTEGER NOT NULL DEFAULT 0, last_state TEXT NOT NULL DEFAULT '')",
+          "CREATE INDEX IF NOT EXISTS ix_mcp_cli_seen ON mcp_clients(last_seen)",
+          "CREATE TABLE IF NOT EXISTS mcp_client_calls(id INTEGER PRIMARY KEY AUTOINCREMENT, client_key TEXT NOT NULL, ts REAL NOT NULL, tool TEXT NOT NULL DEFAULT '')",
+          "CREATE INDEX IF NOT EXISTS ix_mcp_call_cli ON mcp_client_calls(client_key, ts)"
+        ]
+      },
+      {
+        "v": 4,
+        "note": "联调 v3：协调码绑定会话（口令表加 session_id，不存明文）、参与方与探测、执行方代理、任务失败原因。不改 v3 已有列定义。",
+        "sql": [
+          "ALTER TABLE liantiao_passcodes ADD COLUMN session_id TEXT NOT NULL DEFAULT ''",
+          "CREATE INDEX IF NOT EXISTS ix_lt_pass_sess ON liantiao_passcodes(session_id, used_at)",
+          "ALTER TABLE liantiao_tasks ADD COLUMN fail_reason TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN fail_fix TEXT NOT NULL DEFAULT ''",
+          "CREATE TABLE IF NOT EXISTS liantiao_parties(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, dispatcher_key TEXT NOT NULL DEFAULT '', dispatcher_name TEXT NOT NULL DEFAULT '', dispatcher_version TEXT NOT NULL DEFAULT '', dispatcher_display TEXT NOT NULL DEFAULT '', conn_tag TEXT NOT NULL DEFAULT '', callback_url TEXT NOT NULL DEFAULT '', probe TEXT NOT NULL DEFAULT 'pending', nonce_salt TEXT NOT NULL DEFAULT '', nonce_hash TEXT NOT NULL DEFAULT '', probe_deadline REAL, released INTEGER NOT NULL DEFAULT 0, confirm_requested INTEGER NOT NULL DEFAULT 0, reject_requested INTEGER NOT NULL DEFAULT 0, decision TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL, UNIQUE(session_id, dispatcher_key))",
+          "CREATE INDEX IF NOT EXISTS ix_lt_party_sess ON liantiao_parties(session_id, released)",
+          "CREATE TABLE IF NOT EXISTS liantiao_executors(name TEXT PRIMARY KEY, proxy_mode TEXT NOT NULL DEFAULT 'system', proxy_url TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0)"
+        ]
+      },
+      {
+        "v": 5,
+        "note": "联调事件：验收状态与验收记录、MCP Events 订阅与投递队列、Grok Automation Webhook（密钥只在本机库，不进仓库）。只追加，不改旧列。",
+        "sql": [
+          "ALTER TABLE liantiao_tasks ADD COLUMN acceptance_status TEXT NOT NULL DEFAULT 'PENDING'",
+          "CREATE TABLE IF NOT EXISTS task_reviews(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', reviewer TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', reviewed_at REAL NOT NULL)",
+          "CREATE INDEX IF NOT EXISTS ix_task_reviews_task ON task_reviews(task_id, reviewed_at)",
+          "CREATE TABLE IF NOT EXISTS mcp_event_subscriptions(id TEXT PRIMARY KEY, principal TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '', event_name TEXT NOT NULL, filters_json TEXT NOT NULL DEFAULT '{}', callback_url TEXT NOT NULL, secret TEXT NOT NULL, secret_prev TEXT NOT NULL DEFAULT '', secret_prev_until REAL NOT NULL DEFAULT 0, refresh_before REAL NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'active', created_at REAL NOT NULL, updated_at REAL NOT NULL)",
+          "CREATE INDEX IF NOT EXISTS ix_mcp_sub_state ON mcp_event_subscriptions(state, event_name)",
+          "CREATE TABLE IF NOT EXISTS mcp_event_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, subscription_id TEXT NOT NULL DEFAULT '', channel TEXT NOT NULL DEFAULT 'mcp', session_id TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '', event_name TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, delivery_state TEXT NOT NULL DEFAULT 'pending', next_retry_at REAL NOT NULL DEFAULT 0, last_status INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL, UNIQUE(event_id, subscription_id, channel))",
+          "CREATE INDEX IF NOT EXISTS ix_mcp_out_due ON mcp_event_outbox(delivery_state, next_retry_at)",
+          "CREATE TABLE IF NOT EXISTS liantiao_webhook(id INTEGER PRIMARY KEY CHECK (id=1), url TEXT NOT NULL DEFAULT '', secret TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0)"
+        ]
+      },
+      {
+        "v": 6,
+        "note": "联调长任务与计划：时限、心跳、会话到期后可继续、子任务依赖、结果凭证、计划表、MCP 自检记录。只追加。idempotency_key 不建唯一索引（空字符串不能当唯一键）。",
+        "sql": [
+          "ALTER TABLE liantiao_tasks ADD COLUMN max_runtime_sec INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN last_heartbeat_at REAL NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN last_progress_at REAL NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN result_deadline REAL NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN continue_after_session INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN plan_id TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN depends_json TEXT NOT NULL DEFAULT '[]'",
+          "ALTER TABLE liantiao_tasks ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN report_code TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN submit_nonce TEXT NOT NULL DEFAULT ''",
+          "CREATE TABLE IF NOT EXISTS liantiao_plans(id TEXT PRIMARY KEY, session_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', request TEXT NOT NULL DEFAULT '', acceptance TEXT NOT NULL DEFAULT '', work_root TEXT NOT NULL DEFAULT '', agents_json TEXT NOT NULL DEFAULT '[]', caps_json TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'PLANNED', created_at REAL NOT NULL, updated_at REAL NOT NULL)",
+          "CREATE INDEX IF NOT EXISTS ix_lt_plan_sess ON liantiao_plans(session_id, state)",
+          "CREATE TABLE IF NOT EXISTS liantiao_mcp_health(id INTEGER PRIMARY KEY CHECK (id=1), state TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', checked_at REAL NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL DEFAULT '')"
+        ]
+      },
+      {
+        "v": 7,
+        "note": "联调计划级 Grok 会话恢复和运行 Token 记录（仅新增列，保留现有任务）。",
+        "sql": [
+          "ALTER TABLE liantiao_tasks ADD COLUMN context_mode TEXT NOT NULL DEFAULT 'NEW'",
+          "ALTER TABLE liantiao_tasks ADD COLUMN context_from_task TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN context_effective TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN resume_from_task TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN grok_session_id TEXT NOT NULL DEFAULT ''",
+          "ALTER TABLE liantiao_tasks ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN total_tokens INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE liantiao_tasks ADD COLUMN model_calls INTEGER NOT NULL DEFAULT 0",
+          "CREATE INDEX IF NOT EXISTS ix_lt_task_plan_state ON liantiao_tasks(plan_id, state)"
+        ]
+      },
+      {
+        "v": 8,
+        "note": "联调网页 AI 按任务动态选择 Grok 内置工具，保留旧任务。",
+        "sql": [
+          "ALTER TABLE liantiao_tasks ADD COLUMN tools_json TEXT NOT NULL DEFAULT '[]'"
         ]
       }
     ]
@@ -87,10 +193,46 @@
     "ui.lock_seconds": "60",
     "browser.allow": "localhost,127.0.0.1,[::1]",
     "browser.headless": "1",
+    "browser.auto_recovery": "1",
+    "mcp.health_recovery": "1",
     "hint.minutes": "30",
     "ui.observe_mode.full": "all",
     "ui.observe_mode.restricted": "selected",
     "ui.allowed_processes.full": "",
-    "ui.allowed_processes.restricted": ""
+    "ui.allowed_processes.restricted": "",
+    "visual_sessions.enabled": "1",
+    "visual.ui_panel": "1",
+    "visual.ui.list_limit": "500",
+    "visual.freshness.active_seconds": "30",
+    "visual.freshness.idle_seconds": "120",
+    "visual.heartbeat_min_seconds": "5",
+    "visual.max_retries": "3",
+    "visual.retention.abandoned_hours": "24",
+    "visual.retention.screenshot_days": "7",
+    "visual.retention.screenshot_max_mb": "1024",
+    "task.expiry_grace_minutes": "30",
+    "task.expiry_sweep_seconds": "30",
+    "visual.foreground_changed_policy": "report",
+    "pool.caps": "",
+    "pool.queue_per_session": "8",
+    "pool.queue_total": "120",
+    "pool.wait_seconds": "20",
+    "liantiao.enabled": "0",
+    "liantiao.dispatcher": "grok_bot",
+    "liantiao.executor": "grok_build",
+    "liantiao.max_parallel": "2",
+    "liantiao.session_minutes": "120",
+    "liantiao.passcode_minutes": "10",
+    "liantiao.workroot": "",
+    "liantiao.grok_exe": "C:\\Users\\Administrator\\.grok\\bin\\grok.exe",
+    "liantiao.proxy": "",
+    "liantiao.max_tasks": "50",
+    "liantiao.event_ttl_seconds": "3600",
+    "liantiao.event_attempts": "5",
+    "clients.online_minutes": "5",
+    "clients.auto_refresh_seconds": "0",
+    "liantiao.context_default": "AUTO",
+    "liantiao.context_watch": "1",
+    "liantiao.context_token_warning": "250000"
   }
 }

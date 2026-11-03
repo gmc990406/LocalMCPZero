@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ZERO · 联调（原型）</title>
+<style>
+:root{
+  --WindowBg:#F5F5F7;--CardBg:#FFFFFF;--CardBorder:#E5E5EA;--FieldBg:#F2F2F5;
+  --TextPrimary:#1D1D1F;--TextSecondary:#6E6E73;--TextTertiary:#A1A1A6;--Accent:#007AFF;
+  --Green:#34C759;--Orange:#FF9F0A;--Red:#FF3B30;--RedStrong:#D70015;--Gray:#C7C7CC;
+  --ChipBg:#F2F3F7;--SegmentTrack:#E9E9EE;--InfoTintBg:#EFF3FA;--WarnTintBg:#FFF4E5;--DangerTintBg:#FDECEC;
+  --LogBg:#1C1C1E;--LogText:#D1D1D6;
+  --knob:0 1px 4px rgba(0,0,0,.22);--card:0 2px 20px rgba(0,0,0,.06);
+  --ui:"Segoe UI","Microsoft YaHei UI","Noto Sans CJK SC","PingFang SC",sans-serif;
+  --mono:"Cascadia Mono",Consolas,"Noto Sans Mono CJK SC",monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#d9d9de;font-family:var(--ui);color:var(--TextPrimary);font-size:13px}
+.proto{position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:50;background:#FF9F0A;color:#fff;font-size:11.5px;font-weight:600;padding:2px 12px;border-radius:0 0 8px 8px;letter-spacing:.5px}
+.shell{position:absolute;inset:0;margin:8px;border-radius:12px;background:var(--WindowBg);border:.8px solid rgba(0,0,0,.2);box-shadow:0 4px 24px rgba(0,0,0,.28);display:flex;flex-direction:column;overflow:hidden}
+.titlebar{height:46px;flex:none;background:#EFEFF2;border-bottom:1px solid #E0E0E5;display:flex;align-items:center;position:relative}
+.lights{display:flex;gap:8px;margin-left:16px}.lights i{width:12px;height:12px;border-radius:50%;border:.6px solid rgba(0,0,0,.12)}
+.ttl{position:absolute;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;font-weight:600;color:#3A3A3C}
+.logo{width:16px;height:16px}
+.body{flex:1;display:flex;min-height:0}
+.sidebar{width:220px;flex:none;background:#EBEBF0;border-right:1px solid var(--CardBorder);padding:14px 12px 16px;display:flex;flex-direction:column}
+.nav{display:flex;align-items:center;padding:10px 12px;border-radius:8px;margin-bottom:4px;font-size:13.5px;cursor:pointer;user-select:none}
+.nav:hover{background:rgba(0,0,0,.08)}
+.nav.on{background:#fff;box-shadow:var(--knob);font-weight:600}
+.nav svg{width:18px;height:18px;margin-right:10px;stroke:var(--TextPrimary);fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.nav.on svg{stroke:var(--Accent)}
+.nav .new{margin-left:auto;font-size:10px;color:#fff;background:var(--Accent);padding:1px 5px;font-weight:600}
+.nav .badge{margin-left:auto;font-size:10px;color:#fff;background:var(--Orange);padding:1px 5px;font-weight:600}
+.sb-foot{margin-top:auto}
+.estop{display:flex;align-items:center;gap:8px;background:var(--ChipBg);border-radius:8px;padding:7px 10px;font-size:11.5px;color:var(--TextSecondary)}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--Green);flex:none}
+.sb-foot .tip{font-size:11px;color:var(--TextTertiary);margin-top:8px}
+.content{flex:1;min-width:0;padding:20px 24px;overflow:auto;display:flex;flex-direction:column}
+.pagehead{display:flex;align-items:center;gap:14px;margin-bottom:14px}
+.pagehead h1{font-size:18px;margin:0;font-weight:600}
+.sub{color:var(--TextSecondary);font-size:12.5px}
+.seg{display:inline-flex;background:var(--SegmentTrack);border-radius:8px}
+.seg b{font-weight:400;padding:5px 16px;margin:2px;border-radius:6px;cursor:pointer;font-size:12.5px}
+.seg b.on{background:#fff;box-shadow:var(--knob);font-weight:600}
+.spacer{flex:1}
+.card{background:var(--CardBg);border:1px solid var(--CardBorder);border-radius:12px;padding:16px 18px;box-shadow:var(--card)}
+.cap{font-size:11.5px;font-weight:600;color:var(--TextSecondary);margin-bottom:10px;display:flex;align-items:center;gap:8px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.row{display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid #F0F0F3}
+.row:last-child{border-bottom:none}
+.row .lbl{width:96px;color:var(--TextSecondary);font-size:12.5px;flex:none}
+.select{position:relative;background:var(--FieldBg);border-radius:7px;height:32px;padding:0 30px 0 10px;display:flex;align-items:center;min-width:200px;font-size:13px}
+select{appearance:none;background:var(--FieldBg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%236E6E73' fill='none' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 10px center;border:1px solid transparent;border-radius:7px;height:32px;padding:0 30px 0 10px;min-width:210px;font:13px var(--ui);color:var(--TextPrimary)}
+select:focus{outline:none;border-color:var(--Accent);background-color:#fff}
+.stepper{display:inline-flex;align-items:center;background:var(--FieldBg);border-radius:7px;height:32px}
+.stepper button{border:none;background:transparent;width:30px;height:32px;cursor:pointer;font-size:15px;color:var(--TextSecondary)}
+.stepper span{min-width:64px;text-align:center;font-family:var(--mono);font-size:12.5px}
+.hint{font-size:11.5px;color:var(--TextTertiary)}
+.switch{width:38px;height:22px;border-radius:11px;background:#D1D1D6;position:relative;cursor:pointer;flex:none;transition:.15s}
+.switch::after{content:"";position:absolute;width:18px;height:18px;border-radius:50%;background:#fff;top:2px;left:2px;box-shadow:var(--knob);transition:.15s}
+.switch.on{background:var(--Red)}.switch.on::after{left:18px}
+.btn{border:1px solid #D1D1D6;background:#fff;border-radius:6px;padding:5px 12px;font:12.5px var(--ui);cursor:pointer;color:var(--TextPrimary)}
+.btn:hover{background:#F2F2F7}
+.btn.primary{background:var(--Accent);color:#fff;border:none;border-radius:8px;padding:7px 18px;font-weight:600;font-size:13px}
+.btn.primary:hover{opacity:.88}
+.btn.danger{background:var(--Red);color:#fff;border:none;border-radius:8px;padding:7px 16px;font-weight:600}
+.btn.estopbtn{background:var(--RedStrong);color:#fff;border:none;border-radius:8px;padding:7px 16px;font-weight:600}
+.code{display:flex;gap:8px;margin:6px 0 8px}
+.code span{width:40px;height:50px;background:var(--FieldBg);border-radius:8px;display:flex;align-items:center;justify-content:center;font:600 26px var(--mono);letter-spacing:0}
+.tint{border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.7}
+.tint.info{background:var(--InfoTintBg);color:#2b4a7a}
+.tint.warn{background:var(--WarnTintBg);color:#8a5300}
+.tint.danger{background:var(--DangerTintBg);color:#9b1c14}
+.tint ul{margin:4px 0 0;padding-left:18px}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;padding:2px 8px;border-radius:10px;background:var(--ChipBg);color:var(--TextSecondary);white-space:nowrap}
+.chip.q{background:#EEEEF2;color:#6E6E73}
+.chip.run{background:#E6F0FF;color:#0060DF}
+.chip.ok{background:#E7F7EC;color:#1E8E3E}
+.chip.fail{background:var(--DangerTintBg);color:#C4170C}
+.chip.int{background:var(--WarnTintBg);color:#A35A00}
+.chip.self{background:#EDEDF0;color:#8E8E93}
+.chip.on{background:#E7F7EC;color:#1E8E3E}
+.mono{font-family:var(--mono)}
+.prog{height:6px;background:var(--SegmentTrack);border-radius:3px;overflow:hidden;margin-top:6px}
+.prog i{display:block;height:100%;background:var(--Accent);border-radius:3px}
+.kv{display:grid;grid-template-columns:84px 1fr;row-gap:8px;font-size:12.5px}
+.kv .k{color:var(--TextSecondary)}
+.check{display:flex;gap:10px;padding:10px 0;border-bottom:1px solid #F0F0F3;align-items:flex-start}
+.check:last-of-type{border-bottom:none}
+.ic{width:18px;height:18px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;color:#fff;font-size:11px;font-weight:700;margin-top:1px}
+.ic.ok{background:var(--Green)}.ic.fail{background:var(--Red)}.ic.wait{background:var(--Gray)}
+.check .t{font-weight:600;font-size:12.5px}
+.check .d{font-size:11.5px;color:var(--TextSecondary);margin-top:2px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{text-align:left;font-size:11.5px;color:var(--TextSecondary);font-weight:600;padding:6px 8px;white-space:nowrap;border-bottom:1px solid var(--CardBorder)}
+td{padding:8px 8px;white-space:nowrap;border-bottom:1px solid #F0F0F3;vertical-align:middle}
+tr.task{cursor:pointer}
+tr.task:hover td{background:#F2F2F5}
+tr.task.sel td{background:#E6F0FF}
+tr.task.selfchk td{color:var(--TextTertiary)}
+.board{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:16px;flex:1;min-height:0}
+.detail{overflow:auto}
+.sec{margin-bottom:14px}
+.sec h3{font-size:12.5px;margin:0 0 8px;display:flex;align-items:center;gap:6px}
+.sec h3 em{font-style:normal;width:18px;height:18px;border-radius:5px;background:var(--InfoTintBg);color:var(--Accent);font-size:11px;display:inline-flex;align-items:center;justify-content:center}
+.box{background:var(--FieldBg);border-radius:7px;padding:8px 10px;font-size:12px;line-height:1.65}
+.box.mono{font-family:var(--mono);font-size:11.5px;white-space:pre-wrap}
+.tl{position:relative;margin-left:6px;padding-left:16px;border-left:2px solid var(--SegmentTrack)}
+.tl div{position:relative;font-size:12px;padding:3px 0}
+.tl div::before{content:"";position:absolute;left:-22px;top:8px;width:10px;height:10px;border-radius:50%;background:var(--Gray);border:2px solid #fff}
+.tl div.done::before{background:var(--Green)}.tl div.now::before{background:var(--Accent);box-shadow:0 0 0 3px rgba(0,122,255,.2)}
+.tl div.bad::before{background:var(--Red)}
+.tl time{font-family:var(--mono);color:var(--TextTertiary);font-size:11px;margin-right:8px}
+.log{background:var(--LogBg);color:var(--LogText);font:11.5px/1.6 var(--mono);border-radius:8px;padding:8px 10px;height:118px;overflow:auto;margin-top:8px}
+.log .g{color:#7EE787}.log .y{color:#F2CC60}.log .r{color:#FF7B72}.log .m{color:#8E8E93}
+.files div{font-family:var(--mono);font-size:11.5px;padding:2px 0}
+.files .a{color:#1E8E3E}.files .mo{color:#A35A00}
+.stats{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.rej td{font-size:12px}
+td.wrap{white-space:normal}
+.flow{font-size:11.5px}
+.empty{color:var(--TextTertiary);text-align:center;padding:40px 0}
+.hidden{display:none!important}
+.hist div{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #F0F0F3;font-size:12.5px}
+.hist div:last-child{border-bottom:none}
+.off-mask{opacity:.5;pointer-events:none}
+</style>
+</head>
+<body>
+<div class="proto">原型 · 示例数据</div>
+<div class="shell">
+  <div class="titlebar">
+    <div class="lights"><i style="background:#FF5F57"></i><i style="background:#FEBC2E"></i><i style="background:#28C840"></i></div>
+    <div class="ttl"><svg class="logo" viewBox="0 0 44 44"><path d="M16,15 L29,15 L15,29 L28,29" stroke="#34C759" stroke-width="3.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12.6" cy="15" r="2.6" fill="#34C759"/><circle cx="31.4" cy="29" r="2.6" fill="#34C759"/></svg>ZERO</div>
+  </div>
+  <div class="body">
+    <aside class="sidebar">
+      <div class="nav"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>总览</div>
+      <div class="nav"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg>权限</div>
+      <div class="nav on"><svg viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="17" r="2.5"/><path d="M8.5 7H14a3 3 0 013 3v4.5"/><path d="M15.5 17H10a3 3 0 01-3-3V9.5"/></svg>联调<span class="new">新</span></div>
+      <div class="nav"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3 3 7 3s7-1.3 7-3V6"/><path d="M5 12v6c0 1.7 3 3 7 3s7-1.3 7-3v-6"/></svg>记忆库</div>
+      <div class="nav"><svg viewBox="0 0 24 24"><path d="M4 20h16"/><path d="M6 20V10M10 20V10M14 20V10M18 20V10"/><path d="M3 10l9-6 9 6z"/></svg>治理中心</div>
+      <div class="nav"><svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>视觉工作台</div>
+      <div class="nav"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>历史记录</div>
+      <div class="sb-foot">
+        <div class="estop"><span class="dot"></span>视觉操作正常</div>
+        <div class="estop" style="margin-top:6px" id="sbLt"><span class="dot" style="background:var(--Accent)"></span><span id="sbLtText">联调会话进行中 · 剩余 1:24</span></div>
+        <div class="tip">关闭将隐藏到托盘</div>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="pagehead">
+        <h1>联调</h1>
+        <div class="seg" id="tabs"><b data-tab="settings" class="on">设置</b><b data-tab="session">会话</b><b data-tab="board">任务看板</b></div>
+        <div class="spacer"></div>
+        <span class="chip on" id="headState">● 联调已开启 · LT-20261029-01</span>
+      </div>
+
+      <!-- ================= 设置 ================= -->
+      <section id="tab-settings">
+        <div class="card" style="margin-bottom:16px;display:flex;align-items:center;gap:14px">
+          <div class="switch on" id="masterSw"></div>
+          <div>
+            <div style="font-weight:600;font-size:14px">联调总开关</div>
+            <div class="sub" id="masterSub">已开启：网页端 AI 说出正确门禁口令并通过自检后，才会建立联调会话</div>
+          </div>
+          <div class="spacer"></div>
+          <span class="hint">关闭后所有联调工具一律拒绝调用，进行中的会话立即中断</span>
+        </div>
+        <div class="grid2" id="settingsBody">
+          <div style="display:flex;flex-direction:column;gap:16px">
+            <div class="card">
+              <div class="cap">参与方</div>
+              <div class="row"><span class="lbl">派单方</span><select><option>Grok Bot（网页端）</option></select><span class="hint">发布任务、汇总结果</span></div>
+              <div class="row"><span class="lbl">执行方</span><select><option>Grok Build（本地 agent）</option></select><span class="hint">执行任务、交回结果</span></div>
+              <div class="tint info" style="margin-top:8px;background:#F4F4F6;color:var(--TextSecondary)">以后的选项会出现在这里：本地 agent 互相派单 / 互相交回、其他网页 AI（ChatGPT、Notion、国内 AI 等）。第一版只开放 Grok Bot → Grok Build。</div>
+            </div>
+            <div class="card">
+              <div class="cap">运行参数</div>
+              <div class="row"><span class="lbl">并行上限</span><div class="stepper"><button data-step="par:-1">−</button><span id="par">2 个</span><button data-step="par:1">+</button></div><span class="hint">同时运行的 Grok Build 任务数，每个任务独立 worktree</span></div>
+              <div class="row"><span class="lbl">会话时长</span><div class="stepper"><button data-step="dur:-1">−</button><span id="dur">2 小时</span><button data-step="dur:1">+</button></div><span class="hint">到期自动关闭，需重新过门禁</span></div>
+              <div class="row"><span class="lbl">工作根目录</span><div class="select mono" style="font-size:12px;min-width:0;flex:1">C:\Users\Administrator\Desktop\test\LocalMCP</div><button class="btn">选择…</button></div>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:16px">
+            <div class="card">
+              <div class="cap">一次性门禁口令<span class="spacer"></span><span class="chip" id="codeLeftChip">剩余 <span class="mono" id="codeLeft">09:42</span></span></div>
+              <div style="display:flex;align-items:center;gap:16px">
+                <div class="code" id="code"></div>
+                <div class="spacer"></div>
+                <button class="btn" id="regen">重新生成</button>
+              </div>
+              <div class="prog"><i id="codeBar" style="width:97%"></i></div>
+              <div class="tint warn" style="margin-top:10px">把口令告诉网页端 AI 才能开启联调，用一次即作废。口令 10 分钟内有效，过期自动更换。</div>
+            </div>
+            <div class="card">
+              <div class="cap">注意事项</div>
+              <div class="tint info" style="background:#F7F7F9;color:var(--TextPrimary)">
+                <ul style="margin:0">
+                  <li>本地必须已登录 Grok Build（在终端运行过 <span class="mono">grok</span> 并完成登录）</li>
+                  <li>代理 <span class="mono">127.0.0.1:7890</span> 必须可用，否则 Grok Build 无法联网</li>
+                  <li>ZERO 的 MCP 服务与 Cloudflare 隧道必须在线；隧道地址变更后需在网页端重新连接</li>
+                  <li>每次开启联调都会先跑自检，五项全部通过才放行</li>
+                  <li>紧急停止始终生效：触发后立即中断所有联调任务</li>
+                  <li>会话到期自动关闭，未完成的任务标记为「中断」，不会自动续跑</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= 会话 ================= -->
+      <section id="tab-session" class="hidden">
+        <div class="grid2">
+          <div style="display:flex;flex-direction:column;gap:16px">
+            <div class="card" id="sessCard">
+              <div class="cap">当前会话<span class="spacer"></span><span class="chip on" id="sessChip">● 进行中</span></div>
+              <div style="font:600 20px var(--mono);margin-bottom:12px">LT-20261029-01</div>
+              <div class="kv">
+                <span class="k">派单方</span><span>Grok Bot <span class="hint">（连接 #c7f2 · 已绑定）</span></span>
+                <span class="k">执行方</span><span>Grok Build 1.0.70</span>
+                <span class="k">开启时间</span><span class="mono">2026-10-29 11:20:14</span>
+                <span class="k">任务</span><span>5 个（1 执行中 · 1 排队 · 2 完成 · 1 失败）</span>
+                <span class="k">剩余时长</span><span><span class="mono" id="sessLeft">1:24:36</span> / 2:00:00</span>
+              </div>
+              <div class="prog"><i id="sessBar" style="width:70%"></i></div>
+              <div style="display:flex;gap:10px;margin-top:14px">
+                <button class="btn danger" id="closeSess">关闭会话</button>
+                <button class="btn estopbtn" id="estop">■ 紧急停止</button>
+                <span class="spacer"></span>
+                <button class="btn">延长 30 分钟</button>
+              </div>
+            </div>
+            <div class="card">
+              <div class="cap">历史会话</div>
+              <div class="hist">
+                <div><span class="mono">LT-20261028-03</span><span class="chip">已关闭</span><span class="sub">手动关闭 · 3 个任务</span><span class="spacer"></span><span class="hint mono">10-28 22:05</span></div>
+                <div><span class="mono">LT-20261028-02</span><span class="chip int">已过期</span><span class="sub">2 小时到期 · 1 个中断</span><span class="spacer"></span><span class="hint mono">10-28 19:40</span></div>
+                <div><span class="mono">LT-20261028-01</span><span class="chip fail">自检未通过</span><span class="sub">代理不通，未放行</span><span class="spacer"></span><span class="hint mono">10-28 16:12</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="cap">放行前自检<span class="spacer"></span><span class="seg" style="transform:scale(.9)"><b class="on" data-demo="ok">演示：全部通过</b><b data-demo="fail">演示：有失败</b></span></div>
+            <div id="checks"></div>
+            <div style="display:flex;align-items:center;gap:10px;margin-top:12px">
+              <span class="hint" id="checkMeta">上次自检 11:20:14 · 用时 34 秒 · 花费 $0.01</span>
+              <span class="spacer"></span>
+              <button class="btn primary" id="recheck">重新自检</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= 任务看板 ================= -->
+      <section id="tab-board" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0">
+        <div class="board">
+          <div style="display:flex;flex-direction:column;gap:16px;min-height:0">
+            <div class="card" style="padding:12px 8px 6px">
+              <div class="cap" style="padding:0 10px">会话 LT-20261029-01 的任务<span class="spacer"></span><span class="hint">点击任务查看详情</span></div>
+              <table>
+                <thead><tr><th>任务</th><th>状态</th><th title="Grok Bot → Grok Build">派单方 → 执行方</th><th>用时</th><th>花费</th></tr></thead>
+                <tbody id="tasks"></tbody>
+              </table>
+            </div>
+            <div class="card" style="padding:12px 8px 6px">
+              <div class="cap" style="padding:0 10px">拒收与越权<span class="chip fail">3</span></div>
+              <table class="rej">
+                <thead><tr><th>时间</th><th>来源</th><th>动作</th><th>原因</th></tr></thead>
+                <tbody>
+                  <tr><td class="mono">11:52:07</td><td>Grok Build · T-0004</td><td>交回结果</td><td><span class="chip fail">会话编号不匹配</span> <br><span class="hint">带的是 LT-20261028-02</span></td></tr>
+                  <tr><td class="mono">11:31:40</td><td class="wrap">未知连接 #9a1e</td><td>开启联调</td><td><span class="chip fail">门禁口令错误</span> <span class="hint">已累计 2 次</span></td></tr>
+                  <tr><td class="mono">11:28:03</td><td>ChatGPT 连接 #41bd</td><td>取结果 T-0002</td><td><span class="chip fail">非本会话派单方取结果</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card detail" id="detail"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<script>
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+// tabs
+function showTab(t){$$('#tabs b').forEach(b=>b.classList.toggle('on',b.dataset.tab===t));
+  ['settings','session','board'].forEach(x=>$('#tab-'+x).classList.toggle('hidden',x!==t));}
+$$('#tabs b').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
+// master switch
+$('#masterSw').onclick=function(){const on=this.classList.toggle('on');
+  $('#settingsBody').classList.toggle('off-mask',!on);
+  $('#masterSub').textContent=on?'已开启：网页端 AI 说出正确门禁口令并通过自检后，才会建立联调会话':'已关闭：所有联调工具一律拒绝调用';
+  $('#headState').className='chip '+(on?'on':''); $('#headState').textContent=on?'● 联调已开启 · LT-20261029-01':'○ 联调已关闭';
+  $('#sbLtText').textContent=on?'联调会话进行中 · 剩余 1:24':'联调已关闭';};
+// steppers
+const P={par:2,dur:2};
+$$('[data-step]').forEach(b=>b.onclick=()=>{const[k,d]=b.dataset.step.split(':');
+  P[k]=Math.max(1,Math.min(k==='par'?4:8,P[k]+ +d)); $('#par').textContent=P.par+' 个'; $('#dur').textContent=P.dur+' 小时';});
+// one-time code
+let codeLeft=582;
+function genCode(){const c=String(Math.floor(100000+Math.random()*900000));$('#code').innerHTML=[...c].map(x=>`<span>${x}</span>`).join('');}
+$('#code').innerHTML=[...'482915'].map(x=>`<span>${x}</span>`).join('');
+$('#regen').onclick=()=>{genCode();codeLeft=600;tick();};
+function fmt(s){return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');}
+let sess=5076;
+function tick(){$('#codeLeft').textContent=fmt(codeLeft);$('#codeBar').style.width=(codeLeft/6)+'%';
+  const h=Math.floor(sess/3600),m=Math.floor(sess%3600/60),s=sess%60;
+  $('#sessLeft').textContent=`${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;$('#sessBar').style.width=(sess/72)+'%';}
+setInterval(()=>{codeLeft=codeLeft>0?codeLeft-1:600;if(codeLeft===600)genCode();if(sess>0)sess--;tick();},1000);tick();
+// session buttons
+function endSession(label,cls){$('#sessChip').className='chip '+cls;$('#sessChip').textContent=label;$('#sessCard').style.opacity=.6;
+  $('#headState').className='chip';$('#headState').textContent='○ 无进行中的会话';$('#sbLtText').textContent='联调无会话';}
+$('#closeSess').onclick=()=>{if(confirm('关闭会话 LT-20261029-01？未完成的任务将标记为「中断」。'))endSession('已关闭','');};
+$('#estop').onclick=()=>endSession('已紧急停止','fail');
+// self-check
+const CK=[
+ ['找到 Grok Build','C:\\Users\\Administrator\\.grok\\bin\\grok.exe · 版本 1.0.70'],
+ ['本地 agent 已登录','grok whoami 返回已登录账号'],
+ ['代理 7890 连通','127.0.0.1:7890 → api.x.ai 握手 312 ms'],
+ ['最小任务执行并写回','自检任务 T-0000 用时 21 秒，结果已写回 ZERO'],
+ ['网页端可取回结果','派单方 Grok Bot 取回 T-0000 结果，会话编号一致']];
+function renderChecks(mode){$('#checks').innerHTML=CK.map((c,i)=>{
+  let st='ok',d=c[1];
+  if(mode==='fail'&&i===2){st='fail';d='连接 127.0.0.1:7890 被拒绝。修复：打开 Clash Verge，确认「系统代理」已开启且端口为 7890，然后点「重新自检」。';}
+  if(mode==='fail'&&i>2){st='wait';d='前一项未通过，已跳过';}
+  const ico=st==='ok'?'✓':st==='fail'?'✕':'–';
+  return `<div class="check"><span class="ic ${st}">${ico}</span><div><div class="t">${'①②③④⑤'[i]} ${c[0]}</div><div class="d" ${st==='fail'?'style="color:#C4170C"':''}>${d}</div></div></div>`}).join('')+
+  (mode==='fail'?'<div class="tint danger" style="margin-top:6px">自检未通过，联调未放行。网页端 AI 会收到：「联调未开启：代理 7890 不通」。</div>':'<div class="tint info" style="margin-top:6px;background:#E7F7EC;color:#1E6B34">五项全部通过，已放行。会话 LT-20261029-01 已建立并绑定派单方 Grok Bot。</div>');}
+$$('[data-demo]').forEach(b=>b.onclick=()=>{$$('[data-demo]').forEach(x=>x.classList.toggle('on',x===b));renderChecks(b.dataset.demo);});
+renderChecks('ok');
+$('#recheck').onclick=()=>{$('#checks').innerHTML=CK.map((c,i)=>`<div class="check"><span class="ic wait">…</span><div><div class="t">${'①②③④⑤'[i]} ${c[0]}</div><div class="d">检查中…</div></div></div>`).join('');
+  setTimeout(()=>{renderChecks($('[data-demo].on').dataset.demo);$('#checkMeta').textContent='上次自检 刚刚 · 用时 31 秒 · 花费 $0.01';},1200);};
+// tasks
+const ST={q:'排队',run:'执行中',ok:'完成',fail:'失败',int:'中断'};
+const T=[
+ {id:'T-0000',name:'自检：最小任务写回',st:'ok',self:1,time:'21 秒',cost:'$0.004',
+  ask:'写入一行 "ok" 到报告文件并调用 task_done。',dir:'%TEMP%\\zlt\\selfcheck',acc:'报告文件存在且内容为 ok',
+  tl:[['11:19:52','done','派发自检任务'],['11:20:05','done','task_update: 已写入报告'],['11:20:13','done','task_done: STATUS=OK']],
+  log:['<span class="m">[11:19:53]</span> grok --prompt-file selfcheck.md --output-format json','<span class="g">[11:20:13] exit 0</span>'],
+  ret:'自检任务，仅用于放行判断，不进入汇总、不能被当成正式结果取回。',files:[],status:'OK'},
+ {id:'T-0001',name:'给 history 列表加按日期分组',st:'ok',time:'6 分 12 秒',cost:'$0.21',
+  ask:'在「历史记录」页把列表按日期分组（今天 / 昨天 / 更早），分组标题吸顶。不要改动数据结构。',dir:'worktree: .zlt\\T-0001 · 分支 lt/T-0001',acc:'dotnet build 通过；分组正确；截图附在报告里',
+  tl:[['11:21:02','done','领取任务，创建 worktree'],['11:22:40','done','task_update: 已定位 HistoryPage.xaml'],['11:25:11','done','task_update: 分组逻辑完成，开始构建'],['11:27:14','done','task_done: STATUS=OK']],
+  log:['<span class="m">[11:25:12]</span> dotnet build -o %TEMP%\\zbuild','  ZERO -> %TEMP%\\zbuild\\ZERO.dll','<span class="g">  已成功生成。0 个警告 0 个错误</span>','<span class="m">[11:27:14]</span> 写入 report_T-0001.md'],
+  ret:'按日期分组已完成，新增 GroupHeader 样式；未改动 HistoryStore 数据结构。附截图 1 张。',files:[['M','src/ZERO/Pages/HistoryPage.xaml'],['M','src/ZERO/Pages/HistoryPage.xaml.cs'],['A','docs/lt/report_T-0001.md']],status:'OK'},
+ {id:'T-0002',name:'修复记忆库搜索大小写不敏感',st:'ok',time:'3 分 48 秒',cost:'$0.09',
+  ask:'memory_search 对英文关键词应大小写不敏感，补一个单元测试。',dir:'worktree: .zlt\\T-0002 · 分支 lt/T-0002',acc:'新测试通过；旧测试全部通过',
+  tl:[['11:28:30','done','领取任务'],['11:30:02','done','task_update: 修改 MemoryStore.Search'],['11:32:18','done','task_done: STATUS=OK']],
+  log:['<span class="m">[11:31:40]</span> dotnet test','<span class="g">  已通过! 失败: 0，通过: 48</span>'],
+  ret:'Search 改用 OrdinalIgnoreCase；新增 MemorySearchCaseTests。',files:[['M','src/ZERO/Core/MemoryStore.cs'],['A','tests/MemorySearchCaseTests.cs']],status:'OK'},
+ {id:'T-0003',name:'治理中心导出 CSV',st:'run',time:'4 分 05 秒',cost:'$0.07',
+  ask:'在「治理中心」加「导出 CSV」按钮，导出当前筛选结果，UTF-8 带 BOM。',dir:'worktree: .zlt\\T-0003 · 分支 lt/T-0003',acc:'Excel 打开中文不乱码；dotnet build 通过',
+  tl:[['11:48:10','done','领取任务，创建 worktree'],['11:49:31','done','task_update: 已找到 GovernancePage 筛选逻辑'],['11:51:02','done','task_update: CsvExporter 已写完'],['11:52:14','now','task_update: 正在构建并自测导出…']],
+  log:['<span class="m">[11:51:03]</span> 编辑 src/ZERO/Pages/GovernancePage.xaml','<span class="m">[11:51:20]</span> 新建 src/ZERO/Core/CsvExporter.cs','<span class="m">[11:51:58]</span> dotnet build -o %TEMP%\\zbuild','  正在还原…','  ZERO -> %TEMP%\\zbuild\\ZERO.dll','<span class="y">  warning CS8618: 不可为 null 的字段 _path…</span>','<span class="m">[11:52:14]</span> 运行导出自测…','<span class="m">[11:52:20]</span> 写出 %TEMP%\\gov_export_test.csv (37 行)'],
+  ret:null,files:[],status:'—'},
+ {id:'T-0004',name:'视觉工作台截图压缩',st:'fail',time:'9 分 30 秒',cost:'$0.18',
+  ask:'截图存盘前压缩为 WebP，质量 80。',dir:'worktree: .zlt\\T-0004 · 分支 lt/T-0004',acc:'截图体积下降 50% 以上；dotnet build 通过',
+  tl:[['11:40:00','done','领取任务'],['11:44:12','done','task_update: 引入编码器'],['11:49:30','bad','task_done: STATUS=FAILED']],
+  log:['<span class="m">[11:48:55]</span> dotnet build','<span class="r">  error NU1101: 找不到包 WebPEncoder.Net</span>','<span class="r">[11:49:30] exit 1</span>'],
+  ret:'需要的 NuGet 包无法下载（代理下 nuget.org 超时），建议改用 System.Drawing 内置 PNG 压缩或手动提供包。',files:[['M','src/ZERO/Vision/ShotSaver.cs']],status:'FAILED'},
+ {id:'T-0005',name:'权限页加「最近拒绝」列表',st:'q',time:'—',cost:'—',
+  ask:'在「权限」页底部加最近 20 条被拒绝的工具调用。',dir:'（等待空位，并行上限 2）',acc:'列表可刷新；dotnet build 通过',
+  tl:[['11:50:41','','已入队，等待空位']],log:['<span class="m">等待执行…</span>'],ret:null,files:[],status:'—'}];
+function chip(st){return `<span class="chip ${st}">${ST[st]}</span>`}
+$('#tasks').innerHTML=T.map((t,i)=>`<tr class="task ${t.self?'selfchk':''}" data-i="${i}"><td class="wrap"><span class="mono hint">${t.id}</span> ${t.name} ${t.self?'<span class="chip self">自检</span>':''}</td><td>${t.self?'<span class="chip self">完成</span>':chip(t.st)}</td><td class="sub flow">Bot → Build</td><td class="mono">${t.time}</td><td class="mono">${t.cost}</td></tr>`).join('');
+function openTask(i){const t=T[i];$$('tr.task').forEach(r=>r.classList.toggle('sel',+r.dataset.i===i));
+  $('#detail').innerHTML=`
+  <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px"><span class="mono" style="font-weight:600">${t.id}</span><span style="font-weight:600;font-size:14px">${t.name}</span>${t.self?'<span class="chip self">自检</span>':''}<span class="spacer"></span>${chip(t.st)}</div>
+  <div class="sec"><h3><em>1</em>网页端派了什么</h3>
+    <div class="kv"><span class="k">任务原文</span><div class="box">${t.ask}</div>
+    <span class="k">工作目录</span><span class="mono" style="font-size:11.5px">${t.dir}</span>
+    <span class="k">验收要求</span><span>${t.acc}</span>
+    <span class="k">归属</span><span class="hint">会话 LT-20261029-01 · Grok Bot → Grok Build → 交回 Grok Bot</span></div></div>
+  <div class="sec"><h3><em>2</em>Grok Build 在干什么</h3>
+    <div class="tl">${t.tl.map(x=>`<div class="${x[1]}"><time>${x[0]}</time>${x[2]}</div>`).join('')}</div>
+    <div class="log" id="log">${t.log.join('<br>')}</div></div>
+  <div class="sec"><h3><em>3</em>交回了什么</h3>
+    ${t.ret?`<div class="box">${t.ret}</div>
+    ${t.files.length?`<div class="files" style="margin-top:8px">${t.files.map(f=>`<div class="${f[0]==='A'?'a':'mo'}">${f[0]}  ${f[1]}</div>`).join('')}</div>`:''}
+    <div class="stats"><span class="chip">用时 ${t.time}</span><span class="chip">花费 ${t.cost}</span><span class="chip ${t.status==='OK'?'ok':'fail'}">STATUS=${t.status}</span></div>`
+    :`<div class="empty" style="padding:16px 0">${t.st==='q'?'尚未开始':'执行中，完成后显示汇报'}</div>`}
+  </div>`;
+  const lg=$('#log');lg.scrollTop=lg.scrollHeight;}
+$$('tr.task').forEach(r=>r.onclick=()=>openTask(+r.dataset.i));
+openTask(3);
+// live log for running task
+const extra=['<span class="m">[11:52:31]</span> 用 Excel 编码检查：BOM 存在','<span class="m">[11:52:40]</span> task_update: 自测通过，整理报告…'];let ei=0;
+setInterval(()=>{if(ei<extra.length){T[3].log.push(extra[ei++]);const lg=$('#log');if(lg&&$('tr.task.sel')?.dataset.i==='3'){lg.innerHTML=T[3].log.join('<br>');lg.scrollTop=lg.scrollHeight;}}},4000);
+if(location.hash)showTab(location.hash.slice(1));
+</script>
+</body>
+</html>

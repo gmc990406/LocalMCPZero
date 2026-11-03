@@ -35,8 +35,31 @@
     <!-- server.py 的模块：智能治理（任务/记忆维护）、视觉工作台、两端共用的数据库结构定义 -->
     <EmbeddedResource Include="Resources\zero_gov.py" LogicalName="zero_gov.py" />
     <EmbeddedResource Include="Resources\zero_ui.py" LogicalName="zero_ui.py" />
+    <EmbeddedResource Include="Resources\zero_visual.py" LogicalName="zero_visual.py" />
+    <EmbeddedResource Include="Resources\zero_liantiao.py" LogicalName="zero_liantiao.py" />
+    <EmbeddedResource Include="Resources\zero_accept.py" LogicalName="zero_accept.py" />
+    <EmbeddedResource Include="Resources\zero_grok_capabilities.py" LogicalName="zero_grok_capabilities.py" />
+    <EmbeddedResource Include="Resources\zero_task_runtime.py" LogicalName="zero_task_runtime.py" />
+    <EmbeddedResource Include="Resources\zero_storage.py" LogicalName="zero_storage.py" />
+    <EmbeddedResource Include="Resources\zero_events.py" LogicalName="zero_events.py" />
+    <EmbeddedResource Include="Resources\zero_clients.py" LogicalName="zero_clients.py" />
+    <EmbeddedResource Include="Resources\zero_histq.py" LogicalName="zero_histq.py" />
     <EmbeddedResource Include="Resources\zero_schema.json" LogicalName="zero_schema.json" />
+    <EmbeddedResource Include="Resources\zero_version.py" LogicalName="zero_version.py" />
+    <!-- zero_build_info.json 由 GenerateZeroBuildInfo 在编译前写入；git 不可用时仍生成 unknown -->
+    <EmbeddedResource Include="Resources\zero_build_info.json" LogicalName="zero_build_info.json" />
     <Resource Include="Resources\app.ico" />
     <None Include="Properties\PublishProfiles\*.pubxml" />
   </ItemGroup>
+
+  <Target Name="GenerateZeroBuildInfo" BeforeTargets="BeforeBuild">
+    <PropertyGroup>
+      <_ZeroBuildInfo>$(MSBuildProjectDirectory)\Resources\zero_build_info.json</_ZeroBuildInfo>
+      <_ZeroBuildFallback>{"build_time":"$([System.DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))","git_commit":"unknown","git_dirty":false}</_ZeroBuildFallback>
+    </PropertyGroup>
+    <Exec WorkingDirectory="$(MSBuildProjectDirectory)" IgnoreExitCode="true"
+          Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\write_build_info.ps1&quot; -OutPath &quot;$(_ZeroBuildInfo)&quot;" />
+    <WriteLinesToFile File="$(_ZeroBuildInfo)" Lines="$(_ZeroBuildFallback)" Overwrite="true" Encoding="UTF-8"
+                      Condition="!Exists('$(_ZeroBuildInfo)')" />
+  </Target>
 </Project>

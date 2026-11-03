@@ -405,7 +405,8 @@ public partial class GovernanceWindow : UserControl, ISizeTierAware
         TaskEmpty.Text = _taskFilter switch { "active" => "没有进行中的任务", "attention" => "没有需要关注的任务", _ => "没有任务" };
         TaskEmpty.Visibility = ts.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         ShowTask();
-        Hint("任务由 AI 登记（task_create）或由记忆库检查生成；同一任务同一时刻只会被一个 AI 领取，租约过期自动回到队列。");
+        Hint("任务由 AI 登记（task_create）或由记忆库检查生成，同一任务同一时刻只会被一个 AI 领取。AI 自己登记的任务租约到期后标记为「已超时/疑似遗弃」，" +
+             "原执行者在宽限期内仍可用原 task_handle 补交完成；记忆维护任务到期后重新排队，超过重试上限进入失败。");
     }
 
     void TaskList_SelectionChanged(object s, SelectionChangedEventArgs e)
@@ -552,6 +553,8 @@ public partial class GovernanceWindow : UserControl, ISizeTierAware
             new("ui.lock_seconds", "窗口操作锁（秒）", "一个 AI 操作窗口后，其他 AI 在这段时间内不能操作同一窗口", "int"),
             new("browser.allow", "浏览器允许的主机", "逗号分隔，例如 localhost,127.0.0.1,*.example.com；其他地址的请求都会被拦截", "text"),
             new("browser.headless", "浏览器后台运行", "关闭后浏览器窗口会显示在桌面上（需要已登录的桌面）", "bool"),
+            new("browser.auto_recovery", "浏览器崩溃后受控恢复", "browser_open 可在新进程中恢复崩溃的浏览器会话（10 分钟内最多 3 次，不重放未完成的操作）；关闭后恢复为旧行为", "bool"),
+            new("mcp.health_recovery", "MCP 服务与隧道自愈", "MCP 服务或隧道意外退出 / 健康检查连续失败时，按退避自动重启（有次数上限）；关闭后意外退出只报错", "bool"),
         }),
     };
 

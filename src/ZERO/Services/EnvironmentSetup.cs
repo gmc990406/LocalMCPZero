@@ -68,7 +68,8 @@ public sealed class EnvironmentSetup
 
     public EnvironmentSetup()
     {
-        RuntimeDir = Path.Combine(AppContext.BaseDirectory, "runtime");
+        StoragePaths.Ensure();
+        RuntimeDir = StoragePaths.Category("runtime");
         Directory.CreateDirectory(RuntimeDir);
         Http.DefaultRequestHeaders.UserAgent.ParseAdd("ZERO/1.0");
     }
@@ -76,7 +77,7 @@ public sealed class EnvironmentSetup
     /// <summary>每次启动都用内置的最新脚本覆盖（server.py 及其模块：治理、视觉工作台、数据库结构）。</summary>
     public void WriteServerScript() => WriteScripts();
 
-    public static readonly string[] Scripts = { "server.py", "zero_gov.py", "zero_ui.py", "zero_schema.json" };
+    public static readonly string[] Scripts = { "server.py", "zero_gov.py", "zero_ui.py", "zero_visual.py", "zero_liantiao.py", "zero_accept.py", "zero_grok_capabilities.py", "zero_task_runtime.py", "zero_storage.py", "zero_events.py", "zero_clients.py", "zero_histq.py", "zero_schema.json", "zero_version.py", "zero_build_info.json" };
 
     public void WriteScripts()
     {
@@ -353,6 +354,9 @@ public sealed class EnvironmentSetup
         };
         psi.Environment["PYTHONIOENCODING"] = "utf-8";
         psi.Environment["PYTHONUTF8"] = "1";
+        foreach (string key in new[] { "TEMP", "TMP", "TMPDIR" }) psi.Environment[key] = StoragePaths.Category("temp");
+        psi.Environment["PYTHONPYCACHEPREFIX"] = Path.Combine(StoragePaths.Category("temp"), "python-cache");
+        psi.Environment["PIP_CACHE_DIR"] = Path.Combine(StoragePaths.Category("tools"), "cache", "pip");
         var sb = new StringBuilder();
         Trace($"运行：{file} {args}");
         var sw = Stopwatch.StartNew();

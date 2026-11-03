@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -18,9 +19,13 @@ namespace ZERO;
 
 public partial class MainWindow : Window, IServiceHost
 {
-    readonly AppSettings _settings = AppSettings.Load();
+    readonly AppSettings _settings;
     readonly EnvironmentSetup _env = new();
     bool _autoStarted;
+    bool _clientsReady;
+    DispatcherTimer? _clientsTimer;
+    DispatcherTimer? _taskFeedTimer;
+    bool _taskPollBusy;
     readonly ManagedProcess _server = new();
     readonly ManagedProcess _tunnel = new();
     Forms.NotifyIcon? _tray;
@@ -35,8 +40,9 @@ public partial class MainWindow : Window, IServiceHost
     static readonly Regex TunnelUrlRx = new(@"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", RegexOptions.IgnoreCase);
     static readonly Regex AnsiRx = new(@"\x1B\[[0-9;]*[A-Za-z]");
 
-    public MainWindow()
+    public MainWindow(AppSettings? preloadedSettings = null)
     {
+        _settings = preloadedSettings ?? AppSettings.Load();
         InitializeComponent();
         _loadingUi = true;
         ModeRestricted.IsChecked = _settings.Mode != "full";
@@ -51,8 +57,8 @@ public partial class MainWindow : Window, IServiceHost
 
         _server.Output += OnServerLine;
         _tunnel.Output += OnTunnelLine;
-        _server.Exited += code => Dispatcher.BeginInvoke(() => OnUnexpectedExit("MCP 服务", code));
-        _tunnel.Exited += code => Dispatcher.BeginInvoke(() => OnUnexpectedExit("Cloudflare 隧道", code));
+        _server.Exited += code => Dispatcher.BeginInvoke(() => OnProcessExit(true, code));
+        _tunnel.Exited += code => Dispatcher.BeginInvoke(() => OnProcessExit(false, code));
 
         StateChanged += (_, _) =>
         {
@@ -61,8 +67,17 @@ public partial class MainWindow : Window, IServiceHost
         };
         Loaded += async (_, _) =>
         {
-            InitTray(); StartMaintenanceTimers(); InitGovernance(); StartSnapshotIfRequested();
-            if (IsSnapshotProcess()) { ApplySizeTier(); return; }
+            if (IsSnapshotProcess())
+            {
+                // 快照 / 调试进程：不建托盘、不跑历史与日志清理；只有指定了隔离治理库（ZERO_GOV_DB）才读治理数据
+                if (Environment.GetEnvironmentVariable("ZERO_GOV_DB") is { Length: > 0 }) InitGovernance();
+                LoadClientsCard();
+                StartSnapshotIfRequested(); ApplySizeTier(); return;
+            }
+            // Show visible feedback before the heavy first-run dependency and database checks.
+            ShowOverlay(true);
+            InitOperationCenter();
+            InitTray(); StartMaintenanceTimers(); InitGovernance(); LoadClientsCard(); StartSnapshotIfRequested();
             await RunSetupAsync();
         };
     }
@@ -183,8 +198,48 @@ public partial class MainWindow : Window, IServiceHost
         else _spin?.Stop();
     }
 
+    void InitOperationCenter()
+    {
+        TaskFeed.ItemsSource = OperationCenter.Entries;
+        TaskTickerDetail.Text = "启动检查中 · 打开查看进度";
+        _taskFeedTimer?.Stop();
+        _taskFeedTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        _taskFeedTimer.Tick += async (_, _) =>
+        {
+            int active = OperationCenter.Entries.Count(x => x.Active);
+            TaskTickerDetail.Text = active > 0 ? $"{active} 项执行中 · 点击查看" : $"暂无运行中 · 最近 {OperationCenter.Entries.Count} 项";
+            if (_taskPollBusy) return;
+            _taskPollBusy = true;
+            try
+            {
+                // MCP publishes a small atomic activity file in ZERO-Data/runtime.
+                // Reading it never blocks a running tool or submits another MCP request.
+                var calls = await Task.Run(OperationCenter.ReadRuntimeCalls);
+                OperationCenter.SyncRuntime(calls);
+                if (_govReady)
+                {
+                    var tasks = await Task.Run(() => GovernanceStore.Tasks("active"));
+                    OperationCenter.SyncGovernance(tasks);
+                }
+            }
+            catch (Exception ex) { AppLog.Write("任务进度", ex.Message); }
+            finally { _taskPollBusy = false; }
+        };
+        _taskFeedTimer.Start();
+        Closed += (_, _) => _taskFeedTimer?.Stop();
+    }
+
+    void TaskTicker_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        TaskPopup.IsOpen = !TaskPopup.IsOpen;
+        e.Handled = true;
+    }
+
     async Task RunSetupAsync()
     {
+        ShowOverlay(true);
+        var startupOperation = OperationCenter.Begin("初始化 ZERO 运行环境", "启动");
+        startupOperation.Report("正在准备 Python、MCP 依赖与隧道组件…");
         StepList.Children.Clear(); _steps.Clear();
         AddStep("py", "Python 运行时（便携版）");
         AddStep("deps", "MCP 依赖（mcp、uvicorn）");
@@ -201,7 +256,7 @@ public partial class MainWindow : Window, IServiceHost
         void OnLog(string m) => Dispatcher.BeginInvoke(() =>
         {
             var t = m.TrimStart('\r').Trim();
-            if (t.Length > 0) SetupDetail.Text = t;
+            if (t.Length > 0) { SetupDetail.Text = t; startupOperation.Report(t); }
         });
         void OnProg(double? v) => Dispatcher.BeginInvoke(() => SetProgress(v));
         _env.Log += OnLog; _env.Progress += OnProg;
@@ -214,9 +269,10 @@ public partial class MainWindow : Window, IServiceHost
             _env.WriteServerScript();
             needUi = !_env.HasPython() || !_env.FindCloudflared();
             if (!needUi) needUi = !await _env.HasDepsAsync();
-            if (needUi) ShowOverlay(true);
+            // 即使依赖已经安装，首次扫描与初始化也可能较慢；始终显示当前工作。
 
             current = "py";
+            startupOperation.Report("步骤 1/3 · 检查 Python 运行时", 8);
             if (_env.HasPython()) MarkStep("py", "ok", "已就绪");
             else
             {
@@ -227,6 +283,7 @@ public partial class MainWindow : Window, IServiceHost
             }
 
             current = "deps";
+            startupOperation.Report("步骤 2/3 · 检查 MCP 依赖", 38);
             if (await _env.HasDepsAsync()) MarkStep("deps", "ok", "已就绪");
             else
             {
@@ -237,6 +294,7 @@ public partial class MainWindow : Window, IServiceHost
             }
 
             current = "cf";
+            startupOperation.Report("步骤 3/3 · 检查 Cloudflare 隧道", 72);
             if (_env.FindCloudflared()) MarkStep("cf", "ok", "已就绪");
             else
             {
@@ -247,6 +305,7 @@ public partial class MainWindow : Window, IServiceHost
             }
 
             SetProgress(1);
+            startupOperation.Complete("所有运行依赖检测完成");
             SetupTitle.Text = "环境已就绪";
             if (needUi) await Task.Delay(700);
             ShowOverlay(false);
@@ -264,6 +323,7 @@ public partial class MainWindow : Window, IServiceHost
         catch (Exception ex)
         {
             AppLog.Write("环境", $"步骤 {current} 失败：{ex}");
+            startupOperation.Complete("环境准备失败：" + ex.Message, true);
             ShowOverlay(true);
             _spin?.Stop();
             MarkStep(current, "fail", "失败");
@@ -339,6 +399,7 @@ public partial class MainWindow : Window, IServiceHost
             }
             if (!_serverReady) throw new Exception("MCP 服务启动超时");
             SetDot(ServerDot, ServerState, "Green", $"运行中 · 127.0.0.1:{_port}");
+            _ = GrokMcpConnectionManager.CheckAsync(_port, _settings.Token);
 
             SetState(State.Starting, "正在建立 Cloudflare 隧道…");
             SetDot(TunnelDot, TunnelState, "Orange", "连接中");
@@ -351,6 +412,8 @@ public partial class MainWindow : Window, IServiceHost
             }
             if (_publicUrl == null) throw new Exception("等待隧道地址超时（60 秒）");
             SetState(State.Running);
+            StartSupervision();
+            _ = Task.Run(StoragePaths.RetireLegacy);
         }
         catch (Exception ex)
         {
@@ -362,7 +425,7 @@ public partial class MainWindow : Window, IServiceHost
     /// <summary>MCP 服务的环境变量（访问模式、权限、历史与记忆库）</summary>
     Dictionary<string, string> BuildServerEnv(bool full, string ws)
     {
-        var jobDir = System.IO.Path.Combine(AppSettings.DataDir, "jobs");
+        var jobDir = System.IO.Path.Combine(StoragePaths.Category("work"), "jobs");
         return new Dictionary<string, string>
         {
             ["MCP_TOKEN"] = _settings.Token,
@@ -371,6 +434,13 @@ public partial class MainWindow : Window, IServiceHost
             ["MCP_WORKSPACE"] = ws,
             ["MCP_PORT"] = _port.ToString(),
             ["MCP_JOBDIR"] = jobDir,
+            ["ZERO_DATA_ROOT"] = StoragePaths.Root,
+            ["MCP_CAPTUREDIR"] = StoragePaths.Category("captures"),
+            ["TEMP"] = StoragePaths.Category("temp"),
+            ["TMP"] = StoragePaths.Category("temp"),
+            ["TMPDIR"] = StoragePaths.Category("temp"),
+            ["PYTHONPYCACHEPREFIX"] = System.IO.Path.Combine(StoragePaths.Category("temp"), "python-cache"),
+            ["PIP_CACHE_DIR"] = System.IO.Path.Combine(StoragePaths.Category("tools"), "cache", "pip"),
             ["MCP_PROTECT"] = AppSettings.DataDir,
             ["MCP_HISTORY_DB"] = _settings.HistoryEnabled ? HistoryStore.DbPath : "",
             ["MCP_HISTORY_SHARE"] = _settings.HistoryEnabled && Permissions.IsEffective(_settings, full, "history") ? "1" : "0",
@@ -382,7 +452,7 @@ public partial class MainWindow : Window, IServiceHost
             ["MCP_ZERO_EXE"] = Environment.ProcessPath ?? "",
             ["MCP_HOST_PID"] = Environment.ProcessId.ToString(),
             // 诊断用：记录最近 300 个请求的请求头和 _meta（不含 Token、Cookie、请求内容），用于判断 AI 客户端提供了哪些会话标识
-            ["MCP_REQLOG"] = System.IO.Path.Combine(AppSettings.DataDir, "diagnostics", "requests.jsonl"),
+            ["MCP_REQLOG"] = System.IO.Path.Combine(StoragePaths.Category("logs"), "diagnostics", "requests.jsonl"),
             ["PYTHONIOENCODING"] = "utf-8",
             ["PYTHONUTF8"] = "1",
             ["PYTHONUNBUFFERED"] = "1",
@@ -418,6 +488,7 @@ public partial class MainWindow : Window, IServiceHost
             }
             if (!_serverReady) throw new Exception("MCP 服务启动超时");
             SetDot(ServerDot, ServerState, "Green", $"运行中 · 127.0.0.1:{_port}");
+            _ = GrokMcpConnectionManager.CheckAsync(_port, _settings.Token);
             _perms?.RefreshFooter();
             return true;
         }
@@ -437,6 +508,7 @@ public partial class MainWindow : Window, IServiceHost
 
     void StopAll(string? reason)
     {
+        StopSupervision();
         _tunnel.Stop();
         _server.Stop();
         _publicUrl = null; _serverReady = false;
@@ -459,6 +531,115 @@ public partial class MainWindow : Window, IServiceHost
         AppLog.Write("运行", $"{name} 意外退出，代码 {code}");
         SetState(State.Error, $"{name} 意外退出（代码 {code}），请查看日志后重新启动");
         ShowBalloon($"{name} 意外退出，连接已断开");
+    }
+
+    // ====================== 自愈（mcp.health_recovery）：MCP 服务 / 隧道意外退出或健康检查失败时受控重启 ======================
+    ServiceSupervisor? _serverSup, _tunnelSup;
+
+    static bool HealEnabled()
+    {
+        try { return GovernanceStore.GetBool("mcp.health_recovery"); }
+        catch { return false; }            // 治理库不可用：保持旧行为（只报错）
+    }
+
+    void StartSupervision()
+    {
+        StopSupervision();
+        if (!HealEnabled()) return;
+        int port = _port;
+        string token = _settings.Token;
+        void Log(TextBox box, string msg) => Dispatcher.BeginInvoke(() =>
+        {
+            var m = MaskToken(msg);
+            AppLog.Write("自愈", m);
+            AppendLog(box, "■ " + m);
+        });
+        _serverSup = new ServiceSupervisor("MCP 服务", HealServerAsync, ct => McpProbe.PingAsync(port, token, ct), null, m => Log(ServerLog, m));
+        _tunnelSup = new ServiceSupervisor("Cloudflare 隧道", HealTunnelAsync, null, null, m => Log(TunnelLog, m));
+        foreach (var sup in new[] { _serverSup, _tunnelSup })
+        {
+            var name = sup.Name;
+            sup.GaveUp += why => Dispatcher.BeginInvoke(() =>
+            {
+                if (_exiting || _state != State.Running) return;
+                StopAll(null);
+                SetState(State.Error, why + "，请查看日志后重新启动");
+                ShowBalloon($"{name} 反复失败，已停止自动恢复");
+            });
+            sup.Restarting += (n, delay, why) => Dispatcher.BeginInvoke(() =>
+            {
+                if (ReferenceEquals(sup, _serverSup)) SetDot(ServerDot, ServerState, "Orange", $"恢复中（第 {n} 次）");
+                else SetDot(TunnelDot, TunnelState, "Orange", $"恢复中（第 {n} 次）");
+            });
+        }
+        _serverSup.StartProbing();
+    }
+
+    void StopSupervision()
+    {
+        _serverSup?.Dispose(); _serverSup = null;
+        _tunnelSup?.Dispose(); _tunnelSup = null;
+    }
+
+    /// <summary>MCP 服务 / 隧道进程意外退出：开启自愈时受控重启，否则保持旧行为（停止并报错）</summary>
+    void OnProcessExit(bool server, int code)
+    {
+        var name = server ? "MCP 服务" : "Cloudflare 隧道";
+        if (_exiting || _state is State.Stopped or State.Error or State.Starting) { OnUnexpectedExit(name, code); return; }
+        var sup = server ? _serverSup : _tunnelSup;
+        if (sup == null || !HealEnabled()) { OnUnexpectedExit(name, code); return; }
+        AppLog.Write("运行", $"{name} 意外退出，代码 {code}，开始自愈");
+        if (server) SetDot(ServerDot, ServerState, "Orange", "意外退出，正在恢复");
+        else SetDot(TunnelDot, TunnelState, "Orange", "意外退出，正在恢复");
+        _ = sup.NotifyExitAsync(code);
+    }
+
+    Task<bool> HealServerAsync(System.Threading.CancellationToken ct) =>
+        Dispatcher.InvokeAsync(() => HealServerCoreAsync(ct)).Task.Unwrap();
+
+    async Task<bool> HealServerCoreAsync(System.Threading.CancellationToken ct)
+    {
+        if (_exiting || _state != State.Running) return false;
+        _server.Stop();                                  // 健康检查失败时结束无响应的旧进程（主动停止，不会再触发退出事件）
+        if (!await McpProbe.WaitPortFreeAsync(_port, TimeSpan.FromSeconds(5), ct))
+            throw new Exception($"端口 {_port} 仍被占用，暂不重启");
+        _serverReady = false;
+        _server.Start(_env.PythonExe, $"-u \"{_env.ServerPy}\"", _env.RuntimeDir, BuildServerEnv(_runningFull, _settings.Workspace));
+        for (int i = 0; i < 60 && !_serverReady; i++)
+        {
+            await Task.Delay(250, ct);
+            if (!_server.IsRunning) return false;
+            if (IsPortOpen(_port)) _serverReady = true;
+        }
+        if (!_serverReady || !await McpProbe.PingAsync(_port, _settings.Token, ct)) return false;
+        SetDot(ServerDot, ServerState, "Green", $"运行中 · 127.0.0.1:{_port}");
+        return true;
+    }
+
+    Task<bool> HealTunnelAsync(System.Threading.CancellationToken ct) =>
+        Dispatcher.InvokeAsync(() => HealTunnelCoreAsync(ct)).Task.Unwrap();
+
+    async Task<bool> HealTunnelCoreAsync(System.Threading.CancellationToken ct)
+    {
+        if (_exiting || _state != State.Running) return false;
+        var old = _publicUrl;
+        _tunnel.Stop();
+        _publicUrl = null;
+        RefreshConnectionFields();
+        _tunnel.Start(_env.CloudflaredExe!, $"tunnel --no-autoupdate --url http://127.0.0.1:{_port}", _env.RuntimeDir);
+        for (int i = 0; i < 240 && _publicUrl == null; i++)
+        {
+            await Task.Delay(250, ct);
+            if (!_tunnel.IsRunning) return false;
+        }
+        if (_publicUrl == null) return false;
+        if (old != null && old != _publicUrl)
+        {
+            AppLog.Write("自愈", "隧道已恢复，但公网地址已变化");
+            AppendLog(TunnelLog, "■ 隧道已恢复，公网地址已变化：需要在 AI 客户端中更新连接地址");
+            ShowBalloon("隧道已恢复，但公网地址已变化，请在 AI 客户端中更新连接地址");
+        }
+        return true;
     }
 
     // ====================== 日志 ======================
@@ -542,6 +723,9 @@ public partial class MainWindow : Window, IServiceHost
     PermissionWindow? _perms;
     GovernanceWindow? _gov;
     VisionWindow? _vision;
+    LiantiaoWindow? _liantiao;
+    DataWindow? _data;
+    public bool IsDataLoading => _data?.IsLoading ?? false;
     string _page = "overview";
 
     void Nav_Checked(object s, RoutedEventArgs e)
@@ -554,35 +738,43 @@ public partial class MainWindow : Window, IServiceHost
     {
         _page = page;
         bool overview = page == "overview";
+        bool clients = page == "clients";
         OverviewHost.Visibility = overview ? Visibility.Visible : Visibility.Collapsed;
-        PageHost.Visibility = overview ? Visibility.Collapsed : Visibility.Visible;
+        ClientsHost.Visibility = clients ? Visibility.Visible : Visibility.Collapsed;
+        PageHost.Visibility = overview || clients ? Visibility.Collapsed : Visibility.Visible;
 
         RadioButton? target = page switch
         {
             "overview" => NavOverview,
             "perms" => NavPerms,
+            "liantiao" => NavLiantiao,
             "memory" => NavMemory,
             "gov" => NavGov,
             "vision" => NavVision,
             "history" => NavHistory,
+            "data" => NavData,
+            "clients" => NavClients,
             _ => NavOverview
         };
         if (target != null && target.IsChecked != true)
             target.IsChecked = true;
 
-        if (overview)
+        if (overview || clients)
         {
             PageHost.Content = null;
+            if (clients) ReloadClients();
             return;
         }
 
         UserControl pageCtrl = page switch
         {
             "perms" => EnsurePerms(),
+            "liantiao" => EnsureLiantiao(),
             "memory" => EnsureMemory(),
             "gov" => EnsureGov(),
             "vision" => EnsureVision(),
             "history" => EnsureHistory(),
+            "data" => _data ??= new DataWindow(),
             _ => EnsurePerms()
         };
         PageHost.Content = pageCtrl;
@@ -597,6 +789,21 @@ public partial class MainWindow : Window, IServiceHost
             ApplySizeTier();
         }
         return _perms;
+    }
+    LiantiaoWindow EnsureLiantiao()
+    {
+        if (_liantiao == null)
+        {
+            _liantiao = new LiantiaoWindow(_settings, OnLiantiaoEmergency, RefreshLiantiaoStatus);
+            ApplySizeTier();
+        }
+        return _liantiao;
+    }
+    void OnLiantiaoEmergency()
+    {
+        RefreshEStop();
+        _vision?.RefreshAfterEmergencyStop();
+        RefreshLiantiaoStatus();
     }
     MemoryWindow EnsureMemory()
     {
@@ -644,34 +851,50 @@ public partial class MainWindow : Window, IServiceHost
     bool _govReady;
     bool _scanRunning;
     int _lastUiRequests, _lastPending;
-    readonly HashSet<int> _knownVisionPids = new();
-    bool _visionProcessesInitialized;
-    bool _visionToastClickedAvailable;
+    // 托盘通知去重与汇总（按 PID + 进程启动时间识别；进程退出后移除，PID 复用 / 退出再出现都能再次提醒）
+    readonly VisionNotifier _visionNotifier = new();
+    bool _visionNotifyBusy;
+    /// <summary>当前托盘通知点击后的去向：null = 不处理；"" = 打开视觉工作台；其他 = 定位到这个视觉会话</summary>
+    string? _visionToastTarget;
+    DateTime _lastVisionToast = DateTime.MinValue;
 
-    // 右下角 Windows 托盘通知：按 PID 发现新启动的有窗口进程，不弹窗抢焦点。
-    void NotifyNewVisionProcesses()
+    // 右下角 Windows 托盘通知：不弹窗、不激活任何窗口、不抢焦点。窗口枚举和数据库读取都在后台线程。
+    async Task NotifyVisionAsync()
     {
-        var ws = Win32.ListWindows();
-        var current = ws.Where(w => w.Pid != Environment.ProcessId &&
-            w.Process is not ("consent.exe" or "LogonUI.exe" or "CredentialUIBroker.exe" or "LockApp.exe"))
-            .GroupBy(w => w.Pid).Select(g => g.First()).ToList();
-        if (!_visionProcessesInitialized)
+        if (_visionNotifyBusy || _tray == null) return;
+        _visionNotifyBusy = true;
+        try
         {
-            foreach (var w in current) _knownVisionPids.Add(w.Pid);
-            _visionProcessesInitialized = true;
-            return;
+            string mode = _state == State.Running ? (_runningFull ? "full" : "restricted") :
+                          (ModeFull.IsChecked == true ? "full" : "restricted");
+            var procs = await Task.Run(() => Win32.ListWindows()
+                .Where(w => w.Pid != Environment.ProcessId &&
+                            w.Process is not ("consent.exe" or "LogonUI.exe" or "CredentialUIBroker.exe" or "LockApp.exe"))
+                .GroupBy(w => w.Pid).Select(g => new VisionNotifier.Proc(g.Key, g.First().Process, ProcessStart(g.Key))).ToList());
+            var sessions = await Task.Run(() =>
+            {
+                try { return VisualSessionStore.Load(mode, 200, System.Threading.CancellationToken.None).Sessions; }
+                catch (Exception) { return new List<VisualSessionStore.VisualSession>(); }
+            });
+            bool all = GovernanceStore.Get("ui.observe_mode." + mode) == "all";
+            var added = _visionNotifier.UpdateProcesses(procs, DateTime.Now);
+            var sessionNotice = _visionNotifier.UpdateSessions(sessions.Select(x => (x.Id, x.Label, x.State, x.Goal)));
+            // 会话需要关注的提醒优先；同一轮只弹一条，且两条提醒之间至少间隔 8 秒（不连续刷屏）
+            var notice = sessionNotice ?? VisionNotifier.ProcessNotice(added, all);
+            if (notice == null || DateTime.Now - _lastVisionToast < TimeSpan.FromSeconds(8)) return;
+            _lastVisionToast = DateTime.Now;
+            _visionToastTarget = notice.SessionId ?? "";
+            _tray.ShowBalloonTip(5000, notice.Title, notice.Text,
+                notice.Kind == "session" ? Forms.ToolTipIcon.Warning : Forms.ToolTipIcon.Info);
         }
-        var added = current.Where(w => _knownVisionPids.Add(w.Pid)).ToList();
-        if (added.Count == 0 || _tray == null) return;
-        string mode = _state == State.Running ? (_runningFull ? "full" : "restricted") :
-                      (ModeFull.IsChecked == true ? "full" : "restricted");
-        bool all = GovernanceStore.Get("ui.observe_mode." + mode) == "all";
-        var names = string.Join("、", added.Take(3).Select(w => w.Process));
-        _visionToastClickedAvailable = true;
-        _tray.ShowBalloonTip(5000, "ZERO · 新进程已发现",
-            names + (added.Count > 3 ? $" 等 {added.Count} 个" : "") +
-            (all ? " 已自动加入 AI 观测范围" : " 点击此通知，在视觉工作台选择是否加入观测"),
-            Forms.ToolTipIcon.Info);
+        catch (Exception ex) { AppLog.Error("视觉通知", ex); }
+        finally { _visionNotifyBusy = false; }
+    }
+
+    static DateTime? ProcessStart(int pid)
+    {
+        try { using var p = System.Diagnostics.Process.GetProcessById(pid); return p.StartTime; }
+        catch (Exception) { return null; }
     }
 
     void InitGovernance()
@@ -679,7 +902,12 @@ public partial class MainWindow : Window, IServiceHost
         try
         {
             GovernanceStore.EnsureReady();
+            // 联调仅允许写入 ZERO-Data/work；锁定历史可变的外部目录。
+            GovernanceStore.Set("liantiao.workroot", StoragePaths.Category("work"));
             _govReady = true;
+            VisionWindow.EmergencyStopChanged += () => Dispatcher.BeginInvoke(RefreshEStop);
+            RefreshEStop();
+            RefreshLiantiaoStatus();
         }
         catch (Exception ex)
         {
@@ -697,12 +925,17 @@ public partial class MainWindow : Window, IServiceHost
         if (!_govReady) return;
         try
         {
-            NotifyNewVisionProcesses();
+            RefreshEStop();
+            RefreshLiantiaoStatus();
+            _ = NotifyVisionAsync();
             int reqs = GovernanceStore.Requests().Count;
             var o = GovernanceStore.Overview();
             int pending = (int)(o.DecisionsPending + o.TasksReview);
             if (reqs > _lastUiRequests && _tray != null)
+            {
+                _visionToastTarget = "";
                 _tray.ShowBalloonTip(5000, "AI 请求操作窗口", "打开 ZERO「视觉工作台」批准或拒绝", Forms.ToolTipIcon.Info);
+            }
             _lastUiRequests = reqs;
             _lastPending = pending;
             GovBadge.Text = pending > 0 ? pending.ToString() : "";
@@ -970,11 +1203,17 @@ public partial class MainWindow : Window, IServiceHost
     void Win_SizeChanged(object s, SizeChangedEventArgs e) => ApplySizeTier();
     public void ApplySizeTierPublic() => ApplySizeTier();
 
-    /// <summary>仅 --snapshot-main 使用：切到治理子页、选审计筛选、或预选记忆标签。</summary>
-    public void ApplySnapshotExtras(string? govTab, string? auditFilter, string? memTagsCsv, bool openTagPopup)
+    /// <summary>仅 --snapshot-main 使用：切到治理子页、选审计筛选、预选记忆标签，或打开联调子页。</summary>
+    public void ApplySnapshotExtras(string? govTab, string? auditFilter, string? memTagsCsv, bool openTagPopup, string? ltTab = null, string? ltTask = null)
     {
         if (!string.IsNullOrEmpty(govTab) || !string.IsNullOrEmpty(auditFilter))
             EnsureGov().SnapshotShow(string.IsNullOrEmpty(govTab) ? "overview" : govTab, auditFilter);
+        if (!string.IsNullOrEmpty(ltTab) || !string.IsNullOrEmpty(ltTask))
+        {
+            var lt = EnsureLiantiao();
+            if (!string.IsNullOrEmpty(ltTab)) lt.SelectTab(ltTab);
+            if (!string.IsNullOrEmpty(ltTask)) lt.SnapshotSelectTask(ltTask);
+        }
         if (!string.IsNullOrEmpty(memTagsCsv))
         {
             var tags = memTagsCsv.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -1117,7 +1356,7 @@ public partial class MainWindow : Window, IServiceHost
 
     void ApplyTierToPages(string tier, double listCol, double visionList, double shotMin, double gap)
     {
-        foreach (var obj in new object?[] { _perms, _memory, _gov, _vision, _history })
+        foreach (var obj in new object?[] { _perms, _memory, _gov, _vision, _history, _liantiao })
         {
             if (obj is ISizeTierAware a) a.ApplySizeTier(tier, listCol, visionList, shotMin, gap);
         }
@@ -1180,10 +1419,16 @@ public partial class MainWindow : Window, IServiceHost
         menu.Items.Add(TrayItem("显示主窗口", "Icon.TrayShow", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("overview"); })));
         menu.Items.Add(TrayItem("总览", "Icon.Overview", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("overview"); })));
         menu.Items.Add(TrayItem("权限", "Icon.Permissions", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("perms"); })));
+        menu.Items.Add(TrayItem("联调", "Icon.Liantiao", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("liantiao"); })));
         menu.Items.Add(TrayItem("记忆库", "Icon.Memory", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("memory"); })));
         menu.Items.Add(TrayItem("治理中心", "Icon.Governance", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("gov"); })));
         menu.Items.Add(TrayItem("视觉工作台", "Icon.Vision", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("vision"); })));
         menu.Items.Add(TrayItem("历史记录", "Icon.History", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("history"); })));
+            menu.Items.Add(TrayItem("数据管理", "Icon.History", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("data"); })));
+        menu.Items.Add(TrayItem("已接入", "Icon.Clients", (_, _) => Dispatcher.Invoke(() => { ShowFromTray(); Navigate("clients"); })));
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        _trayStop = TrayItem("紧急停止视觉操作", "Icon.Stop", (_, _) => Dispatcher.Invoke(TrayEmergencyStop));
+        menu.Items.Add(_trayStop);
         menu.Items.Add(new Forms.ToolStripSeparator());
         _trayToggle = TrayItem("启动", "Icon.Play", (_, _) => Dispatcher.Invoke(() => BtnToggle_Click(this, new RoutedEventArgs())));
         menu.Items.Add(_trayToggle);
@@ -1196,10 +1441,155 @@ public partial class MainWindow : Window, IServiceHost
         _tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) Dispatcher.Invoke(ShowFromTray); };
         _tray.BalloonTipClicked += (_, _) =>
         {
-            if (!_visionToastClickedAvailable) return;
-            _visionToastClickedAvailable = false;
-            Dispatcher.BeginInvoke(() => { ShowFromTray(); Navigate("vision"); });
+            // 用户主动点了通知才打开窗口；会话提醒直接定位到对应的视觉会话
+            var target = _visionToastTarget;
+            if (target == null) return;
+            _visionToastTarget = null;
+            Dispatcher.BeginInvoke(() => OpenVisionTarget(target));
         };
+    }
+
+    // ====================== 视觉操作紧急停止（托盘 + 侧栏指示） ======================
+    Forms.ToolStripMenuItem? _trayStop;
+    bool _estopOn;
+    bool _trayStopOn;
+    /// <summary>测试导出：托盘「紧急停止」菜单项当前图标（托盘未创建时为空）</summary>
+    public string TrayStopIconKey { get; private set; } = "";
+
+    /// <summary>托盘「紧急停止视觉操作」：立即生效，不弹窗、不打开主窗口；已生效时改为打开主窗口确认解除</summary>
+    void TrayEmergencyStop()
+    {
+        if (!_govReady)
+        {
+            _tray?.ShowBalloonTip(4000, "紧急停止不可用", "治理数据库未就绪，无法记录紧急停止。请打开 ZERO 查看日志。", Forms.ToolTipIcon.Warning);
+            return;
+        }
+        bool on;
+        try { on = GovernanceStore.GetBool("ui.stop"); } catch (Exception ex) { AppLog.Error("视觉", ex); on = false; }
+        if (on) { ShowFromTray(); ReleaseEmergencyStop(); return; }
+        try
+        {
+            GovernanceStore.EmergencyStop(true);
+            AppLog.Write("视觉", "托盘：紧急停止视觉操作");
+            _tray?.ShowBalloonTip(4000, "已紧急停止视觉操作", "AI 的所有界面和网页操作都会被拒绝，窗口授权已撤销。在 ZERO 侧栏底部可解除。", Forms.ToolTipIcon.Warning);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("视觉", ex);
+            _tray?.ShowBalloonTip(5000, "紧急停止失败", ex.Message, Forms.ToolTipIcon.Error);
+        }
+        RefreshEStop();
+        if (_vision != null) _vision.RefreshAfterEmergencyStop();
+    }
+
+    void ReleaseEmergencyStop()
+    {
+        if (!VisionWindow.ConfirmRelease(this)) return;
+        try { GovernanceStore.EmergencyStop(false); AppLog.Write("视觉", "侧栏：解除紧急停止"); }
+        catch (Exception ex)
+        {
+            AppLog.Error("视觉", ex);
+            ZeroDialog.Show(this, new DialogSpec("解除紧急停止失败", ex.Message, DialogKind.Error, "好", null));
+        }
+        RefreshEStop();
+        if (_vision != null) _vision.RefreshAfterEmergencyStop();
+    }
+
+    void EStopIndicator_Click(object s, RoutedEventArgs e)
+    {
+        if (_estopOn) ReleaseEmergencyStop();
+        else Navigate("vision");
+    }
+
+    void RefreshEStop()
+    {
+        bool on = false;
+        try { on = _govReady && GovernanceStore.GetBool("ui.stop"); } catch (Exception ex) { AppLog.Error("视觉", ex); }
+        _estopOn = on;
+        EStopIndicator.Background = (Brush)FindResource(on ? "RedStrong" : "ChipBg");
+        EStopIcon.Data = (Geometry)FindResource(on ? "Icon.Stop" : "Icon.Circle");
+        EStopIcon.Fill = on ? Brushes.White : (Brush)FindResource(_govReady ? "Green" : "Gray");
+        EStopText.Text = on ? "紧急停止生效中 · 点击解除" : (_govReady ? "视觉操作正常" : "视觉操作状态未知");
+        EStopText.Foreground = on ? Brushes.White : (Brush)FindResource("TextSecondary");
+        EStopText.FontWeight = on ? FontWeights.SemiBold : FontWeights.Normal;
+        EStopIndicator.ToolTip = on ? "AI 的所有界面和网页操作都会被拒绝。点击后确认即可解除"
+                                    : "视觉操作正常。紧急停止可在托盘菜单或「视觉工作台」页头触发";
+        if (_trayStop != null && _trayStopOn != on)
+        {
+            // 托盘菜单项的文字和图标一起切换：生效时为「解除」（播放图标），解除后恢复为停止图标
+            _trayStopOn = on;
+            _trayStop.Text = on ? "解除紧急停止…" : "紧急停止视觉操作";
+            var oldImg = _trayStop.Image;
+            _trayStop.Image = TrayGlyph(on ? "Icon.Play" : "Icon.Stop");
+            oldImg?.Dispose();
+        }
+        TrayStopIconKey = _trayStop == null ? "" : _trayStopOn ? "Icon.Play" : "Icon.Stop";
+    }
+
+    /// <summary>侧栏底部联调状态。治理库不可用时藏起来，避免误显示「未开启」。</summary>
+    void RefreshLiantiaoStatus()
+    {
+        if (LtStatus == null) return;
+        if (!_govReady)
+        {
+            LtStatus.Visibility = Visibility.Collapsed;
+            return;
+        }
+        try
+        {
+            var lives = LiantiaoStore.LiveSessions();
+            if (lives.Count > 1)
+            {
+                LtStatusText.Text = "联调 " + lives.Count.ToString(CultureInfo.InvariantCulture) + " 个会话进行中";
+                LtStatusIcon.Fill = lives.Any(x => x.State == "active")
+                    ? (Brush)FindResource("Accent")
+                    : (Brush)FindResource("Orange");
+            }
+            else if (lives.Count == 1 && lives[0].State == "active")
+            {
+                var s = lives[0];
+                var left = s.ExpiresLocal - DateTime.Now;
+                if (left < TimeSpan.Zero) left = TimeSpan.Zero;
+                int mins = (int)left.TotalMinutes;
+                if (mins == 0 && left.TotalSeconds > 0) mins = 1;
+                LtStatusText.Text = "联调会话进行中 · 剩余 " + (mins / 60).ToString(CultureInfo.InvariantCulture) + ":" + (mins % 60).ToString("00");
+                LtStatusIcon.Fill = (Brush)FindResource("Accent");
+            }
+            else if (lives.Count == 1 && lives[0].State == "checking")
+            {
+                LtStatusText.Text = "联调自检中…";
+                LtStatusIcon.Fill = (Brush)FindResource("Orange");
+            }
+            else if (lives.Count == 1 && lives[0].State == "awaiting_bind")
+            {
+                LtStatusText.Text = "联调待绑定…";
+                LtStatusIcon.Fill = (Brush)FindResource("Orange");
+            }
+            else if (lives.Count == 1 && lives[0].State == "awaiting_confirm")
+            {
+                LtStatusText.Text = "联调待确认…";
+                LtStatusIcon.Fill = (Brush)FindResource("Orange");
+            }
+            else
+            {
+                LtStatusText.Text = "联调未开启";
+                LtStatusIcon.Fill = (Brush)FindResource("Gray");
+            }
+            LtStatusText.Foreground = (Brush)FindResource("TextSecondary");
+            LtStatus.Visibility = Visibility.Visible;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("联调", ex);
+            LtStatus.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    void OpenVisionTarget(string target)
+    {
+        ShowFromTray();
+        Navigate("vision");
+        if (target.Length > 0) EnsureVision().SelectVisualSession(target);
     }
 
     void HideToTray()
@@ -1254,17 +1644,154 @@ public partial class MainWindow : Window, IServiceHost
         Application.Current.Shutdown();
     }
 
+    void LoadClientsCard()
+    {
+        int seconds = 0;
+        try { seconds = ClientsStore.AutoRefreshSeconds(); }
+        catch (Exception ex) { AppLog.Error("已接入", ex); }
+        _clientsReady = false;
+        ClientsAuto.IsChecked = seconds >= 10;
+        _clientsReady = true;
+        if (seconds >= 10) ArmClientsTimer(seconds);
+        else _clientsTimer?.Stop();
+        ReloadClients();
+    }
+
+    void ClientsRefresh_Click(object sender, RoutedEventArgs e) => ReloadClients();
+
+    void ClientsAuto_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_clientsReady) return;
+        if (ClientsAuto.IsChecked == true)
+        {
+            bool ok = ZeroDialog.Show(this, new DialogSpec(
+                "定时刷新", "设置自动刷新间隔。点「确认」后才会生效。", DialogKind.Question,
+                "确认", "取消", InputLabel: "间隔（秒）", InputValue: "30"), out string text);
+            if (!ok || !int.TryParse((text ?? "").Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int sec)
+                || sec < 10 || sec > 604800)
+            {
+                _clientsReady = false;
+                ClientsAuto.IsChecked = false;
+                _clientsReady = true;
+                if (ok)
+                    ZeroDialog.Show(this, new DialogSpec("定时刷新", "间隔须在 10 到 604800 秒之间，未生效。", DialogKind.Warning, "好", null));
+                return;
+            }
+            try { ClientsStore.SetAutoRefreshSeconds(sec); }
+            catch (Exception ex)
+            {
+                AppLog.Error("已接入", ex);
+                _clientsReady = false;
+                ClientsAuto.IsChecked = false;
+                _clientsReady = true;
+                return;
+            }
+            ArmClientsTimer(sec);
+            ReloadClients();
+            return;
+        }
+        _clientsTimer?.Stop();
+        try { ClientsStore.SetAutoRefreshSeconds(0); }
+        catch (Exception ex) { AppLog.Error("已接入", ex); }
+    }
+
+    void ArmClientsTimer(int seconds)
+    {
+        _clientsTimer ??= new DispatcherTimer();
+        _clientsTimer.Stop();
+        _clientsTimer.Interval = TimeSpan.FromSeconds(Math.Max(10, seconds));
+        _clientsTimer.Tick -= ClientsTimer_Tick;
+        _clientsTimer.Tick += ClientsTimer_Tick;
+        _clientsTimer.Start();
+    }
+
+    void ClientsTimer_Tick(object? sender, EventArgs e) => ReloadClients();
+
+    void ReloadClients()
+    {
+        string? selected = (ClientsList.SelectedItem as ClientLine)?.Key;
+        List<McpClientRow> rows;
+        try { rows = ClientsStore.List().ToList(); }
+        catch (Exception ex)
+        {
+            AppLog.Error("已接入", ex);
+            rows = new List<McpClientRow>();
+        }
+        var lines = rows.Select(ClientLine.From).ToList();
+        ClientsList.ItemsSource = lines;
+        bool any = lines.Count > 0;
+        ClientsList.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
+        ClientsEmpty.Visibility = any ? Visibility.Collapsed : Visibility.Visible;
+        ClientLine? keep = selected == null ? null : lines.FirstOrDefault(x => x.Key == selected);
+        if (keep != null) ClientsList.SelectedItem = keep;
+        else ShowClientCalls(null);
+    }
+
+    void ClientsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        => ShowClientCalls(ClientsList.SelectedItem as ClientLine);
+
+    void ShowClientCalls(ClientLine? line)
+    {
+        if (line == null)
+        {
+            ClientCalls.ItemsSource = null;
+            ClientCalls.Visibility = Visibility.Collapsed;
+            return;
+        }
+        List<McpCallRow> calls;
+        try { calls = ClientsStore.RecentCalls(line.Key, 20).ToList(); }
+        catch (Exception ex)
+        {
+            AppLog.Error("已接入", ex);
+            calls = new List<McpCallRow>();
+        }
+        if (calls.Count == 0)
+        {
+            ClientCalls.ItemsSource = new[] { new CallLine { Tool = "最近没有调用记录", When = "" } };
+        }
+        else
+        {
+            ClientCalls.ItemsSource = calls.Select(c => new CallLine
+            {
+                Tool = c.Tool,
+                When = c.At.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+            }).ToList();
+        }
+        ClientCalls.Visibility = Visibility.Visible;
+    }
+
     public void SaveSnapshot(string path)
     {
-        // 截整个圆角壳（含阴影外边距）
+        // 截整个圆角壳（含阴影外边距）；先铺窗口底色，四周不留透明区域
         var root = (FrameworkElement)Content;
-        int w = Math.Max(1, (int)ActualWidth);
-        int h = Math.Max(1, (int)ActualHeight);
-        var bmp = new System.Windows.Media.Imaging.RenderTargetBitmap(w * 2, h * 2, 192, 192, PixelFormats.Pbgra32);
-        bmp.Render(root);
-        var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
-        enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bmp));
-        using var fs = System.IO.File.Create(path);
-        enc.Save(fs);
+        VisionWindow.SaveOpaquePng(root, (int)ActualWidth, (int)ActualHeight, (Brush)FindResource("WindowBg"), path);
     }
+}
+
+sealed class ClientLine
+{
+    public string Key { get; init; } = "";
+    public string Title { get; init; } = "";
+    public string Detail { get; init; } = "";
+
+    public static ClientLine From(McpClientRow row)
+    {
+        string title = string.Join(" ", new[] { row.Name, row.Version }.Where(s => !string.IsNullOrWhiteSpace(s)));
+        if (title.Length == 0) title = "未知客户端";
+        string first = row.FirstSeen.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        string last = row.LastSeen.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        string session = row.InSession ? "联调中" : "未在联调";
+        return new ClientLine
+        {
+            Key = row.Key,
+            Title = title,
+            Detail = $"{row.Kind} · {row.Access} · 首次 {first} · 最近 {last} · {row.Calls} 次 · {row.Status} · {session}",
+        };
+    }
+}
+
+sealed class CallLine
+{
+    public string Tool { get; init; } = "";
+    public string When { get; init; } = "";
 }

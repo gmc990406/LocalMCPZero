@@ -26,3 +26,9 @@ __pycache__/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# 视觉修复测试产物（截图、基线 JSON）
+tests/artifacts/
+
+# 编译时生成的版本信息（BeforeBuild 写入，不入库）
+src/ZERO/Resources/zero_build_info.json

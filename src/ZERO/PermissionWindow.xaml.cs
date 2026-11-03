@@ -181,7 +181,7 @@ public partial class PermissionWindow : UserControl, ISizeTierAware
             }
             else if (allowed && p.Key is "ui_control")
             {
-                warn = true; note = "还需要在「视觉工作台」里对具体窗口授权；登录、UAC 等安全窗口始终禁止操作。";
+                warn = true; note = "只能操作「视觉工作台」观测范围内的进程（不需要逐个窗口授权）；登录、UAC 等安全窗口始终禁止操作。";
             }
             else if (allowed && p.Key is "browser_control")
             {

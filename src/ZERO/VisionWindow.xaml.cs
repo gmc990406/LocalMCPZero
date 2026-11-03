@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -10,7 +11,8 @@ using ZERO.Services;
 
 namespace ZERO;
 
-/// <summary>视觉工作台：查看桌面窗口和控件树、授权 AI 操作指定窗口、批准 AI 的操作请求、查看操作日志、紧急停止。</summary>
+/// <summary>视觉工作台：AI 视觉任务一览（默认）、窗口观测（画面 / 控件树）、操作记录、权限范围、系统健康；批准 AI 的操作请求、紧急停止。
+/// 所有截图、控件树、日志读取都在后台线程完成，不阻塞界面；关闭窗口不会结束任何任务。</summary>
 public partial class VisionWindow : UserControl, ISizeTierAware
 {
     static readonly HashSet<string> Protected = new(StringComparer.OrdinalIgnoreCase)
@@ -25,6 +27,8 @@ public partial class VisionWindow : UserControl, ISizeTierAware
     List<WinInfo> _all = new();
     WinInfo? _win;
     string _view = "shot";
+    string _section = "tasks";
+    CancellationTokenSource? _shotCts;
     int _lastRequests = -1;
     string ScopeKey => "ui.observe_mode." + Mode;
     string ProcessesKey => "ui.allowed_processes." + Mode;
@@ -42,7 +46,7 @@ public partial class VisionWindow : UserControl, ISizeTierAware
                 "AI 将可以查看现在和以后打开的普通窗口；开启窗口操作权限后，也能操作。ZERO 自身、安全窗口、密码字段仍受保护，可随时切回指定进程或紧急停止。",
                 DialogKind.Warning, "启用全部观测"))) return;
         GovernanceStore.Set(ScopeKey, desired);
-        RefreshScope(); RefreshStatus(); ShowWindow();
+        RefreshScope(); RefreshStatus(); if (_section == "windows") ShowWindow();
     }
     void ToggleProcess(WinInfo w)
     {
@@ -65,9 +69,11 @@ public partial class VisionWindow : UserControl, ISizeTierAware
         InitializeComponent();
         _settings = settings;
         _host = host;
+        Tasks.SetModeProvider(() => Mode);
+        Tasks.Refreshed += _ => { if (_section == "health") BuildHealth(); };
         _timer.Tick += (_, _) =>
         {
-            if (Window.GetWindow(this)?.IsActive == true)
+            if (Window.GetWindow(this)?.IsActive == true && _section == "windows")
             {
                 try
                 {
@@ -80,13 +86,15 @@ public partial class VisionWindow : UserControl, ISizeTierAware
             if ((Window.GetWindow(this)?.IsActive == true) || _lastRequests != 0) { RefreshScope(); RefreshStatus(); }
         };
         Loaded += (_, _) => { LoadWindows(); RefreshScope(); RefreshStatus(); _timer.Start(); };
-        Unloaded += (_, _) => _timer.Stop();
+        Unloaded += (_, _) => { _timer.Stop(); _shotCts?.Cancel(); };
         IsVisibleChanged += (_, _) => { if (IsVisible && IsLoaded) RefreshStatus(); };
     }
 
     /// <summary>授权记录对应的访问模式：服务运行中用运行的模式，否则用主界面选中的模式</summary>
-    string Mode => _host == null ? (_settings.Mode == "full" ? "full" : "restricted")
-        : (_host.IsServiceRunning ? _host.RunningFull : _host.SelectedFull) ? "full" : "restricted";
+    /// <summary>离屏快照 / 测试用：指定访问模式，不读设置</summary>
+    public string? ModeOverride { get; set; }
+    string Mode => ModeOverride ?? (_host == null ? (_settings.Mode == "full" ? "full" : "restricted")
+        : (_host.IsServiceRunning ? _host.RunningFull : _host.SelectedFull) ? "full" : "restricted");
     string ModeText => Mode == "full" ? "全电脑访问" : "有限制";
 
     Button Btn(string text, Action onClick, bool primary = false, bool danger = false)
@@ -116,18 +124,29 @@ public partial class VisionWindow : UserControl, ISizeTierAware
         try
         {
             bool stop = GovernanceStore.GetBool("ui.stop");
+            // 红色只给「紧急停止」；「解除紧急停止」用次要按钮（浅灰底 + 深色字 + 播放图标），不再白字绿底（对比度只有约 2.2:1）
             StopText.Text = stop ? "解除紧急停止" : "紧急停止";
-            BtnStop.Background = (Brush)FindResource(stop ? "Green" : "Red");
+            BtnStop.Style = (Style)FindResource(stop ? "SecondaryButton" : "PrimaryButton");
+            BtnStop.Background = (Brush)FindResource(stop ? "ChipBg" : "Red");
+            BtnStop.Padding = new Thickness(16, 8, 16, 8);
+            var stopFg = stop ? (Brush)FindResource("TextPrimary") : Brushes.White;
+            StopText.Foreground = stopFg;
+            StopIcon.Fill = stopFg;
+            StopIcon.Data = VisualTasksPanel.IconOf(stop ? "Icon.Play" : "Icon.Stop");
+            System.Windows.Automation.AutomationProperties.SetName(BtnStop, stop ? "解除紧急停止" : "紧急停止");
+            StopButtonState = stop ? "secondary" : "danger";
             var desk = Win32.DesktopUnavailable();
-            StatusText.Text = (stop ? "⛔ 已紧急停止：AI 的所有界面和网页操作都会被拒绝。 " : "") +
+            StatusIcon.Visibility = stop ? Visibility.Visible : Visibility.Collapsed;
+            StatusText.Text = (stop ? "已紧急停止：AI 的所有界面和网页操作都会被拒绝。 " : "") +
                                $"桌面：{(desk == null ? "可用" : desk)} · " +
                                (ObserveAll ? "全部进程自动观测" : $"已选 {AllowedProcesses.Count} 个进程") + $" · {ModeText}";
-            StatusText.Foreground = (Brush)FindResource(stop ? "Red" : "TextSecondary");
+            StatusText.Foreground = (Brush)FindResource(stop ? "TextPrimary" : "TextSecondary");
             var reqs = GovernanceStore.Requests();
             if (reqs.Count != _lastRequests) BuildRequests(reqs);
             _lastRequests = reqs.Count;
-            if (_view == "grants") LoadGrants();
-            if (_view == "log") LogList.ItemsSource = GovernanceStore.UiActions(300);
+            if (_section == "grants") LoadGrants();
+            if (_section == "log") _ = LoadLogAsync();
+            if (_section == "health") BuildHealth();
         }
         catch (Exception ex) { StatusText.Text = "读取状态失败：" + ex.Message; }
     }
@@ -156,20 +175,39 @@ public partial class VisionWindow : UserControl, ISizeTierAware
             g.Children.Add(btns);
             RequestsHost.Children.Add(new Border
             {
-                Background = new SolidColorBrush(Color.FromRgb(0xFF, 0xF4, 0xE5)), CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 10, 10, 6),
+                Background = (Brush)FindResource("WarnTintBg"), CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 10, 10, 6),
                 Margin = new Thickness(0, 0, 0, 10), Child = g,
             });
         }
     }
 
+    /// <summary>紧急停止状态变化（页头按钮）；主窗口侧栏指示订阅它立即刷新</summary>
+    public static event Action? EmergencyStopChanged;
+
+    /// <summary>解除紧急停止前的确认（页头按钮、侧栏指示、托盘共用同一句话）</summary>
+    public static bool ConfirmRelease(Window? owner) =>
+        ZeroDialog.Show(owner ?? Application.Current.MainWindow, new DialogSpec("解除紧急停止？",
+            "解除后 AI 按观测范围和权限设置操作，不再需要逐窗口授权。被暂停的视觉任务不会自动继续，需要在「AI 视觉任务」里逐个恢复。",
+            DialogKind.Question, "解除"));
+
+    /// <summary>托盘或侧栏改变了紧急停止状态后刷新本页</summary>
+    public void RefreshAfterEmergencyStop()
+    {
+        _lastRequests = -1;
+        RefreshStatus();
+        _ = Tasks.RefreshAsync();
+    }
+
     void Stop_Click(object s, RoutedEventArgs e)
     {
         bool stop = !GovernanceStore.GetBool("ui.stop");
-        if (!stop && !ZeroDialog.Show(Window.GetWindow(this) ?? Application.Current.MainWindow, new DialogSpec("解除紧急停止？", "解除后 AI 按观测范围和权限设置操作，不再需要逐窗口授权。", DialogKind.Question, "解除"))) return;
+        if (!stop && !ConfirmRelease(Window.GetWindow(this))) return;
         Try(stop ? "紧急停止" : "解除紧急停止", () => GovernanceStore.EmergencyStop(stop));
+        EmergencyStopChanged?.Invoke();
         _lastRequests = -1;
         RefreshStatus();
-        ShowWindow();
+        if (_section == "windows") ShowWindow();
+        _ = Tasks.RefreshAsync();
     }
 
     // ====================== 窗口列表 ======================
@@ -200,7 +238,101 @@ public partial class VisionWindow : UserControl, ISizeTierAware
         if (IsLoaded) ApplyFilter();
     }
 
-    void Refresh_Click(object s, RoutedEventArgs e) { LoadWindows(); RefreshStatus(); ShowWindow(); }
+    void Refresh_Click(object s, RoutedEventArgs e)
+    {
+        RefreshStatus();
+        if (_section == "windows") { LoadWindows(); ShowWindow(); }
+        _ = Tasks.RefreshAsync();
+    }
+
+    // ====================== 分区 ======================
+    void Section_Click(object s, RoutedEventArgs e) => ShowSection((string)((RadioButton)s).Tag);
+
+    /// <summary>切换分区：tasks（AI 视觉任务）/ windows / log / grants / health</summary>
+    public void ShowSection(string section)
+    {
+        if (section is not ("tasks" or "windows" or "log" or "grants" or "health")) section = "tasks";
+        _section = section;
+        foreach (RadioButton rb in SectionBar.Children) rb.IsChecked = (string)rb.Tag == section;
+        Tasks.Visibility = section == "tasks" ? Visibility.Visible : Visibility.Collapsed;
+        WindowsSection.Visibility = section == "windows" ? Visibility.Visible : Visibility.Collapsed;
+        LogSection.Visibility = section == "log" ? Visibility.Visible : Visibility.Collapsed;
+        GrantsSection.Visibility = section == "grants" ? Visibility.Visible : Visibility.Collapsed;
+        HealthSection.Visibility = section == "health" ? Visibility.Visible : Visibility.Collapsed;
+        if (section == "windows") { LoadWindows(); ShowWindow(); }
+        if (section == "log") _ = LoadLogAsync();
+        if (section == "grants") { RefreshScope(); LoadGrants(); }
+        if (section == "health") { BuildHealth(); _ = Tasks.RefreshAsync(); }
+    }
+
+    /// <summary>托盘通知点击：定位到对应的视觉会话</summary>
+    public void SelectVisualSession(string sid)
+    {
+        ShowSection("tasks");
+        Tasks.SelectSession(sid);
+    }
+
+    public VisualTasksPanel TasksPanel => Tasks;
+
+    CancellationTokenSource? _logCts;
+    async Task LoadLogAsync()
+    {
+        _logCts?.Cancel();
+        var cts = _logCts = new CancellationTokenSource();
+        try
+        {
+            var list = await Task.Run(() => GovernanceStore.UiActions(300), cts.Token);
+            if (!cts.IsCancellationRequested) LogList.ItemsSource = list;
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { AppLog.Error("视觉操作记录", ex); }
+    }
+
+    void BuildHealth()
+    {
+        HealthHost.Children.Clear();
+        void Line(string label, string value, string color = "TextPrimary")
+        {
+            var g = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.Children.Add(new TextBlock { Text = label, FontSize = 12, Foreground = (Brush)FindResource("TextTertiary") });
+            var v = new TextBlock { Text = value, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Foreground = (Brush)FindResource(color) };
+            Grid.SetColumn(v, 1);
+            g.Children.Add(v);
+            HealthHost.Children.Add(g);
+        }
+        HealthHost.Children.Add(new TextBlock { Text = "系统健康", FontSize = 15, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 12) });
+        var snap = Tasks.LastSnapshot;
+        var h = snap?.Health;
+        if (h is { Fresh: true })
+        {
+            Line("MCP 服务", $"正常 · 心跳 {h.AgeSeconds:0} 秒前 · 进程 {h.Pid}", "Green");
+            Line("Helper 进程", $"{h.Helpers} 个（后台 UIA 执行，卡住会被替换）");
+            Line("浏览器实例", $"{h.Browsers} 个（受控浏览器 / CDP）");
+        }
+        else
+        {
+            Line("MCP 服务", h == null ? "未知 / 等待重接（没有收到心跳：服务可能未启动）" : $"未知 / 等待重接（最后心跳 {VisualSessionStore.Fmt(h.Ts)}）", "Orange");
+            Line("Helper 进程", "未知");
+            Line("浏览器实例", "未知");
+        }
+        if (snap != null)
+        {
+            var st = snap.Stats;
+            Line("视觉会话", $"运行 {st.Running} · 观察 {st.Observing} · 等待 {st.Waiting} · 恢复 {st.Recovering} · 疑似失联 {st.Disconnected} · 完成 {st.Completed} · 失败/取消/遗弃 {st.Failed}（24 小时）",
+                 st.Disconnected > 0 ? "Orange" : "TextPrimary");
+            Line("新鲜度规则", $"活动 {snap.ActiveSeconds:0} 秒内为「最近活动」，{snap.IdleSeconds:0} 秒内为「空闲/等待确认」，超过视为疑似失联");
+            Line("视觉会话功能", snap.Enabled ? "已开启" : "已关闭（visual_sessions.enabled = 0）", snap.Enabled ? "TextPrimary" : "Orange");
+            Line("紧急停止", snap.Stopped ? "生效中：AI 的界面和网页操作全部被拒绝" : "未启用", snap.Stopped ? "Red" : "TextPrimary");
+            if (snap.Error != null) Line("数据", snap.Error, "Orange");
+        }
+        var desk = Win32.DesktopUnavailable();
+        Line("桌面", desk == null ? "可用（截图和后台 UIA 可用）" : desk, desk == null ? "TextPrimary" : "Orange");
+        Line("观测范围", (ObserveAll ? "全部进程" : $"指定进程 {AllowedProcesses.Count} 个") + " · " + ModeText);
+        HealthHost.Children.Add(new TextBlock { Text = "关闭视觉工作台或主窗口不会结束 AI 任务；服务中断时，任务状态显示为「未知 / 等待重接」，恢复后自动刷新。",
+                                                FontSize = 11.5, Foreground = (Brush)FindResource("TextTertiary"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) });
+    }
 
     void WinList_SelectionChanged(object s, SelectionChangedEventArgs e)
     {
@@ -213,11 +345,7 @@ public partial class VisionWindow : UserControl, ISizeTierAware
     {
         ShotBox.Visibility = _view == "shot" ? Visibility.Visible : Visibility.Collapsed;
         TreeList.Visibility = _view == "tree" ? Visibility.Visible : Visibility.Collapsed;
-        GrantsView.Visibility = _view == "grants" ? Visibility.Visible : Visibility.Collapsed;
-        LogList.Visibility = _view == "log" ? Visibility.Visible : Visibility.Collapsed;
         WinButtons.Children.Clear();
-        if (_view == "grants") LoadGrants();
-        if (_view == "log") LogList.ItemsSource = GovernanceStore.UiActions(300);
         var w = _win;
         if (w == null)
         {
@@ -238,26 +366,33 @@ public partial class VisionWindow : UserControl, ISizeTierAware
                        (prot ? " · 受保护" : observable ? " · AI 可观测" : " · 未加入 AI 可观测范围") +
                        (w.Minimized ? " · 最小化（截图可能不可用）" : "");
         WinMeta.Foreground = (Brush)FindResource(observable ? "Orange" : "TextSecondary");
-        WinButtons.Children.Add(Btn("刷新画面", Capture));
+        WinButtons.Children.Add(Btn("刷新画面", () => _ = CaptureAsync()));
         WinButtons.Children.Add(Btn("读取控件树", () => _ = LoadTree()));
         if (alive && !prot && !ObserveAll)
             WinButtons.Children.Add(Btn(observable ? "移出观测" : "加入观测",
                 () => ToggleProcess(w), primary: !observable, danger: observable));
-        if (_view == "shot") Capture();
+        if (_view == "shot") _ = CaptureAsync();
     }
 
-    void Capture()
+    /// <summary>截图在后台线程完成（切换窗口时取消上一次），只把位图交给界面线程</summary>
+    async Task CaptureAsync()
     {
         var w = _win;
         if (w == null) return;
+        _shotCts?.Cancel();
+        var cts = _shotCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        ShotHint.Text = Shot.Source == null ? "正在截取画面…" : ShotHint.Text;
         try
         {
-            var img = Win32.Capture(w.Hwnd);
+            var img = await Task.Run(() => Win32.Capture(w.Hwnd), cts.Token);
+            if (cts.IsCancellationRequested || _win?.Hwnd != w.Hwnd) return;
             Shot.Source = Win32.ToBitmap(img);
             ShotHint.Text = w.Minimized ? "窗口最小化时可能显示缓存帧，可使用控件树查看实时状态。" : "";
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
+            if (_win?.Hwnd != w.Hwnd) return;
             Shot.Source = null;
             ShotHint.Text = "无法截取画面：" + ex.Message + (Win32.DesktopUnavailable() is { } d ? "\n" + d : "");
         }
@@ -305,7 +440,7 @@ public partial class VisionWindow : UserControl, ISizeTierAware
             if (g.Active)
             {
                 var id = g.Id;
-                var b = Btn("撤销", () => { Try($"撤销授权 {id}", () => GovernanceStore.RevokeGrant(id)); RefreshStatus(); ShowWindow(); }, danger: true);
+                var b = Btn("撤销", () => { Try($"撤销授权 {id}", () => GovernanceStore.RevokeGrant(id)); RefreshStatus(); }, danger: true);
                 Grid.SetColumn(b, 1);
                 row.Children.Add(b);
             }
@@ -317,17 +452,36 @@ public partial class VisionWindow : UserControl, ISizeTierAware
 
     public void SelectFirstForPreview(string? titleContains = null)
     {
+        ShowSection("windows");
         var w = WinList.Items.OfType<WinInfo>().FirstOrDefault(x => titleContains == null || x.Title.Contains(titleContains, StringComparison.OrdinalIgnoreCase));
         if (w != null) WinList.SelectedItem = w;
     }
+
+    /// <summary>测试导出：页头紧急停止按钮当前样式（danger = 红底白字；secondary = 解除用的次要按钮）</summary>
+    public string StopButtonState { get; private set; } = "danger";
 
     public void SaveSnapshot(string path)
     {
         var root = (FrameworkElement)Content;
         int w = (int)(root.ActualWidth + root.Margin.Left + root.Margin.Right);
         int h = (int)(root.ActualHeight + root.Margin.Top + root.Margin.Bottom);
+        SaveOpaquePng(root, w, h, (Brush)FindResource("WindowBg"), path);
+    }
+
+    /// <summary>快照：先铺窗口底色再画界面，PNG 四周不留透明区域（2 倍分辨率）</summary>
+    public static void SaveOpaquePng(Visual root, int w, int h, Brush background, string path)
+    {
+        w = Math.Max(1, w); h = Math.Max(1, h);
+        var ui = new System.Windows.Media.Imaging.RenderTargetBitmap(w * 2, h * 2, 192, 192, PixelFormats.Pbgra32);
+        ui.Render(root);
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            dc.DrawRectangle(background, null, new Rect(0, 0, w, h));
+            dc.DrawImage(ui, new Rect(0, 0, w, h));
+        }
         var bmp = new System.Windows.Media.Imaging.RenderTargetBitmap(w * 2, h * 2, 192, 192, PixelFormats.Pbgra32);
-        bmp.Render(root);
+        bmp.Render(dv);
         var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
         enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bmp));
         using var fs = System.IO.File.Create(path);
@@ -339,6 +493,6 @@ public partial class VisionWindow : UserControl, ISizeTierAware
         if (ListCol != null) ListCol.Width = new GridLength(visionList);
         if (ShotBox != null) ShotBox.MinHeight = shotMin;
         if (ListGap != null) ListGap.Width = new GridLength(gap);
-    
+        Tasks?.ApplySizeTier(listCol, gap, shotMin);
     }
 }

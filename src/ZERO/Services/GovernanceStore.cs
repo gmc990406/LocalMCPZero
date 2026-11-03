@@ -34,7 +34,7 @@ public sealed class GovTask
     public string Payload { get; init; } = "";
     public long ActivityCalls { get; init; }
 
-    public string KindText => Kind switch { "manual_plan" => "计划任务", "ui_validation" => "界面验证", "memory_review" => "记忆维护", _ => Kind };
+    public string KindText => Kind switch { "manual_plan" => "计划任务", "ui_validation" => "界面验证", "memory_review" => "记忆维护", "liantiao" => "联调任务", _ => Kind };
     public string StateText => GovernanceStore.StateText(State);
     public string ScopeText => Scope switch { "full" => "全电脑访问", "restricted" => "有限制", "mixed" => "跨模式", _ => "所有模式" };
     public string ApprovalText => Approval switch { "pending" => "待批准", "approved" => "已批准", "rejected" => "已驳回", _ => "" };
@@ -467,7 +467,7 @@ public static class GovernanceStore
         string? tmp = null;
         if (content != null)
         {
-            tmp = Path.Combine(Path.GetTempPath(), $"zero-content-{Guid.NewGuid():N}.txt");
+            tmp = Path.Combine(StoragePaths.Category("temp"), $"zero-content-{Guid.NewGuid():N}.txt");
             File.WriteAllText(tmp, content, new UTF8Encoding(false));
             args.Add("--content-file"); args.Add(tmp);
         }

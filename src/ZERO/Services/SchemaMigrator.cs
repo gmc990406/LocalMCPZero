@@ -59,10 +59,19 @@ public static class SchemaMigrator
                 var bak = $"{dbPath}.bak-v{v}";
                 if (!File.Exists(bak))
                 {
-                    using var dest = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = bak, Pooling = false }.ToString());
-                    dest.Open();
-                    c.BackupDatabase(dest);
-                    AppLog.Write("数据", $"{Path.GetFileName(dbPath)} 升级前已备份：{Path.GetFileName(bak)}");
+                    string chk;
+                    using (var dest = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = bak, Pooling = false }.ToString()))
+                    {
+                        dest.Open();
+                        c.BackupDatabase(dest);
+                        chk = Integrity(dest);
+                    }
+                    if (chk != "ok")      // 备份不完整（或源库已损坏）：不升级，原库不动
+                    {
+                        try { File.Move(bak, bak + ".bad", true); } catch (IOException) { }
+                        throw new InvalidOperationException($"{Path.GetFileName(dbPath)} 升级前备份的完整性检查未通过（{chk}），已停止升级，原库未改动");
+                    }
+                    AppLog.Write("数据", $"{Path.GetFileName(dbPath)} 升级前已备份：{Path.GetFileName(bak)}（integrity_check=ok）");
                 }
             }
         }
@@ -88,6 +97,17 @@ public static class SchemaMigrator
             Exec(c, $"PRAGMA user_version={target}", t);
         }
         t.Commit();
-        if (v < target) AppLog.Write("数据", $"{Path.GetFileName(dbPath)} 已升级到 v{target}");
+        if (v < target) AppLog.Write("数据", $"{Path.GetFileName(dbPath)} 已升级到 v{target}（quick_check={Integrity(c, true)}）");
+    }
+
+    /// <summary>PRAGMA integrity_check / quick_check：完好时返回 "ok"，否则返回前几条问题（与 zero_gov.integrity 一致）</summary>
+    public static string Integrity(SqliteConnection c, bool quick = false)
+    {
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = quick ? "PRAGMA quick_check" : "PRAGMA integrity_check";
+        using var r = cmd.ExecuteReader();
+        var rows = new List<string>();
+        while (r.Read() && rows.Count < 5) rows.Add(r.GetString(0));
+        return rows.Count == 0 ? "ok" : string.Join("; ", rows);
     }
 }

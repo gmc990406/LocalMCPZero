@@ -22,11 +22,7 @@ public static class AppLog
             File.AppendAllText(f, "");
             return f;
         }
-        try { FilePath = Try(Path.Combine(AppContext.BaseDirectory, "logs")); }
-        catch
-        {
-            FilePath = Try(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZERO", "logs"));
-        }
+        FilePath = Try(StoragePaths.Category("logs"));
         try   // 超过 5 MB 时轮换
         {
             var fi = new FileInfo(FilePath);

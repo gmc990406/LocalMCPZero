@@ -41,6 +41,8 @@
   <StreamGeometry x:Key="Icon.Overview">M4.5 5.5h15a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17V7a1.5 1.5 0 0 1 1.5-1.5z M7 9.5h4v3H7zM13 9.5h4v3h-4zM7 14h10</StreamGeometry>
   <!-- 权限 · 侧栏·权限；托盘·权限 · grid 24×24 -->
   <StreamGeometry x:Key="Icon.Permissions">M12 3.5l7 3v5.2c0 4.2-2.8 7.1-7 8.8-4.2-1.7-7-4.6-7-8.8V6.5l7-3z M9.2 12.1l1.9 1.9 3.7-3.7</StreamGeometry>
+  <!-- 联调 · 侧栏·联调；托盘·联调 · 两端节点与往返连线 · grid 24×24 -->
+  <StreamGeometry x:Key="Icon.Liantiao">M3.5 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0z M15.5 17a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0z M8.5 7H14a3 3 0 0 1 3 3v4.5 M15.5 17H10a3 3 0 0 1-3-3V9.5</StreamGeometry>
   <!-- 记忆库 · 侧栏·记忆库；托盘·记忆库 · grid 24×24 -->
   <StreamGeometry x:Key="Icon.Memory">M7 5.5h10a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z M8.5 9.5h7M8.5 12.5h7M8.5 15.5h4.5</StreamGeometry>
   <!-- 治理中心 · 侧栏·治理中心；托盘·治理中心 · grid 24×24 -->
@@ -49,6 +51,8 @@
   <StreamGeometry x:Key="Icon.Vision">M3.5 12s3.2-5.5 8.5-5.5S20.5 12 20.5 12 17.3 17.5 12 17.5 3.5 12 3.5 12z M12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z</StreamGeometry>
   <!-- 历史记录 · 侧栏·历史；托盘·历史 · grid 24×24 -->
   <StreamGeometry x:Key="Icon.History">M12 4.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15z M12 8v4.2l2.8 1.8</StreamGeometry>
+  <!-- 已接入 · 侧栏·已接入；托盘·已接入 · 两个来访的人 · grid 24×24 -->
+  <StreamGeometry x:Key="Icon.Clients">M6.1 8.4a2.1 2.1 0 1 0 4.2 0 2.1 2.1 0 1 0-4.2 0z M14.6 7.6a1.8 1.8 0 1 0 3.6 0 1.8 1.8 0 1 0-3.6 0z M4.2 18.4c.4-2.7 1.9-4 3.9-4s3.5 1.3 3.9 4 M13.1 17.5c.45-2.1 1.85-3.2 3.5-3.2 1.75 0 3.15 1.15 3.6 3.2</StreamGeometry>
   <!-- 概览 · 治理页签·概览 · grid 24×24 -->
   <StreamGeometry x:Key="Icon.GovOverview">M5.5 16.5V11M10 16.5V7.5M14.5 16.5v-5M19 16.5V9 M4.5 18.5h15</StreamGeometry>
   <!-- 记忆治理 · 治理页签·记忆治理 · grid 24×24 -->
@@ -111,4 +115,12 @@
   <StreamGeometry x:Key="Icon.Circle">M12 4.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15z</StreamGeometry>
   <!-- 步骤进行中 · Setup 等待框·运行中 · grid 24×24 · 描边开口环（非实心） -->
   <StreamGeometry x:Key="Icon.Ring">M12 4.5a7.5 7.5 0 1 1-5.3 12.8</StreamGeometry>
+
+  <!-- 视觉任务状态 · 设计稿交付（new_icons.xaml，原样粘贴）· grid 24×24 · 描边，用 ZeroIconPath -->
+  <!-- 暂停 · 已暂停 -->
+  <StreamGeometry x:Key="Icon.Pause">M9.5 7.5v9M14.5 7.5v9</StreamGeometry>
+  <!-- 需要用户 · 等待用户介入 -->
+  <StreamGeometry x:Key="Icon.Hand">M10.1 11.5V7.35a1.35 1.35 0 0 0-2.7 0V15 M10.1 11V5.35a1.35 1.35 0 0 1 2.7 0V11 M12.8 11V6.15a1.35 1.35 0 0 1 2.7 0V11.5 M15.5 11.5V8.35a1.35 1.35 0 0 1 2.7 0V14.5c0 3.3-2.6 6-5.9 6h-.8c-1.7 0-3.2-.8-4.2-2.1L4.4 15.3a1.3 1.3 0 0 1 2-1.65L7.4 15</StreamGeometry>
+  <!-- 超时/放弃 · 计时表（表盘 + 顶部按钮 + 指针；顶部按钮用于与 Icon.History 区分） -->
+  <StreamGeometry x:Key="Icon.Clock">M12 6a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M10.25 3.75h3.5M12 3.75V6 M12 9.5V13h3</StreamGeometry>
 </ResourceDictionary>

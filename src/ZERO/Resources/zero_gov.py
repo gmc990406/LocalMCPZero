@@ -18,7 +18,9 @@ CATEGORY_TEXT = {"duplicate": "完全重复", "near_duplicate": "近似重复", 
                  "inactive": "长期未被检索", "stale": "长期未更新", "expired": "已过期", "conflict": "可能矛盾"}
 SELF_KINDS = ("manual_plan", "ui_validation")      # AI 自己登记、自己执行的任务
 STATE_TEXT = {"draft": "草稿", "queued": "待领取", "leased": "已领取", "running": "进行中", "review_required": "待用户审核",
-              "completed": "已完成", "deferred": "已搁置", "failed": "失败", "cancelled": "已取消"}
+              "completed": "已完成", "deferred": "已搁置", "failed": "失败", "cancelled": "已取消",
+              "abandoned": "已超时/疑似遗弃"}
+GRACE_MINUTES = 30      # 计划任务租约过期后的宽限期：原执行者仍可用原 task_handle 结束任务（策略 task.expiry_grace_minutes）
 
 
 class GovError(Exception):
@@ -73,6 +75,12 @@ def ro(path: str):
 
 
 # ======================= 迁移 =======================
+def integrity(c, quick: bool = False) -> str:
+    """PRAGMA integrity_check / quick_check：完好时返回 "ok"，否则返回前几条问题"""
+    rows = c.execute("PRAGMA quick_check" if quick else "PRAGMA integrity_check").fetchmany(5)
+    return "; ".join(str(r[0]) for r in rows) or "ok"
+
+
 def migrate(path: str, which: str, log=lambda m: None) -> int:
     """把数据库升级到 SCHEMA[which]["version"]。已有数据的库升级前先备份为 <库>.bak-v<旧版本>（每个旧版本只备份一次，不覆盖）。
     失败时回滚并抛出异常（调用方必须停用相关功能，不能把迁移失败当成空库继续使用）。"""
@@ -93,9 +101,14 @@ def migrate(path: str, which: str, log=lambda m: None) -> int:
                 b = sqlite3.connect(str(bak))
                 try:
                     c.backup(b)
+                    chk = integrity(b)
                 finally:
                     b.close()
-                log(f"{p.name} 升级前已备份：{bak.name}")
+                if chk != "ok":         # 备份不完整（或源库已损坏）：不升级，保留原库不动
+                    with contextlib.suppress(OSError):
+                        bak.rename(bak.with_name(bak.name + ".bad"))
+                    raise RuntimeError(f"{p.name} 升级前备份的完整性检查未通过（{chk[:200]}），已停止升级，原库未改动")
+                log(f"{p.name} 升级前已备份：{bak.name}（integrity_check=ok）")
         c.execute("BEGIN IMMEDIATE")
         try:
             v = c.execute("PRAGMA user_version").fetchone()[0]     # 拿到写锁后再确认一次（另一个进程可能刚升级完）
@@ -117,7 +130,8 @@ def migrate(path: str, which: str, log=lambda m: None) -> int:
                 c.execute("ROLLBACK")
             raise
         if v < target:
-            log(f"{p.name} 已升级到 v{target}")
+            chk = integrity(c, quick=True)
+            log(f"{p.name} 已升级到 v{target}（quick_check={chk[:80]}）")
         return target
     finally:
         c.close()
@@ -358,16 +372,25 @@ def task_public(r, with_token=False) -> dict:
     return d
 
 
-def requeue_expired(c) -> int:
-    """租约过期的任务：维护任务重新排队（超过重试上限进入失败/死信），AI 自己登记的计划任务标记为搁置"""
+def requeue_expired(c, grace_minutes: float = GRACE_MINUTES) -> int:
+    """租约过期的任务：维护任务重新排队（超过重试上限进入失败/死信）；
+    AI 自己登记的计划任务标记为 abandoned（已超时/疑似遗弃），保留 task_handle，宽限期内原执行者仍可 task_complete，
+    宽限期过后作废 task_handle。由 server.py 的后台清扫线程定期调用，与 14 天的记忆维护周期无关。"""
     t = now()
     n = 0
+    for r in c.execute("SELECT id FROM governance_tasks WHERE state='abandoned' AND lease_token!='' AND lease_until>0 AND lease_until<?",
+                       (t - grace_minutes * 60,)).fetchall():
+        c.execute("UPDATE governance_tasks SET lease_token='', updated_at=?, revision=revision+1 WHERE id=?", (t, r["id"]))
+        _tev(c, r["id"], "grace_expired", "system", f"超过 {grace_minutes:g} 分钟宽限期，task_handle 已作废")
+        n += 1
     for r in c.execute("SELECT id, kind, attempts, max_attempts FROM governance_tasks WHERE state IN ('leased','running') AND lease_until>0 AND lease_until<?",
                        (t,)).fetchall():
+        if r["kind"] == "liantiao":
+            continue
         if r["kind"] in SELF_KINDS:
-            c.execute("UPDATE governance_tasks SET state='deferred', lease_token='', updated_at=?, revision=revision+1, last_error=? WHERE id=?",
-                      (t, "LEASE_EXPIRED：执行者长时间没有活动", r["id"]))
-            _tev(c, r["id"], "lease_expired", "system", "计划任务已搁置")
+            c.execute("UPDATE governance_tasks SET state='abandoned', updated_at=?, revision=revision+1, last_error=? WHERE id=?",
+                      (t, f"LEASE_EXPIRED：执行者超过租约时间没有活动（{grace_minutes:g} 分钟宽限期内仍可用原 task_handle 结束任务）", r["id"]))
+            _tev(c, r["id"], "lease_expired", "system", "计划任务已超时，标记为疑似遗弃")
         elif r["attempts"] >= r["max_attempts"]:
             c.execute("UPDATE governance_tasks SET state='failed', lease_token='', updated_at=?, revision=revision+1, last_error=? WHERE id=?",
                       (t, "LEASE_EXPIRED：多次领取后都没有完成，已达重试上限", r["id"]))
@@ -436,13 +459,24 @@ def task_list(gov: str, mode=None, state: str = "", kind: str = "", limit: int =
         return c.execute(sql, ps).fetchall()
 
 
-def _lease(c, tid: str, token: str, mode):
+def _lease(c, tid: str, token: str, mode, grace_minutes: float = 0):
+    """校验 lease_token。grace_minutes>0：AI 自己登记的计划任务在租约过期（含已标记 abandoned）后的宽限期内仍可由原执行者结束"""
     r = task_get(None, tid, mode, c=c)
+    if r["state"] == "abandoned" and not r["lease_token"]:
+        raise GovError("LEASE_EXPIRED", f"任务 {tid} 已超时并超过宽限期，task_handle 已作废", ["用 task_create 重新登记任务"])
     if not token or r["lease_token"] != token:
         raise GovError("LEASE_INVALID", f"任务 {tid} 的 lease_token 不正确或已被其他执行者领取", ["用 task_get / governance_status 查看任务当前状态"])
+    late = bool(r["lease_until"] and r["lease_until"] < now())
+    in_grace = (grace_minutes > 0 and r["kind"] in SELF_KINDS and late and now() <= r["lease_until"] + grace_minutes * 60)
+    if r["state"] == "abandoned":
+        if in_grace:
+            return r
+        raise GovError("LEASE_EXPIRED", f"任务 {tid} 已超时（疑似遗弃）", ["用 task_create 重新登记任务"])
     if r["state"] not in ("leased", "running"):
         raise GovError("LEASE_INVALID", f"任务 {tid} 当前状态为 {STATE_TEXT.get(r['state'], r['state'])}，不能继续操作")
-    if r["lease_until"] and r["lease_until"] < now():
+    if late and not in_grace:
+        if r["kind"] in SELF_KINDS:
+            raise GovError("LEASE_EXPIRED", f"任务 {tid} 的租约已过期", ["用 task_create 重新登记任务"])
         raise GovError("LEASE_EXPIRED", f"任务 {tid} 的租约已过期，任务会重新排队", ["重新调用 governance_claim 领取"])
     return r
 
@@ -492,11 +526,15 @@ def task_release(gov: str, tid: str, token: str, mode: str, actor: dict, reason:
         _tev(c, tid, "released", actor.get("display", ""), reason)
 
 
-def task_update(gov: str, tid: str, token: str, mode: str, actor: dict, phase=None, plan=None, note: str = "", lease_minutes: int = 120):
+def task_update(gov: str, tid: str, token: str, mode: str, actor: dict, phase=None, plan=None, note: str = "", lease_minutes: int = 120,
+                grace_minutes: float = GRACE_MINUTES):
     with tx(gov) as c:
-        _lease(c, tid, token, mode)
+        r = _lease(c, tid, token, mode, grace_minutes)
         t = now()
         sets, ps = ["heartbeat_at=?", "lease_until=?", "updated_at=?", "revision=revision+1"], [t, t + lease_minutes * 60, t]
+        if r["state"] == "abandoned" or (r["lease_until"] and r["lease_until"] < t):      # 宽限期内原执行者回来续期：恢复为进行中
+            sets.append("state='running'"); sets.append("last_error=''")
+            _tev(c, tid, "resumed_after_expiry", actor.get("display", ""), "宽限期内由原执行者续期")
         if phase is not None:
             sets.append("phase=?"); ps.append(str(phase)[:100])
         if plan is not None:
@@ -507,18 +545,35 @@ def task_update(gov: str, tid: str, token: str, mode: str, actor: dict, phase=No
         return c.execute(f"SELECT {TASK_COLS} FROM governance_tasks WHERE id=?", (tid,)).fetchone()
 
 
-def task_complete(gov: str, tid: str, token: str, mode: str, actor: dict, result: str = "", evidence: str = "", failed: bool = False):
+def task_complete(gov: str, tid: str, token: str, mode: str, actor: dict, result: str = "", evidence: str = "", failed: bool = False,
+                  grace_minutes: float = GRACE_MINUTES):
     with tx(gov) as c:
-        r = _lease(c, tid, token, mode)
+        r = _lease(c, tid, token, mode, grace_minutes)
         if r["kind"] == "memory_review":
             raise GovError("USE_SUBMIT", "记忆维护任务请用 governance_submit 提交结构化结论")
         res = {"result": result[:4000], "evidence": evidence[:4000], "activity_calls": r["activity_calls"],
                "verified": r["activity_calls"] > 0, "note": "activity_calls 是 ZERO 服务端记录到的、任务进行期间该执行者的工具调用次数"}
+        if r["state"] == "abandoned" or (r["lease_until"] and r["lease_until"] < now()):
+            res["completed_in_grace"] = True
         st = "failed" if failed else "completed"
         c.execute("UPDATE governance_tasks SET state=?, lease_token='', lease_until=0, result_json=?, updated_at=?, revision=revision+1 WHERE id=?",
                   (st, json.dumps(res, ensure_ascii=False), now(), tid))
         _tev(c, tid, st, actor.get("display", ""), result[:500])
         return res
+
+
+def sweep_expired(gov: str, grace_minutes: float = GRACE_MINUTES) -> int:
+    """定期清扫（server.py 后台线程 / ZERO 界面定时器）：租约过期的任务按 requeue_expired 规则处理"""
+    with tx(gov) as c:
+        return requeue_expired(c, grace_minutes)
+
+
+def unfinished_tasks(gov: str, key: str, grace_minutes: float = GRACE_MINUTES) -> list:
+    """调用方自己登记、尚未结束的计划任务（进行中，或已超时但仍在宽限期内）"""
+    with ro(gov) as c:
+        return c.execute("SELECT id, title, state, lease_until FROM governance_tasks WHERE kind IN ('manual_plan','ui_validation') AND claimed_key=?"
+                         " AND (state='running' OR (state='abandoned' AND lease_token!='' AND lease_until>?)) ORDER BY updated_at DESC LIMIT 5",
+                         (key, now() - grace_minutes * 60)).fetchall()
 
 
 def active_task(gov: str, key: str):
@@ -545,7 +600,7 @@ def task_user_action(gov: str, tid: str, action: str, actor: dict, reason: str =
                 raise GovError("INVALID_STATE", "任务已结束")
             c.execute("UPDATE governance_tasks SET state='cancelled', lease_token='', lease_until=0, updated_at=?, revision=revision+1 WHERE id=?", (t, tid))
         elif action == "requeue":
-            if r["state"] not in ("failed", "cancelled", "deferred", "review_required"):
+            if r["state"] not in ("failed", "cancelled", "deferred", "review_required", "abandoned"):
                 raise GovError("INVALID_STATE", "只有失败、取消、搁置或待审核的任务可以重新排队")
             nxt = "queued"
             c.execute("UPDATE governance_tasks SET state=?, attempts=0, lease_token='', claimed_key='', lease_until=0, last_error='', updated_at=?,"
