@@ -1622,7 +1622,8 @@ def visual_batch(visual_session_id: str, steps: list[dict] | str, batch_id: str 
             if prev.get("ok"):
                 return _j(out)
             raise _err(prev.get("code") or "BATCH_FAILED", "相同 batch_id 已执行过（上次未全部完成），ZERO 不会重复执行；以下是上次的结果",
-                       ["读 failed 和 not_executed，visual_observe 确认界面后用新的 batch_id 提交剩余步骤"], False, sid, r["state"], **out)
+                       ["读 failed 和 not_executed，visual_observe 确认界面后用新的 batch_id 提交剩余步骤"], False, sid, r["state"],
+                       **{k: v for k, v in out.items() if k not in ("ok", "code", "message", "msg", "nxt", "retryable", "sid", "state")})
         # ---------- 整批校验：任何一项不过，一步也不执行 ----------
         if not 1 <= len(sl) <= BATCH_MAX_STEPS:
             raise _err("BAD_ARGUMENT", f"一次最多 {BATCH_MAX_STEPS} 步（本次 {len(sl)} 步），一步也没有执行；请拆成多个 batch", sid=sid, state=st)

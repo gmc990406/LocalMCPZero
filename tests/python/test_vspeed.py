@@ -271,7 +271,8 @@ def test_ac19_ac26_rate_tiers(win):
         assert e["code"] == "RATE_LIMITED" and float(e["retry_after_s"]) > 0, e
         # 观察类不受 120 档影响；无副作用步骤也不计入
         call(i, "visual_observe", {"visual_session_id": sid}, ha)
-        r = call(i, "visual_batch", {"visual_session_id": sid, "steps": [{"action": "scroll_into_view", "selector": "id=1001"}]}, ha)
+        r = call(i, "visual_batch", {"visual_session_id": sid, "steps": [{"action": "set_value", "selector": "id=1001", "value": "y",
+                                                                           "expected": "value = y", "side_effect": "none"}]}, ha)
         assert r["ok"] and r["rate"]["side_effect_counted"] == 0
         # AC-26：旧键改为 200 后，连续 31 次 visual_step 不被旧键拒绝（新会话标识，避开上面的计数）
         setting(i, "ui.max_actions_per_min", "200")

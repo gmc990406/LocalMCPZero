@@ -4,7 +4,7 @@
 
 ## 限速口径（务必先读）
 
-- **单步 `visual_step` 仍受 `ui.max_actions_per_min`（默认每分钟 30 次）限制**，与 `ui_action` / `browser_action` 共用这个旧键；旧键默认值不变。
+- **单步 visual_step 仍受 ui.max_actions_per_min（默认每分钟 30 次）限制**，与 `ui_action` / `browser_action` 共用这个旧键；旧键默认值不变。
 - **多步操作优先使用 visual_batch**：一次最多 10 步、每步带 expected、失败即停。`visual_batch` 按步计数，不受旧键限制，走两个新键：
   - `ui.max_side_effect_actions_per_min`（默认 120）：batch 中有副作用的步骤；
   - `ui.max_observe_per_min`（默认 0 = 不限）：`visual_observe` 和 batch 中无副作用的步骤（scroll_into_view / scroll / wait / expand / collapse / canvas_wheel）。
