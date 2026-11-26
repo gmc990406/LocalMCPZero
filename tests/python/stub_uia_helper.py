@@ -6,7 +6,9 @@ selector：
   crash    —— 往 stderr 写一行（含假 Token，验证脱敏）后以退出码 3 退出（→ HELPER_CRASH）
   garbage  —— 输出无法解析的内容（→ UIA_ERROR）
   fgchange —— act 成功，但报告 foreground_changed=true（模拟动作把目标窗口带到前台，验证 visual.foreground_changed_policy）
+  never    —— wait 一直不满足：直到 timeout_ms 到期（TIMEOUT）或 stop_file 出现（EMERGENCY_STOP，视觉提速 BR-15）
 其他 tree/find/wait 请求立即返回 ok。
+batch 命令（视觉提速 §6.7）：逐个子步按上面的 selector 规则模拟（子步 selector 或其 wait.selector 为 hang 时卡死）。
 """
 import ctypes
 import json
@@ -27,6 +29,38 @@ def _wait_parent(limit_s: float):
     time.sleep(limit_s)
 
 
+def _wait_never(q: dict) -> dict:
+    end = time.time() + (q.get("timeout_ms") or 5000) / 1000
+    stop = q.get("stop_file") or ""
+    while time.time() < end:
+        if stop and os.path.exists(stop):
+            return {"ok": False, "code": "EMERGENCY_STOP", "message": "stub: stop_file"}
+        time.sleep(0.03)
+    return {"ok": False, "code": "TIMEOUT", "message": "stub: never"}
+
+
+def _batch(q: dict) -> dict:
+    res = []
+    stop = q.get("stop_file") or ""
+    for i, sp in enumerate(q.get("steps") or []):
+        if stop and os.path.exists(stop):
+            return {"ok": True, "batch_ok": False, "stopped": "emergency_stop", "failed_index": i, "code": "EMERGENCY_STOP", "results": res}
+        w = sp.get("wait") or {}
+        if "hang" in (sp.get("selector"), w.get("selector")):
+            _wait_parent(60)
+            sys.exit(0)
+        r = {"ok": True, "action": sp.get("action"), "method": "stub", "dispatched": True, "elapsed_ms": 1}
+        if w:
+            wr = _wait_never(dict(w, stop_file=stop)) if w.get("selector") in ("never", "timeout") else {"ok": True, "state": w.get("state")}
+            if not wr["ok"]:
+                r.update(ok=False, code=wr["code"], message=wr["message"])
+                res.append(r)
+                return {"ok": True, "batch_ok": False, "failed_index": i, "code": wr["code"], "results": res,
+                        "stopped": "emergency_stop" if wr["code"] == "EMERGENCY_STOP" else None}
+        res.append(r)
+    return {"ok": True, "batch_ok": True, "results": res, "stopped": None}
+
+
 def main():
     for line in sys.stdin:
         line = line.strip()
@@ -43,6 +77,16 @@ def main():
             sys.exit(3)
         if sel == "garbage":
             print("not-json <<<", flush=True)
+            continue
+        if q.get("cmd") == "batch":
+            print(json.dumps(_batch(q), ensure_ascii=False), flush=True)
+            continue
+        if q.get("cmd") == "capture":
+            out = {"ok": False, "code": "BAD_COMMAND", "message": "stub: capture 未实现（Python 退回 PNG 截图）"}
+            print(json.dumps(out, ensure_ascii=False), flush=True)
+            continue
+        if sel == "never" and q.get("cmd") == "wait":
+            print(json.dumps(_wait_never(q), ensure_ascii=False), flush=True)
             continue
         if sel == "timeout":
             out = {"ok": False, "code": "TIMEOUT", "message": f"等待 {q.get('timeout_ms')} 毫秒后仍未满足条件：stub"}

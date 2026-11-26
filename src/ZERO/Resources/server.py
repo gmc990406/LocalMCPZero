@@ -696,6 +696,26 @@ def _rate(actor: dict, cat: str, per_min: int):
         _RATE[k] = q
 
 
+def _rate_reserve(actor: dict, needs: dict):
+    """批量预占额度（visual_batch）：needs = {类别: (次数, 每分钟上限)}。全部够用才一次性扣除，否则一个都不扣并返回 RATE_LIMITED"""
+    with _RATE_LOCK:
+        t = time.time()
+        qs = {}
+        for cat, (n, per_min) in needs.items():
+            if n <= 0 or per_min <= 0:
+                continue
+            k = (actor["key"], cat)
+            q = [x for x in _RATE.get(k, []) if t - x < 60]
+            if n > per_min:
+                raise _gerr("BAD_ARGUMENT", f"本批需要 {n} 次「{cat}」额度，超过每分钟上限 {per_min}，请拆成更小的批")
+            if len(q) + n > per_min:
+                raise _rate_limited(cat, per_min, 60 - (t - q[len(q) + n - per_min - 1]), n)
+            qs[k] = q
+        for k, q in qs.items():
+            n = next(v[0] for c, v in needs.items() if (actor["key"], c) == k)
+            _RATE[k] = q + [t] * n
+
+
 def gov_before(name: str, kw: dict) -> dict:
     actor = _actor()
     pol = _policy()
@@ -707,7 +727,7 @@ def gov_before(name: str, kw: dict) -> dict:
     if not G:
         return ctx
     ui_stop = False
-    if name in UI_CONTROL_TOOLS:
+    if name in UI_CONTROL_TOOLS or name == "visual_batch":
         _ui = globals().get("UI")
         ui_stop = _ui.stop_now() if _ui and hasattr(_ui, "stop_now") else G.pbool(pol, "ui.stop")      # 直读：不受 2 秒策略缓存影响
     if ui_stop:
@@ -719,6 +739,9 @@ def gov_before(name: str, kw: dict) -> dict:
         _rate(actor, "界面操作", G.pint(pol, "ui.max_actions_per_min"))
     elif name in CAPTURE_TOOLS:
         _rate(actor, "截图", G.pint(pol, "ui.max_captures_per_min"))
+    elif name == "visual_observe":
+        _rate(actor, "观察", G.pint(pol, "ui.max_observe_per_min"))       # 默认 0 = 不限（只读，不占「界面操作」额度）
+    # visual_batch 不在这里限速：由 zero_visual 校验后按副作用步骤数一次性预占（_rate_reserve，额度键「副作用」）
     if GOV_DB and name not in GOV_TOOLS:
         with contextlib.suppress(Exception):
             ctx["task"] = G.active_task(GOV_DB, actor["key"])
@@ -2607,6 +2630,8 @@ if VISUAL_TOOLS:
     if "visual_step" in VISUAL_TOOLS:
         WRITE_TOOLS.add("visual_step")
         UI_CONTROL_TOOLS.add("visual_step")
+    if "visual_batch" in VISUAL_TOOLS:
+        WRITE_TOOLS.add("visual_batch")
 
 # ---------------- 联调（设置与门禁口令；会话 / 派活由后续任务加进同一模块），见 zero_liantiao.py ----------------
 LT = None
@@ -2771,8 +2796,8 @@ def _base_instructions() -> str:
     if "visual_start" in TOOL_NAMES:
         s += ("界面验收和多步界面操作请使用视觉任务会话，规则：① 先 visual_start(goal=…) 获得 visual_session_id（不能自造 ID）；"
               "② 先 visual_observe 了解界面（默认精简控件树、不截图，需要画面时 include 加 screenshot 或用 region）；"
-              "动作用 visual_step(action, expected=…) 带后置条件（返回 after_state，通常不必每步再 observe），"
-              "visual_step 仍受 ui.max_actions_per_min（默认每分钟 30 次）限制；只投递未验证不算成功；"
+              "多步操作优先使用 visual_batch（一次最多 10 步，每步带 expected，失败即停）；单步可用 visual_step(action, expected=…) 带后置条件，"
+              "但 visual_step 仍受 ui.max_actions_per_min（默认每分钟 30 次）限制，不要循环调用 visual_step；只投递未验证不算成功；"
               "③ 只有 visual_finish(outcome='completed', evidence=…) 带验证证据才算完成，最后一次调用成功、任务租约未到期、浏览器断开都不算完成；"
               "④ 状态为 waiting_user（等待用户）或 paused 时停止动作，向用户说明原因并等待，用户处理后 visual_resume 再 visual_observe；"
               "⑤ 结果未知或失败后不要直接重放有副作用的动作（提交、输入、删除等），先 visual_observe 确认界面；"

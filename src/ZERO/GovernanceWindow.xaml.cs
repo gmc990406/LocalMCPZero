@@ -546,7 +546,9 @@ public partial class GovernanceWindow : UserControl, ISizeTierAware
         ("视觉工作台与浏览器", new Field[]
         {
             new("ui.grant_minutes", "窗口授权默认时长（分钟）", "", "int"),
-            new("ui.max_actions_per_min", "每分钟最多操作次数", "ui_action / browser_action", "int"),
+            new("ui.max_actions_per_min", "每分钟最多操作次数", "作用于 ui_action / browser_action / 单步 visual_step；visual_batch 不受此项限制，走下面两个分级限速", "int"),
+            new("ui.max_side_effect_actions_per_min", "批量：每分钟有副作用的步骤", "visual_batch 中会改变界面的步骤（点击、输入、提交等），按步计数；默认 120", "int"),
+            new("ui.max_observe_per_min", "每分钟最多观察次数", "visual_observe 和 visual_batch 中无副作用的步骤；0 = 不限", "int"),
             new("ui.max_captures_per_min", "每分钟最多截图次数", "", "int"),
             new("ui.record_max_seconds", "单次录制最长（秒）", "", "int"),
             new("ui.capture_keep", "保留的截图数量", "", "int"),

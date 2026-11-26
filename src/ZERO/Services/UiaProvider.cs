@@ -908,6 +908,63 @@ public static class UiaProvider
         };
     }
 
+    // ====================== 批量子步（视觉提速：batch 命令，§6.7） ======================
+    /// <summary>在 Helper 进程内连续执行「动作 + 条件等待」。每个子步前检查停止标志文件和窗口身份；子步失败即停。
+    /// 不做 expected 判定和审计（留在 Python）。传输层恒为 ok=true，批结果看 batch_ok / failed_index / stopped</summary>
+    public static JsonObject Batch(JsonObject q)
+    {
+        var sw = Stopwatch.StartNew();
+        long hwnd = q["hwnd"]?.GetValue<long>() ?? 0;
+        string? stopFile = q["stop_file"]?.GetValue<string>();
+        int deadline = q["deadline_ms"]?.GetValue<int>() ?? 60000;
+        int expPid = q["expect_window"]?["pid"]?.GetValue<int>() ?? 0;
+        string expCls = q["expect_window"]?["class"]?.GetValue<string>() ?? "";
+        var results = new JsonArray();
+        var steps = q["steps"]?.AsArray() ?? new JsonArray();
+        for (int i = 0; i < steps.Count; i++)
+        {
+            var sp = steps[i]!.AsObject();
+            if (Stopped(stopFile))
+                return new JsonObject { ["ok"] = true, ["batch_ok"] = false, ["stopped"] = "emergency_stop", ["failed_index"] = i, ["code"] = "EMERGENCY_STOP", ["results"] = results, ["elapsed_ms"] = sw.ElapsedMilliseconds };
+            var wi = Win32.Info(hwnd);
+            if (wi == null || (expPid != 0 && wi.Pid != expPid) || (expCls.Length > 0 && wi.Class != expCls))
+                return new JsonObject { ["ok"] = true, ["batch_ok"] = false, ["stopped"] = "window_changed", ["failed_index"] = i, ["code"] = "WINDOW_CHANGED", ["results"] = results, ["elapsed_ms"] = sw.ElapsedMilliseconds };
+            if (sw.ElapsedMilliseconds >= deadline)
+                return new JsonObject { ["ok"] = true, ["batch_ok"] = false, ["stopped"] = "timeout", ["failed_index"] = i, ["code"] = "BATCH_TIMEOUT", ["results"] = results, ["elapsed_ms"] = sw.ElapsedMilliseconds };
+            var t0 = sw.ElapsedMilliseconds;
+            JsonObject r;
+            try
+            {
+                r = Act(hwnd, sp["selector"]?.GetValue<string>() ?? "", sp["action"]?.GetValue<string>() ?? "", sp["value"]?.GetValue<string>(),
+                        sp["fingerprint"]?.GetValue<bool>() ?? false);
+            }
+            catch (UiaError ex)
+            {
+                results.Add(new JsonObject { ["ok"] = false, ["dispatched"] = false, ["code"] = ex.Code, ["message"] = ex.Message, ["elapsed_ms"] = sw.ElapsedMilliseconds - t0 });
+                return new JsonObject { ["ok"] = true, ["batch_ok"] = false, ["failed_index"] = i, ["code"] = ex.Code, ["results"] = results, ["elapsed_ms"] = sw.ElapsedMilliseconds };
+            }
+            r["dispatched"] = true;
+            if (sp["wait"] is JsonObject w)
+            {
+                int left = (int)Math.Max(1, Math.Min(w["timeout_ms"]?.GetValue<int>() ?? 5000, deadline - sw.ElapsedMilliseconds));
+                var wr = Wait(hwnd, w["selector"]?.GetValue<string>() ?? "", w["state"]?.GetValue<string>() ?? "appear", left, stopFile);
+                r["wait"] = wr;
+                if (wr["ok"]?.GetValue<bool>() != true)
+                {
+                    string code = wr["code"]?.GetValue<string>() ?? "TIMEOUT";
+                    r["ok"] = false; r["code"] = code; r["message"] = wr["message"]?.GetValue<string>() ?? "";
+                    r["elapsed_ms"] = sw.ElapsedMilliseconds - t0;
+                    results.Add(r);
+                    return new JsonObject { ["ok"] = true, ["batch_ok"] = false, ["failed_index"] = i, ["code"] = code,
+                                            ["stopped"] = code == "EMERGENCY_STOP" ? "emergency_stop" : null, ["results"] = results, ["elapsed_ms"] = sw.ElapsedMilliseconds };
+                }
+            }
+            r["elapsed_ms"] = sw.ElapsedMilliseconds - t0;
+            results.Add(r);
+        }
+        return new JsonObject { ["ok"] = true, ["batch_ok"] = true, ["results"] = results, ["stopped"] = null, ["elapsed_ms"] = sw.ElapsedMilliseconds };
+    }
+
     // ====================== 辅助进程：ZERO.exe --uia-helper ======================
     /// <summary>从标准输入逐行读取 JSON 请求，逐行输出 JSON 结果；标准输入关闭后退出</summary>
     public static int HelperMain()
@@ -958,6 +1015,7 @@ public static class UiaProvider
             case "capture":
                 return CaptureToFile(hwnd, q["max_width"]?.GetValue<int>() ?? 0, q["region"] as JsonArray, q["format"]?.GetValue<string>() ?? "png",
                                      q["quality"]?.GetValue<int>() ?? 85, q["out"]?.GetValue<string>() ?? throw new UiaError("BAD_ARGUMENT", "capture 需要 out"));
+            case "batch": return Batch(q);
             case "compare": return Compare(q["a"]!.GetValue<string>(), q["b"]!.GetValue<string>(), q["out"]?.GetValue<string>(), q["tolerance"]?.GetValue<int>() ?? 16);
             default: throw new UiaError("BAD_COMMAND", "未知命令 " + cmd);
         }

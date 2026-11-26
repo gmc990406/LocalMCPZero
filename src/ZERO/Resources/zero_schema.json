@@ -188,6 +188,8 @@
     "ui.grant_minutes": "30",
     "ui.max_actions_per_min": "30",
     "ui.max_captures_per_min": "40",
+    "ui.max_side_effect_actions_per_min": "120",
+    "ui.max_observe_per_min": "0",
     "ui.record_max_seconds": "15",
     "ui.capture_keep": "30",
     "ui.lock_seconds": "60",
