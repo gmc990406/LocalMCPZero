@@ -244,6 +244,22 @@ public static class Win32
                 throw new UiaError("TARGET_HUNG", "目标窗口没有响应（5 秒内未处理按钮消息）");
             return true;
         }
+        if (action == "toggle" && string.Equals(cls.ToString(), "Button", StringComparison.OrdinalIgnoreCase) && (style & 0xF) is 3 or 6)
+        {
+            // 视觉提速：后台 Win32 自动复选框直接发 BM_SETCHECK + BN_CLICKED（UIA 代理的 Toggle 会把测试窗口激活到前台）
+            var parent = GetParent(h);
+            int id = GetDlgCtrlID(h);
+            if (parent == IntPtr.Zero || id == 0) return false;
+            const uint BM_GETCHECK = 0x00F0, BM_SETCHECK = 0x00F1, WM_COMMAND = 0x0111;
+            if (SendMessageTimeoutPtr(h, BM_GETCHECK, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 5000, out var cur) == IntPtr.Zero)
+                throw new UiaError("TARGET_HUNG", "目标窗口没有响应（5 秒内未处理复选框消息）");
+            long state = cur.ToInt64();
+            long next = (style & 0xF) == 6 ? (state + 1) % 3 : (state == 1 ? 0 : 1);
+            if (SendMessageTimeoutPtr(h, BM_SETCHECK, new IntPtr(next), IntPtr.Zero, SMTO_ABORTIFHUNG, 5000, out _) == IntPtr.Zero)
+                throw new UiaError("TARGET_HUNG", "目标窗口没有响应（5 秒内未处理复选框消息）");
+            SendMessageTimeoutPtr(parent, WM_COMMAND, new IntPtr(id & 0xFFFF), h, SMTO_ABORTIFHUNG, 5000, out _);   // 通知父窗口（BN_CLICKED）
+            return true;
+        }
         if (action == "set_value" && string.Equals(cls.ToString(), "Edit", StringComparison.OrdinalIgnoreCase))
         {
             if ((style & 0x0800) != 0 || (style & 0x0020) != 0) return false;   // ES_READONLY / ES_PASSWORD 交给原有检查
@@ -694,13 +710,13 @@ public static class UiaProvider
         // 后台窗口：标准 Win32 按钮 / 编辑框直接发控件消息（UIA 代理会抢焦点）；其余控件仍用 UIA 模式
         long fgBefore = Win32.Foreground();
         string method = "uia";
-        if (fgBefore != hwnd && action is "invoke" or "set_value" or "type" or "click")
+        if (fgBefore != hwnd && action is "invoke" or "set_value" or "type" or "click" or "toggle")
         {
             long ctrl = 0;
             try { ctrl = e.Current.NativeWindowHandle; } catch { }   // 缓存请求里没有这个属性，直接取当前值
             string? text = action == "type" && e.TryGetCurrentPattern(ValuePattern.Pattern, out var cvp) ? ((ValuePattern)cvp).Current.Value + (value ?? "") : value;
             if (!(action == "type" && text == null) &&
-                Win32.TryBackgroundNative(ctrl, action is "invoke" or "click" ? "invoke" : "set_value", text))
+                Win32.TryBackgroundNative(ctrl, action is "invoke" or "click" ? "invoke" : action == "toggle" ? "toggle" : "set_value", text))
                 method = "native_message";
         }
         if (method == "uia")
