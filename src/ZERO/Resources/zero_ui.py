@@ -104,6 +104,174 @@ def _pint(k: str) -> int:
     return G.pint(_pol(), k) if G else 0
 
 
+# ====================== 分段计时（视觉提速 P0：timings_ms） ======================
+TIMING_FIELDS = ("total", "precheck", "rate_check", "policy_read", "db_read", "db_write", "lock", "helper_roundtrip", "helper_internal",
+                 "tree", "capture", "encode", "save_file", "verify", "wait", "after_state", "serialize", "action")
+# action：动作本身（网页 CDP 输入 / 画布事件；桌面动作的 Helper 往返记在 helper_roundtrip）。§6.4 之外新增的字段
+# helper_internal 是 helper_roundtrip 中 Helper 进程内部耗时（C# Stopwatch），只作参考，不计入「各阶段之和」
+TIMING_INFO_ONLY = ("total", "helper_internal")
+_TIMER = contextvars.ContextVar("ZERO_VISUAL_TIMER", default=None)
+
+
+class Timer:
+    """互斥分段计时：进入子阶段时暂停父阶段，各阶段之和 ≈ total（未覆盖的胶水代码通常 <5%）。只记毫秒和次数，不记任何内容。"""
+
+    def __init__(self):
+        self.t0 = time.perf_counter()
+        self.ms = dict.fromkeys(TIMING_FIELDS, 0.0)
+        self.counters = {"db_write_tx": 0, "db_read": 0, "helper_calls": 0, "payload_bytes": 0, "image_bytes": 0}
+        self.stack = []
+
+    def _enter(self, k):
+        now = time.perf_counter()
+        if self.stack:
+            top = self.stack[-1]
+            self.ms[top[0]] += (now - top[1]) * 1000
+        self.stack.append([k, now])
+
+    def _exit(self):
+        now = time.perf_counter()
+        k, t = self.stack.pop()
+        self.ms[k] += (now - t) * 1000
+        if self.stack:
+            self.stack[-1][1] = now
+
+    @contextlib.contextmanager
+    def span(self, k):
+        self._enter(k)
+        try:
+            yield self
+        finally:
+            self._exit()
+
+    def add(self, k, v_ms):
+        self.ms[k] = self.ms.get(k, 0.0) + float(v_ms or 0)
+
+    def count(self, k, n=1):
+        self.counters[k] = self.counters.get(k, 0) + n
+
+    def elapsed(self) -> float:
+        return (time.perf_counter() - self.t0) * 1000
+
+    def snapshot(self) -> dict:
+        d = {k: int(round(self.ms.get(k, 0.0))) for k in TIMING_FIELDS}
+        d["total"] = int(round(self.elapsed()))
+        d["counters"] = dict(self.counters)
+        return d
+
+
+class _NullSpan:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *a):
+        return False
+
+
+_NULL = _NullSpan()
+
+
+def timer() -> "Timer | None":
+    return _TIMER.get()
+
+
+def span(k: str):
+    t = _TIMER.get()
+    return t.span(k) if t else _NULL
+
+
+def tcount(k: str, n: int = 1):
+    t = _TIMER.get()
+    if t:
+        t.count(k, n)
+
+
+def start_timer() -> Timer:
+    t = Timer()
+    _TIMER.set(t)
+    return t
+
+
+@contextlib.contextmanager
+def gtx(G, db):
+    """治理库写事务（计入 timings_ms.db_write 与 counters.db_write_tx）"""
+    tcount("db_write_tx")
+    with span("db_write"):
+        with G.tx(db) as c:
+            yield c
+
+
+@contextlib.contextmanager
+def gro(G, db):
+    tcount("db_read")
+    with span("db_read"):
+        with G.ro(db) as c:
+            yield c
+
+
+# ====================== 紧急停止：绕过 2 秒策略缓存的直读 + 停止标志文件 ======================
+_STOP = {"t": 0.0, "v": False}
+_STOP_LOCK = threading.Lock()
+
+
+def stop_flag_path() -> Path:
+    """停止标志文件：ZERO-Data/runtime/ui_stop.flag（WPF 紧急停止时与写库同时创建；Python 检测到停止时也会创建）。
+    可用 MCP_STOP_FLAG 覆盖（测试用）"""
+    p = os.environ.get("MCP_STOP_FLAG", "").strip()
+    if p:
+        return Path(p)
+    root = NS.get("DATA_ROOT")
+    if root:
+        return Path(root) / "runtime" / "ui_stop.flag"
+    exe = os.environ.get("MCP_ZERO_EXE", "").strip()
+    return (Path(exe).parent if exe else Path(NS.get("JOB_DIR") or ".")) / "ZERO-Data" / "runtime" / "ui_stop.flag"
+
+
+def _flag_mtime():
+    with contextlib.suppress(OSError):
+        return stop_flag_path().stat().st_mtime
+    return None
+
+
+def _touch_flag():
+    with contextlib.suppress(OSError):
+        f = stop_flag_path()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if not f.exists():
+            f.write_text("python " + time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+
+
+def stop_now(force: bool = False) -> bool:
+    """紧急停止是否生效（不经过 2 秒策略缓存）：直读 settings.ui.stop（节流到 ≥100ms 一次）+ 停止标志文件。
+    标志文件比最近一次「解除」更新时才算数（解除后残留的旧文件会被清掉）；只会「多停」，不会「漏停」。"""
+    t = time.monotonic()
+    with _STOP_LOCK:
+        if not force and t - _STOP["t"] < 0.1:
+            return _STOP["v"]
+    G, db = NS.get("G"), NS.get("GOV_DB")
+    val, upd = None, 0.0
+    if G and db:
+        with contextlib.suppress(Exception):
+            with G.ro(db) as c:
+                r = c.execute("SELECT value, updated FROM settings WHERE key='ui.stop'").fetchone()
+            if r is not None:
+                val, upd = str(r[0]).strip().lower(), float(r[1] or 0)
+    db_stop = val in ("1", "true", "yes", "on")
+    mt = _flag_mtime()
+    stopped = db_stop
+    if not db_stop and mt is not None:
+        if val is None or mt > upd:
+            stopped = True                      # 标志文件比库里的「解除」新：WPF 已点停止、库尚未写入
+        else:
+            with contextlib.suppress(OSError):
+                stop_flag_path().unlink()       # 解除之后残留的旧标志文件
+    elif db_stop and mt is None:
+        _touch_flag()                           # 让 Helper 的等待循环也能立即看到
+    with _STOP_LOCK:
+        _STOP.update(t=time.monotonic(), v=stopped)
+    return stopped
+
+
 # ====================== Win32（ctypes） ======================
 if IS_WIN:
     import ctypes
@@ -187,6 +355,20 @@ def list_windows(include_untitled=False) -> list:
     return out
 
 
+def pid_windows(pid: int) -> dict:
+    """某进程当前可见的顶层窗口 {hwnd: (title, class)}（只枚举句柄和进程号，比 list_windows 快；用于动作后发现新对话框）"""
+    out = {}
+    if not IS_WIN or not pid:
+        return out
+
+    def cb(h, _):
+        if u32.IsWindowVisible(h) and _win_pid(h) == pid:
+            out[int(h)] = None
+        return True
+    u32.EnumWindows(_ENUM(cb), 0)
+    return out
+
+
 def desktop_unavailable() -> str:
     d = u32.OpenInputDesktop(0, False, 0x0100)
     if not d:
@@ -197,11 +379,22 @@ def desktop_unavailable() -> str:
         u32.CloseDesktop(d)
 
 
-def _png(rgb: bytes, w: int, h: int) -> bytes:
+def _png(rgb: bytes, w: int, h: int, level: int = 6) -> bytes:
+    """纯 Python PNG（无滤波）。视觉会话用 level=1（编码耗时约为 level 6 的 1/3～1/5）；其他截图工具保持 6"""
     chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
-    raw = b"".join(b"\0" + rgb[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    stride = w * 3
+    raw = b"".join(b"\0" + rgb[y * stride:(y + 1) * stride] for y in range(h))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+            + chunk(b"IDAT", zlib.compress(raw, level)) + chunk(b"IEND", b""))
+
+
+def crop_bgra(bgra: bytes, w: int, h: int, x: int, y: int, cw: int, ch: int) -> tuple:
+    """按窗口相对物理像素裁剪 BGRA 帧，返回 (bgra, cw, ch)；超出范围时夹到窗口内"""
+    x, y = max(0, min(int(x), w - 1)), max(0, min(int(y), h - 1))
+    cw, ch = max(1, min(int(cw), w - x)), max(1, min(int(ch), h - y))
+    row = w * 4
+    out = b"".join(bgra[(y + r) * row + x * 4:(y + r) * row + (x + cw) * 4] for r in range(ch))
+    return out, cw, ch
 
 
 def capture(hwnd: int, max_width: int = 0) -> tuple:
@@ -335,7 +528,19 @@ class Helper:
         return p
 
     def call(self, req: dict, timeout: float = 30) -> dict:
-        """调用 Helper。任何 ok=false（包括 TIMEOUT）都以 UiError 传播，不再作为普通结果返回。"""
+        """调用 Helper。任何 ok=false（包括 TIMEOUT）都以 UiError 传播，不再作为普通结果返回。
+        计时：整次往返计入 helper_roundtrip，Helper 返回的 helper_ms（C# 内部耗时）另记 helper_internal。"""
+        tcount("helper_calls")
+        with span("helper_roundtrip"):
+            d = self._call(req, timeout)
+        t = timer()
+        if t and isinstance(d, dict):
+            v = d.get("helper_ms", d.get("elapsed_ms"))      # 新版 Helper 统一返回 helper_ms；旧版只有部分命令带 elapsed_ms
+            if isinstance(v, (int, float)):
+                t.add("helper_internal", v)
+        return d
+
+    def _call(self, req: dict, timeout: float = 30) -> dict:
         with self.lock:
             for attempt in (0, 1):
                 if not self.p or self.p.poll() is not None:
@@ -398,6 +603,22 @@ class HelperPool:
             self.pos += 1
             worker = next((w for w in order if not w.lock.locked()), order[0])
         return worker.call(req, timeout)
+
+    def warm(self, log=lambda m: None, n: int = 1):
+        """启动预热：后台对前 n 个 Helper 发一次 ping（进程启动 + .NET/UIA 初始化提前完成，首个视觉调用不再承担冷启动）。
+        失败只记日志，不影响服务启动；MCP_HELPER_WARM=0 关闭"""
+        if os.environ.get("MCP_HELPER_WARM", "1").strip() == "0":
+            return
+        todo = self.workers[:max(1, n)]
+
+        def go():
+            ok = 0
+            for w in todo:
+                with contextlib.suppress(Exception):
+                    w.call({"cmd": "ping"}, timeout=20)
+                    ok += 1
+            log(f"视觉 Helper 预热：{ok}/{len(todo)} 个就绪")
+        threading.Thread(target=go, daemon=True, name="zero-helper-warm").start()
 
     def stop(self):
         for worker in self.workers:
@@ -464,27 +685,50 @@ def _grant(info: dict):
     return _observable(info) and _control_enabled()
 
 
+def lock_c(c, info: dict, actor: dict, lease_s: float = 0) -> str:
+    """在调用方的事务里加窗口锁（视觉提速 P1-7：与状态转移合并为一个事务）。lease_s>0 时租期至少覆盖整批超时"""
+    now = time.time()
+    holder = actor["key"] + ":" + uuid.uuid4().hex
+    row = c.execute("SELECT holder, holder_display, until FROM ui_locks WHERE hwnd=?", (info["hwnd"],)).fetchone()
+    if row and row[2] > now:
+        raise UiError("UI_LOCKED", f"窗口正在被 {row[1] or '另一个 AI'} 操作",
+                      ["同一窗口的修改需要互斥，不影响其他窗口的观察和操作"])
+    c.execute("INSERT OR REPLACE INTO ui_locks(hwnd, holder, holder_display, acquired_at, until) VALUES(?,?,?,?,?)",
+              (info["hwnd"], holder, actor["display"], now, now + max(30, _pint("ui.lock_seconds"), float(lease_s or 0) + 15)))
+    return holder
+
+
+def unlock_c(c, hwnd: int, holder: str):
+    if holder:
+        c.execute("DELETE FROM ui_locks WHERE hwnd=? AND holder=?", (hwnd, holder))
+
+
+_AUDIT_N = {"n": 0}
+
+
+def audit_c(c, tool: str, target: str, action: str, ok: bool, detail: str = ""):
+    """在调用方的事务里写 ui_actions 审计（视觉提速 P1-7）；超量清理每 50 条做一次"""
+    a = NS["_actor"]()
+    c.execute("INSERT INTO ui_actions(ts, client, mode, tool, target, action, ok, detail) VALUES(?,?,?,?,?,?,?,?)",
+              (time.time(), a["display"], NS["MODE"], tool, target[:300], action[:100], 1 if ok else 0, detail[:1000]))
+    _AUDIT_N["n"] += 1
+    if _AUDIT_N["n"] % 50 == 1:
+        c.execute("DELETE FROM ui_actions WHERE id < (SELECT MAX(id) - 5000 FROM ui_actions)")
+
+
 def _lock(info: dict, actor: dict):
     """同窗口写操作独占；不同窗口的 UIA 操作仍可交给不同 Helper 并发。"""
     G, db = _db()
-    now = time.time()
-    holder = actor["key"] + ":" + uuid.uuid4().hex
-    with G.tx(db) as c:
-        row = c.execute("SELECT holder, holder_display, until FROM ui_locks WHERE hwnd=?", (info["hwnd"],)).fetchone()
-        if row and row[2] > now:
-            raise UiError("UI_LOCKED", f"窗口正在被 {row[1] or '另一个 AI'} 操作",
-                          ["同一窗口的修改需要互斥，不影响其他窗口的观察和操作"])
-        c.execute("INSERT OR REPLACE INTO ui_locks(hwnd, holder, holder_display, acquired_at, until) VALUES(?,?,?,?,?)",
-                  (info["hwnd"], holder, actor["display"], now, now + max(30, _pint("ui.lock_seconds"))))
-    return holder
+    with span("lock"), gtx(G, db) as c:
+        return lock_c(c, info, actor)
 
 
 def _unlock(hwnd: int, holder: str):
     if not holder:
         return
     G, db = _db()
-    with G.tx(db) as c:
-        c.execute("DELETE FROM ui_locks WHERE hwnd=? AND holder=?", (hwnd, holder))
+    with span("lock"), gtx(G, db) as c:
+        unlock_c(c, hwnd, holder)
 
 
 def _audit(tool: str, target: str, action: str, ok: bool, detail: str = ""):
@@ -493,7 +737,7 @@ def _audit(tool: str, target: str, action: str, ok: bool, detail: str = ""):
         return
     with contextlib.suppress(Exception):
         a = NS["_actor"]()
-        with G.tx(db) as c:
+        with gtx(G, db) as c:
             c.execute("INSERT INTO ui_actions(ts, client, mode, tool, target, action, ok, detail) VALUES(?,?,?,?,?,?,?,?)",
                       (time.time(), a["display"], NS["MODE"], tool, target[:300], action[:100], 1 if ok else 0, detail[:1000]))
             c.execute("DELETE FROM ui_actions WHERE id < (SELECT MAX(id) - 5000 FROM ui_actions)")
@@ -501,6 +745,8 @@ def _audit(tool: str, target: str, action: str, ok: bool, detail: str = ""):
 
 def _stopped() -> bool:
     G = NS.get("G")
+    if _flag_mtime() is not None and stop_now():
+        return True
     return bool(G and G.pbool(_pol(), "ui.stop"))
 
 
@@ -1317,13 +1563,50 @@ def _sel_js(selector: str) -> str:
     return f"document.querySelector({json.dumps(s)})"
 
 
-def _after_nav(allow: list) -> dict:
-    time.sleep(0.3)
-    for _ in range(40):
-        with contextlib.suppress(UiError):
-            if BROWSER.eval("document.readyState", 5) in ("interactive", "complete"):
-                break
-        time.sleep(0.25)
+# 动作前「布防」：beforeunload 在导航开始时同步触发（早于地址变化），用它判断是否有导航正在进行
+NAV_ARM_JS = ("(() => { window.__zeroNav = 0; if (!window.__zeroNavArmed) { window.__zeroNavArmed = 1;"
+              " addEventListener('beforeunload', () => { window.__zeroNav = 1; }); }"
+              " return [location.href, performance.timeOrigin, document.readyState, 0]; })()")
+NAV_JS = "[location.href, performance.timeOrigin, document.readyState, window.__zeroNav || 0]"
+
+
+def _nav_state(arm: bool = False):
+    with contextlib.suppress(UiError):
+        v = BROWSER.eval(NAV_ARM_JS if arm else NAV_JS, 5)
+        if isinstance(v, list) and len(v) == 4:
+            return v
+    return None
+
+
+def backoff_sleep(k: int, cap: float = 0.25):
+    """指数退避：50ms 起，每次 ×1.6，封顶 cap 秒（视觉提速 P1-5）"""
+    time.sleep(min(cap, 0.05 * (1.6 ** k)))
+
+
+def _after_nav(allow: list, before=None) -> dict:
+    """动作后的导航等待：before 是动作前的 [href, timeOrigin, readyState]。没有发生导航就不等（立即检查 + 30ms 复查一次）；
+    发生导航（地址或 timeOrigin 变化、页面在加载）时按退避轮询 readyState，上限 10 秒（与旧版 40×0.25s 相同）"""
+    with span("wait"):
+        navigated = True
+        if before is not None:
+            navigated = False
+            for k in range(2):
+                cur = _nav_state()
+                if cur is None or cur[0] != before[0] or cur[1] != before[1] or cur[2] == "loading" or cur[3]:
+                    navigated = True
+                    break
+                if k == 0:
+                    time.sleep(0.03)
+        if navigated:
+            end = time.monotonic() + 10
+            k = 0
+            while time.monotonic() < end:
+                with contextlib.suppress(UiError):
+                    if BROWSER.eval("document.readyState", 5) in ("interactive", "complete"):
+                        break
+                _check_cancel()
+                backoff_sleep(k)
+                k += 1
     url = BROWSER.eval("location.href") or ""
     if url != "about:blank" and _url_allowed(url, allow):
         BROWSER.cmd("Page.navigate", {"url": "about:blank"})
@@ -1492,7 +1775,7 @@ def _browser_do(action: str, selector: str, text: str, timeout: float, allow: li
         if why:
             raise UiError("URL_BLOCKED", why)
         B.cmd("Page.navigate", {"url": text.strip()}, 30)
-        return _after_nav(allow)
+        return dict(_after_nav(allow), navigated=True)
     if action in ("back", "reload"):
         B.eval("history.back()" if action == "back" else "location.reload()")
         return _after_nav(allow)
@@ -1504,11 +1787,14 @@ def _browser_do(action: str, selector: str, text: str, timeout: float, allow: li
         return {"result": json.loads(s) if len(s) < 20000 else s[:20000] + "…（已截断）"}
     if action == "wait":
         end = time.time() + max(0.5, min(timeout, 60))
+        k = 0
         while time.time() < end:
             _check_cancel()
             if B.eval(f"!!({_el(selector)})"):
                 return {"found": True}
-            time.sleep(0.25)
+            with span("wait"):
+                backoff_sleep(k)
+            k += 1
         raise UiError("TIMEOUT", f"等待 {timeout:g} 秒后仍找不到 {selector}", ["确认 selector 后重试，或用 browser_inspect 查看页面"], retryable=True)
     if action == "scroll" and not selector:
         B.eval(f"window.scrollBy(0, {'-' if text == 'up' else ''}innerHeight * 0.8)")
@@ -1519,13 +1805,13 @@ def _browser_do(action: str, selector: str, text: str, timeout: float, allow: li
             raise UiError("BAD_ARGUMENT", f"press 支持：{', '.join(v[0] for v in KEYS.values())}")
         if selector:
             B.eval(f"({_el(selector)})?.focus()")
+        before = _nav_state(arm=True)
         for t in ("keyDown", "keyUp"):
             p = {"type": t, "key": k[0], "code": k[0] if len(k[0]) > 1 else "Space", "windowsVirtualKeyCode": k[1]}
             if t == "keyDown" and k[2]:
                 p["text"] = k[2]
             B.cmd("Input.dispatchKeyEvent", p)
-        time.sleep(0.3)
-        return _after_nav(allow)
+        return _after_nav(allow, before)
     el = _el(selector)
     info = B.eval(f"""(() => {{ const e = {el}; if (!e) return null; e.scrollIntoView({{block: 'center', inline: 'center'}});
         const r = e.getBoundingClientRect(); return {{x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height,
@@ -1537,10 +1823,10 @@ def _browser_do(action: str, selector: str, text: str, timeout: float, allow: li
     if info["disabled"] and action != "scroll":
         raise UiError("ELEMENT_DISABLED", "元素当前不可用")
     if action == "click":
+        before = _nav_state(arm=True)
         for t in ("mouseMoved", "mousePressed", "mouseReleased"):
             B.cmd("Input.dispatchMouseEvent", {"type": t, "x": info["x"], "y": info["y"], "button": "left", "clickCount": 1})
-        time.sleep(0.3)
-        return _after_nav(allow)
+        return _after_nav(allow, before)
     if action in ("type", "fill"):
         if action == "fill":
             B.eval(f"(() => {{ const e = {el}; e.focus(); if ('value' in e) {{ e.value = ''; e.dispatchEvent(new Event('input', {{bubbles: true}})); }}"
