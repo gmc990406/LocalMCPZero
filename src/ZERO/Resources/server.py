@@ -671,16 +671,29 @@ def _gerr(code: str, message: str, next_actions=None):
     return G.GovError(code, message, next_actions) if G else ToolError(json.dumps({"ok": False, "code": code, "message": message}, ensure_ascii=False))
 
 
+_RATE_LOCK = threading.Lock()
+
+
+def _rate_limited(cat: str, per_min: int, wait: float, need: int = 1):
+    wait = round(max(0.1, wait), 1)
+    e = _gerr("RATE_LIMITED", f"操作过于频繁：每分钟最多 {per_min} 次（{cat}）" + (f"，本次需要 {need} 次额度" if need > 1 else "")
+              + f"，约 {wait:g} 秒后可重试", [f"等待 retry_after_s={wait:g} 秒后重试"])
+    with contextlib.suppress(Exception):
+        e.data = {"retry_after_s": wait, "category": cat, "per_min": per_min}
+    return e
+
+
 def _rate(actor: dict, cat: str, per_min: int):
     if per_min <= 0:
         return
     k = (actor["key"], cat)
-    t = time.time()
-    q = [x for x in _RATE.get(k, []) if t - x < 60]
-    if len(q) >= per_min:
-        raise _gerr("RATE_LIMITED", f"操作过于频繁：每分钟最多 {per_min} 次（{cat}），请稍后再试")
-    q.append(t)
-    _RATE[k] = q
+    with _RATE_LOCK:
+        t = time.time()
+        q = [x for x in _RATE.get(k, []) if t - x < 60]
+        if len(q) >= per_min:
+            raise _rate_limited(cat, per_min, 60 - (t - q[len(q) - per_min]))
+        q.append(t)
+        _RATE[k] = q
 
 
 def gov_before(name: str, kw: dict) -> dict:
@@ -693,7 +706,11 @@ def gov_before(name: str, kw: dict) -> dict:
                     [f"请用户在 ZERO 的「权限」中开启「{PERM_TEXT.get(perm, perm)}」并重启服务"])
     if not G:
         return ctx
-    if name in UI_CONTROL_TOOLS and G.pbool(pol, "ui.stop"):
+    ui_stop = False
+    if name in UI_CONTROL_TOOLS:
+        _ui = globals().get("UI")
+        ui_stop = _ui.stop_now() if _ui and hasattr(_ui, "stop_now") else G.pbool(pol, "ui.stop")      # 直读：不受 2 秒策略缓存影响
+    if ui_stop:
         ui = globals().get("UI")
         if ui:      # 被紧急停止拦下的操作也要留审计记录
             ui._audit(name, str(kw.get("hwnd") or kw.get("url") or kw.get("selector") or ""), str(kw.get("action") or name), False, "EMERGENCY_STOP")
@@ -1185,6 +1202,8 @@ def _norm_failure(d: dict, name: str, t0: float) -> dict:
     d.setdefault("retryable", d["code"] in RETRYABLE_CODES)
     if isinstance(d.get("data"), dict) and "retry_after" in d["data"]:
         d.setdefault("retry_after", d["data"]["retry_after"])
+    if isinstance(d.get("data"), dict) and "retry_after_s" in d["data"]:
+        d.setdefault("retry_after_s", d["data"]["retry_after_s"])
     if not d.get("next_actions"):
         d["next_actions"] = _next_for(d["code"])
     d["elapsed_ms"] = int((time.time() - t0) * 1000)
@@ -2751,7 +2770,9 @@ def _base_instructions() -> str:
               "Grok 完成通知由用户在 ZERO 里配置 Webhook，调用方不能读取或修改签名密钥。")
     if "visual_start" in TOOL_NAMES:
         s += ("界面验收和多步界面操作请使用视觉任务会话，规则：① 先 visual_start(goal=…) 获得 visual_session_id（不能自造 ID）；"
-              "② 每次动作前 visual_observe，动作用 visual_step(action, expected=…) 带后置条件，只投递未验证不算成功；"
+              "② 先 visual_observe 了解界面（默认精简控件树、不截图，需要画面时 include 加 screenshot 或用 region）；"
+              "动作用 visual_step(action, expected=…) 带后置条件（返回 after_state，通常不必每步再 observe），"
+              "visual_step 仍受 ui.max_actions_per_min（默认每分钟 30 次）限制；只投递未验证不算成功；"
               "③ 只有 visual_finish(outcome='completed', evidence=…) 带验证证据才算完成，最后一次调用成功、任务租约未到期、浏览器断开都不算完成；"
               "④ 状态为 waiting_user（等待用户）或 paused 时停止动作，向用户说明原因并等待，用户处理后 visual_resume 再 visual_observe；"
               "⑤ 结果未知或失败后不要直接重放有副作用的动作（提交、输入、删除等），先 visual_observe 确认界面；"
@@ -3070,6 +3091,8 @@ if __name__ == "__main__":
     log(f"已启用工具：{', '.join(sorted(t.name for t in mcp._tool_manager.list_tools()))}")
     if V and VISUAL_TOOLS:
         V.on_start(log)
+    if UI and hasattr(UI, "HELPER") and hasattr(UI.HELPER, "warm"):
+        UI.HELPER.warm(log)         # 视觉提速 P1-6：Helper 预热
     threading.Thread(target=_sweeper, name="zero-sweeper", daemon=True).start()
     log(f"监听 http://127.0.0.1:{PORT}/<token>/mcp")
     _UVI.append(uvicorn.Server(uvicorn.Config(with_auth(mcp.streamable_http_app()), host="127.0.0.1", port=PORT,

@@ -557,10 +557,23 @@ public static class GovernanceStore
     }
 
     /// <summary>紧急停止：立即拒绝所有界面/网页操作，撤销全部窗口授权并释放操作锁（MCP 服务每次操作前都会检查）</summary>
+    /// <summary>紧急停止标志文件 ZERO-Data/runtime/ui_stop.flag：与写库同时创建，MCP 服务和 UIA Helper 的等待循环直接检查它（1 秒内生效）</summary>
+    public static string StopFlagPath => Path.Combine(StoragePaths.Category("runtime"), "ui_stop.flag");
+
     public static void EmergencyStop(bool stop)
     {
+        if (stop)
+        {
+            // 先写标志文件再写库：Helper 正在进行的条件等待能立即看到，不受策略缓存影响
+            try { File.WriteAllText(StopFlagPath, "wpf " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff")); } catch { }
+        }
         Set("ui.stop", stop ? "1" : "0");
-        if (!stop) return;
+        if (!stop)
+        {
+            // 解除：先写库，再删标志文件（删除失败也无妨：Python 只认比最近一次解除更新的标志文件）
+            try { if (File.Exists(StopFlagPath)) File.Delete(StopFlagPath); } catch { }
+            return;
+        }
         using var c = Open();
         Exec(c, "UPDATE ui_grants SET revoked_at=$n WHERE revoked_at=0", ("$n", Now));
         Exec(c, "DELETE FROM ui_locks");
