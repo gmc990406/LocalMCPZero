@@ -158,8 +158,11 @@ def test_ac7_batch_stops_on_failure(vs, win):
 # ---------------- AC-8 / AC-9：紧急停止 1 秒内生效 ----------------
 def test_ac8_ac9_emergency_stop_within_1s(win):
     flag = Z.env_root() / "vspeed_stop" / "stop.flag"
+    flag.unlink(missing_ok=True)                      # 上次失败可能留下停止标志文件，先清掉
     i = Z.Isolated("vspeed_stop", zero_exe=real_helper(), extra_env={"MCP_STOP_FLAG": str(flag)}).start()
     try:
+        i.gov_write("INSERT INTO settings(key, value, updated) VALUES('ui.stop','0',?) ON CONFLICT(key) DO UPDATE SET value='0', updated=excluded.updated", (time.time(),))
+        time.sleep(2.5)                               # 策略缓存 2 秒
         lat = []
         for k in range(5):
             sid, o = start(i, win, f"AC-8 第 {k + 1} 次")
@@ -182,9 +185,9 @@ def test_ac8_ac9_emergency_stop_within_1s(win):
             t_ret = time.perf_counter()
             th.join()
             lat.append(round((t_ret - mark["t"]) * 1000))
-            assert e["stopped_by"] == "emergency_stop" and e["code"] == "EMERGENCY_STOP", e
+            assert e.get("stopped_by") == "emergency_stop" and e["code"] == "EMERGENCY_STOP", e
             assert [x["index"] for x in e["not_executed"]] == [3]
-            assert win.cmd("info")["clicks"] == k + 1      # 第 2 步的 invoke 已发出（不强行中断），第 3 步没执行
+            assert win.cmd("info")["clicks"] == k + 1, e      # 第 2 步的 invoke 已发出（不强行中断），第 3 步没执行
             assert session_row(i, sid)["state"] == "paused"
             # AC-9：停止后新的调用 1 秒内被拒绝并有审计
             t0 = time.perf_counter()
