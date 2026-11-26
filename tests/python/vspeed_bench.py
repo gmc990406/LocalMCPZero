@@ -28,6 +28,8 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+_np = [x for x in os.environ.get("NO_PROXY", "").split(",") if x]          # 只连本机回环：绕开系统代理
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = ",".join(dict.fromkeys(_np + ["127.0.0.1", "localhost", "::1"]))
 sys.path.insert(0, str(HERE))
 import zvfix_env as Z  # noqa: E402
 from s2util import err_of, ok_of  # noqa: E402
