@@ -1139,6 +1139,18 @@ DEFAULT_NEXT_ACTIONS = {
     "RATE_LIMITED": ["调用过于频繁：等待 retry_after 秒后重试"],
     "EXPECTED_REQUIRED": ["visual_batch 中有副作用的步骤必须带 expected：按 message 指出的步骤补上 expected 后重新提交"],
     "IRREVERSIBLE_NOT_LAST": ["irreversible 步骤只能放在 batch 最后一步：把它移到最后，或拆成单独的 visual_step"],
+    "PATTERN_UNSUPPORTED": ["该控件不支持这个动作（确定性错误，重试无用）：换支持的控件，或改用 click / type；按返回的 suggestion 换方案，从 resume_from_step 继续"],
+    "READ_UNSUPPORTED": ["该控件读不出内容（ValuePattern / TextPattern / WM_GETTEXT 都不可用，确定性错误）：换 Edit / Document 控件或用 text 断言读控件名，不要重试同一步"],
+    "READ_ONLY": ["该控件只读，不能直接写值：改用 click 后 type 或换控件，不要重试同一步"],
+    "BACKGROUND_UNSUPPORTED": ["该控件在后台状态下不能执行这个动作（ZERO 不抢前台）：请用户把窗口切到前台，或换控件；不要重试同一步"],
+    "LAUNCH_NOT_ALLOWED": ["launch 只允许 notepad / calc / 测试夹具写名字，其它程序必须写绝对路径；系统安全进程和 ZERO 自身不能启动"],
+    "LAUNCH_FAILED": ["程序没能启动：确认绝对路径存在，按 message 修正后重试"],
+    "LAUNCH_NO_WINDOW": ["程序已启动但没出现可观测窗口：加大 timeout，或用 ui_list_windows 查看；不要重复启动"],
+    "LAUNCH_PID_NOT_OWNED": ["close_launched 只能关闭本会话 launch 返回并登记的 pid"],
+    "FILE_EXISTS": ["目标文件已存在：换一个文件名，或明确传 overwrite=true"],
+    "PATH_NOT_ALLOWED": ["路径不在允许的存盘范围：不传 path 即用本会话默认目录（visual_start 返回的 output_dir）"],
+    "SAVE_MISMATCH": ["写入后读回的内容与控件内容不一致：不要把文件当成已保存，visual_observe 确认后换路径重试"],
+    "READ_TRUNCATED": ["控件文本超过读取上限（约 1 MiB），save_text 不写不完整的文件：缩小内容后再保存"],
     "DUPLICATE_STEP": ["该 step_id 已执行过，不会重复执行：用 visual_observe 确认当前状态，换新的 step_id 再继续"],
     "VISUAL_SESSION_NOT_FOUND": ["visual_list() 查看自己的会话，或 visual_start(goal=…) 新建"],
     "VISUAL_SESSION_FORBIDDEN": ["visual_start(goal=…) 为当前聊天新建会话"],
@@ -2799,7 +2811,7 @@ def _base_instructions() -> str:
     if "visual_start" in TOOL_NAMES:
         s += ("界面验收和多步界面操作请使用视觉任务会话，规则：① 先 visual_start(goal=…) 获得 visual_session_id（不能自造 ID）；"
               "② 先 visual_observe 了解界面（默认精简控件树、不截图，需要画面时 include 加 screenshot 或用 region）；"
-              "多步操作优先使用 visual_batch（一次最多 10 步，每步带 expected，失败即停）；单步可用 visual_step(action, expected=…) 带后置条件，"
+              "多步操作优先使用 visual_batch（只读批最多 30 步、含副作用的批最多 20 步，每步带 expected，失败即停；批后默认返回控件变化 observe=diff）；要继续操作的界面程序用 visual_start(launch={command: notepad.exe}) 或 launch 动作启动，不要用 run_command（它结束时会清理子进程）；要把控件里的文字存成文件用 save_text / save_as（服务端直接写盘并读回校验），不要靠另存为对话框；白名单错误（PATTERN_UNSUPPORTED、READ_UNSUPPORTED、READ_ONLY、BACKGROUND_UNSUPPORTED）是确定性错误，不要重试同一步，按 suggestion 换方案；单步可用 visual_step(action, expected=…) 带后置条件，"
               "但 visual_step 仍受 ui.max_actions_per_min（默认每分钟 30 次）限制，不要循环调用 visual_step；只投递未验证不算成功；"
               "③ 只有 visual_finish(outcome='completed', evidence=…) 带验证证据才算完成，最后一次调用成功、任务租约未到期、浏览器断开都不算完成；"
               "④ 状态为 waiting_user（等待用户）或 paused 时停止动作，向用户说明原因并等待，用户处理后 visual_resume 再 visual_observe；"
