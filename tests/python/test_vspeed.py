@@ -233,7 +233,8 @@ def test_ac11_batch_validation_rejects_whole_batch(vs, win):
     sid, o = start(vs, win, "AC-11")
     good = {"action": "set_value", "selector": "id=1001", "value": "x", "expected": "value = x"}
     base = {"visual_session_id": sid, "window_revision": o["window_revision"]}
-    assert call(vs, "visual_batch", dict(base, steps=[good] * 11), ok=False)["code"] == "BAD_ARGUMENT"
+    e21 = call(vs, "visual_batch", dict(base, steps=[good] * 21), ok=False)      # R2：含副作用的批上限 20（visual.batch_max_steps_side_effect）
+    assert e21["code"] == "BAD_ARGUMENT" and "visual.batch_max_steps_side_effect" in json.dumps(e21, ensure_ascii=False), e21
     assert call(vs, "visual_batch", dict(base, steps=[good, {"action": "invoke", "selector": "id=1002"}]), ok=False)["code"] == "EXPECTED_REQUIRED"
     assert call(vs, "visual_batch", dict(base, steps=[good, {"action": "eval", "selector": "id=1002", "expected": "value = 1"}]), ok=False)["code"] == "BAD_ACTION"
     assert call(vs, "visual_batch", dict(base, steps=[dict(good, side_effect="irreversible"), good]), ok=False)["code"] == "IRREVERSIBLE_NOT_LAST"

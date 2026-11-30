@@ -7,6 +7,10 @@ selector：
   garbage  —— 输出无法解析的内容（→ UIA_ERROR）
   fgchange —— act 成功，但报告 foreground_changed=true（模拟动作把目标窗口带到前台，验证 visual.foreground_changed_policy）
   never    —— wait 一直不满足：直到 timeout_ms 到期（TIMEOUT）或 stop_file 出现（EMERGENCY_STOP，视觉提速 BR-15）
+  rd_value / rd_text / rd_wm / rd_crlf / rd_long / rd_none —— read 命令（R2 读取链）：分别返回 value_pattern / text_pattern / wm_gettext / 带 CRLF 的 wm_gettext /
+           超长（truncated）/ READ_UNSUPPORTED
+  wl_pattern / wl_readonly / wl_bg —— act 返回 PATTERN_UNSUPPORTED / READ_ONLY / BACKGROUND_UNSUPPORTED（白名单错误，R2 F3）
+  legacy   —— act 成功，acted_via=legacy_default_action
 其他 tree/find/wait 请求立即返回 ok。
 batch 命令（视觉提速 §6.7）：逐个子步按上面的 selector 规则模拟（子步 selector 或其 wait.selector 为 hang 时卡死）。
 """
@@ -39,6 +43,12 @@ def _wait_never(q: dict) -> dict:
     return {"ok": False, "code": "TIMEOUT", "message": "stub: never"}
 
 
+WL = {"wl_pattern": ("PATTERN_UNSUPPORTED", "stub: 元素不支持该动作"), "wl_readonly": ("READ_ONLY", "stub: 元素只读"),
+      "wl_bg": ("BACKGROUND_UNSUPPORTED", "stub: 后台不支持")}
+READS = {"rd_value": ("VAL", "value_pattern"), "rd_text": ("TXT", "text_pattern"), "rd_wm": ("WM", "wm_gettext"), "rd_crlf": ("a\r\nb", "wm_gettext"),
+         "rd_long": ("x" * 10, "wm_gettext")}
+
+
 def _batch(q: dict) -> dict:
     res = []
     stop = q.get("stop_file") or ""
@@ -46,10 +56,14 @@ def _batch(q: dict) -> dict:
         if stop and os.path.exists(stop):
             return {"ok": True, "batch_ok": False, "stopped": "emergency_stop", "failed_index": i, "code": "EMERGENCY_STOP", "results": res}
         w = sp.get("wait") or {}
+        if sp.get("selector") in WL:
+            code, msg = WL[sp["selector"]]
+            res.append({"ok": False, "dispatched": False, "code": code, "message": msg, "elapsed_ms": 1})
+            return {"ok": True, "batch_ok": False, "failed_index": i, "code": code, "results": res}
         if "hang" in (sp.get("selector"), w.get("selector")):
             _wait_parent(60)
             sys.exit(0)
-        r = {"ok": True, "action": sp.get("action"), "method": "stub", "dispatched": True, "elapsed_ms": 1}
+        r = {"ok": True, "action": sp.get("action"), "method": "stub", "acted_via": "stub", "dispatched": True, "elapsed_ms": 1}
         if w:
             wr = _wait_never(dict(w, stop_file=stop)) if w.get("selector") in ("never", "timeout") else {"ok": True, "state": w.get("state")}
             if not wr["ok"]:
@@ -77,6 +91,21 @@ def main():
             sys.exit(3)
         if sel == "garbage":
             print("not-json <<<", flush=True)
+            continue
+        if q.get("cmd") == "read" and sel in READS | {"rd_none": None}:
+            if sel == "rd_none":
+                out = {"ok": False, "code": "READ_UNSUPPORTED", "message": "stub: 三种读取方式都不可用"}
+            else:
+                txt, via = READS[sel]
+                out = {"ok": True, "text": txt, "read_via": via, "truncated": sel == "rd_long", "length": len(txt)}
+            print(json.dumps(out, ensure_ascii=False), flush=True)
+            continue
+        if q.get("cmd") == "act" and sel in WL:
+            code, msg = WL[sel]
+            print(json.dumps({"ok": False, "code": code, "message": msg}, ensure_ascii=False), flush=True)
+            continue
+        if q.get("cmd") == "act" and sel == "legacy":
+            print(json.dumps({"ok": True, "action": q.get("action"), "method": "uia", "acted_via": "legacy_default_action"}), flush=True)
             continue
         if q.get("cmd") == "batch":
             print(json.dumps(_batch(q), ensure_ascii=False), flush=True)
