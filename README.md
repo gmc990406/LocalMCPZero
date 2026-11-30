@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/gmc990406/LocalMCPZero/releases/latest/download/ZERO.exe"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-ZERO%20v1.3.0-2ea44f?style=for-the-badge&logo=windows" alt="Download ZERO v1.3.0"></a>
-  <a href="https://github.com/gmc990406/LocalMCPZero/releases/latest"><img src="https://img.shields.io/badge/Release-v1.3.0-blue?style=for-the-badge" alt="v1.3.0 Release"></a>
+  <a href="https://github.com/gmc990406/LocalMCPZero/releases/latest/download/ZERO.exe"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-ZERO%20v1.4.0-2ea44f?style=for-the-badge&logo=windows" alt="Download ZERO v1.4.0"></a>
+  <a href="https://github.com/gmc990406/LocalMCPZero/releases/latest"><img src="https://img.shields.io/badge/Release-v1.4.0-blue?style=for-the-badge" alt="v1.4.0 Release"></a>
   <a href="#download"><img src="https://img.shields.io/badge/%E8%AF%A6%E6%83%85-Size%20%26%20SHA256-6e7681?style=for-the-badge" alt="Download details"></a>
 </p>
 
@@ -30,7 +30,7 @@
 
 ## 📥 下载 / Download
 
-**当前版本 Current：[v1.3.0](https://github.com/gmc990406/LocalMCPZero/releases/latest)**
+**当前版本 Current：[v1.4.0](https://github.com/gmc990406/LocalMCPZero/releases/latest)**
 
 | | |
 |---|---|
@@ -289,7 +289,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 [-Mode Test|Release]
 | 模式 | 输出 |
 |---|---|
 | `Test`（默认） | Debug 产物 → `%TEMP%\zbuild` |
-| `Release` | 单文件自包含发布 → `release\v<Version>\`（当前为 `release\v1.3.0\`） |
+| `Release` | 单文件自包含发布 → `release\v<Version>\`（当前为 `release\v1.4.0\`） |
 
 | 调试用环境变量 | 作用 |
 |---|---|
@@ -528,7 +528,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 [-Mode Test|Release]
 | Mode | Output |
 |---|---|
 | `Test` (default) | Debug build → `%TEMP%\zbuild` |
-| `Release` | single-file self-contained → `release\v<Version>\` (currently `release\v1.3.0\`) |
+| `Release` | single-file self-contained → `release\v<Version>\` (currently `release\v1.4.0\`) |
 
 | Debug env var | Effect |
 |---|---|
