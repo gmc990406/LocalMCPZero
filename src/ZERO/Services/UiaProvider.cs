@@ -271,6 +271,51 @@ public static class Win32
         return false;
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")]
+    static extern IntPtr SendMessageTimeoutSb(IntPtr h, uint msg, IntPtr wp, StringBuilder lp, uint flags, uint timeout, out IntPtr result);
+    [DllImport("oleacc.dll")]
+    static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint objectId, ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object? acc);
+
+    /// <summary>R2 读取链第三级：WM_GETTEXTLENGTH + WM_GETTEXT（标准 Win32 Edit / RichEdit）。长度先与上限取小再读；超过上限 truncated=true。
+    /// 返回 null = 控件不响应文本消息（不是标准文本控件）；密码框由调用方先排除。</summary>
+    public static string? ReadWmText(long ctrl, int cap, out bool truncated, out int fullLength)
+    {
+        truncated = false; fullLength = 0;
+        if (ctrl == 0) return null;
+        var h = new IntPtr(ctrl);
+        if (!IsWindow(h)) return null;
+        const uint WM_GETTEXT = 0x000D, WM_GETTEXTLENGTH = 0x000E, SMTO_ABORTIFHUNG = 0x0002;
+        if (SendMessageTimeoutPtr(h, WM_GETTEXTLENGTH, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 3000, out var lenPtr) == IntPtr.Zero) return null;
+        int len = (int)Math.Max(0, Math.Min(lenPtr.ToInt64(), int.MaxValue - 1));
+        fullLength = len;
+        if (len == 0) return "";
+        int n = Math.Min(len, cap);
+        truncated = len > cap;
+        var sb = new StringBuilder(n + 1);
+        if (SendMessageTimeoutSb(h, WM_GETTEXT, new IntPtr(n + 1), sb, SMTO_ABORTIFHUNG, 5000, out _) == IntPtr.Zero) return null;
+        return sb.ToString();
+    }
+
+    public static bool IsPasswordEdit(long ctrl) => ctrl != 0 && IsWindow(new IntPtr(ctrl)) && (GetWindowLong(new IntPtr(ctrl), -16) & 0x0020) != 0;
+
+    /// <summary>R2：Invoke 不可用或失败时的等价回退：MSAA（LegacyIAccessible）默认动作 accDoDefaultAction(CHILDID_SELF)。只对有窗口句柄的控件有效</summary>
+    public static bool TryLegacyDefaultAction(long ctrl)
+    {
+        if (ctrl == 0) return false;
+        try
+        {
+            var iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+            if (AccessibleObjectFromWindow(new IntPtr(ctrl), 0xFFFFFFFC, ref iid, out var acc) != 0 || acc == null) return false;
+            dynamic d = acc;
+            string? def = null;
+            try { def = d.accDefaultAction(0); } catch { }
+            if (string.IsNullOrEmpty(def)) return false;
+            d.accDoDefaultAction(0);
+            return true;
+        }
+        catch { return false; }
+    }
+
     const uint MOVE = 0x0001, LDOWN = 0x0002, LUP = 0x0004, RDOWN = 0x0008, RUP = 0x0010, ABS = 0x8000, VDESK = 0x4000, WHEEL = 0x0800;
 
     public static void Click(int x, int y, string button = "left", int count = 1)
@@ -677,6 +722,51 @@ public static class UiaProvider
         return new JsonObject { ["hash"] = hash, ["nodes"] = n, ["focused"] = focused };
     }
 
+    /// <summary>R2 读取链：ValuePattern → TextPattern.DocumentRange.GetText → WM_GETTEXT。kind=value|text。
+    /// Edit / Document 类控件不会拿 Name（标签）当文本；非编辑类控件 kind=text 读 Name（read_via=name）。三种都失败 = READ_UNSUPPORTED。密码框不读取。</summary>
+    public static JsonObject Read(long hwnd, string selector, string kind, int maxChars)
+    {
+        maxChars = Math.Max(1, Math.Min(maxChars <= 0 ? 1048576 : maxChars, 1048576));
+        var e = Find(hwnd, selector);
+        if (P(e, AutomationElement.IsPasswordProperty) is true)
+            throw new UiaError("SENSITIVE_FIELD", "这是密码框：ZERO 不读取密码内容");
+        var ct = P(e, AutomationElement.ControlTypeProperty) as ControlType;
+        string type = ct?.ProgrammaticName.Replace("ControlType.", "") ?? "";
+        bool editLike = type is "Edit" or "Document";
+        JsonObject Ok(string? t, string via, bool trunc = false, int? full = null)
+        {
+            t ??= "";
+            if (t.Length > maxChars) { t = t[..maxChars]; trunc = true; }
+            return new JsonObject { ["ok"] = true, ["text"] = t, ["read_via"] = via, ["truncated"] = trunc, ["length"] = full ?? t.Length, ["type"] = type };
+        }
+        if (kind == "text" && !editLike)
+            return Ok(P(e, AutomationElement.NameProperty) as string, "name");
+        long ctrl = 0;
+        try { ctrl = e.Current.NativeWindowHandle; } catch { }
+        if (Win32.IsPasswordEdit(ctrl)) throw new UiaError("SENSITIVE_FIELD", "这是密码框：ZERO 不读取密码内容");
+        if (e.TryGetCurrentPattern(ValuePattern.Pattern, out var vp))
+        {
+            try { return Ok(((ValuePattern)vp).Current.Value, "value_pattern"); } catch (InvalidOperationException) { }
+        }
+        if (editLike)
+        {
+            if (e.TryGetCurrentPattern(TextPattern.Pattern, out var tp))
+            {
+                try
+                {
+                    string t = ((TextPattern)tp).DocumentRange.GetText(maxChars + 1);
+                    return Ok(t, "text_pattern", t.Length > maxChars);
+                }
+                catch (InvalidOperationException) { }
+            }
+            var w = Win32.ReadWmText(ctrl, maxChars, out bool trunc, out int full);
+            if (w != null) return Ok(w, "wm_gettext", trunc, full);
+        }
+        throw new UiaError("READ_UNSUPPORTED", editLike
+            ? "ValuePattern、TextPattern、WM_GETTEXT 三种读取方式都不可用，无法读取该控件的文本"
+            : "该控件不支持 ValuePattern，无法读取 value（可改用 text 断言读 Name，或换成 Edit / Document 控件）");
+    }
+
     /// <summary>执行操作。优先使用 UIA 模式（不需要前台、不移动鼠标）；click 类操作使用真实鼠标输入，需要桌面可用</summary>
     public static JsonObject Act(long hwnd, string selector, string action, string? value, bool fingerprint = false)
     {
@@ -710,6 +800,9 @@ public static class UiaProvider
         // 后台窗口：标准 Win32 按钮 / 编辑框直接发控件消息（UIA 代理会抢焦点）；其余控件仍用 UIA 模式
         long fgBefore = Win32.Foreground();
         string method = "uia";
+        string via = "";
+        long nativeCtrl = 0;
+        try { nativeCtrl = e.Current.NativeWindowHandle; } catch { }
         if (fgBefore != hwnd && action is "invoke" or "set_value" or "type" or "click" or "toggle")
         {
             long ctrl = 0;
@@ -718,41 +811,56 @@ public static class UiaProvider
             if (!(action == "type" && text == null) &&
                 Win32.TryBackgroundNative(ctrl, action is "invoke" or "click" ? "invoke" : action == "toggle" ? "toggle" : "set_value", text))
                 method = "native_message";
+            if (method == "native_message")
+                via = action is "invoke" or "click" ? "wm_command_click" : action == "toggle" ? "bm_setcheck" : "wm_settext";
         }
         if (method == "uia")
+        try
+        {
         switch (action)
         {
             case "invoke":
-                if (e.TryGetCurrentPattern(InvokePattern.Pattern, out var ip)) ((InvokePattern)ip).Invoke();
-                else if (e.TryGetCurrentPattern(TogglePattern.Pattern, out var tp0)) ((TogglePattern)tp0).Toggle();
-                else if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var sp0)) ((SelectionItemPattern)sp0).Select();
-                else if (e.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var ep0)) ((ExpandCollapsePattern)ep0).Expand();
-                else throw new UiaError("PATTERN_UNSUPPORTED", "元素不支持 invoke，可以改用 click（真实鼠标点击）");
+                if (e.TryGetCurrentPattern(InvokePattern.Pattern, out var ip))
+                {
+                    try { ((InvokePattern)ip).Invoke(); via = "invoke_pattern"; }
+                    catch (InvalidOperationException) when (Win32.TryLegacyDefaultAction(nativeCtrl)) { via = "legacy_default_action"; }
+                }
+                else if (e.TryGetCurrentPattern(TogglePattern.Pattern, out var tp0)) { ((TogglePattern)tp0).Toggle(); via = "toggle_pattern"; }
+                else if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var sp0)) { ((SelectionItemPattern)sp0).Select(); via = "selection_pattern"; }
+                else if (e.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var ep0)) { ((ExpandCollapsePattern)ep0).Expand(); via = "expand_pattern"; }
+                else if (Win32.TryLegacyDefaultAction(nativeCtrl)) via = "legacy_default_action";
+                else throw new UiaError("PATTERN_UNSUPPORTED", "元素不支持 invoke（也没有 LegacyIAccessible 默认动作），可以改用 click（真实鼠标点击）");
                 break;
             case "set_value":
                 if (!e.TryGetCurrentPattern(ValuePattern.Pattern, out var vp)) throw new UiaError("PATTERN_UNSUPPORTED", "元素不支持 set_value，可以先 click 再 type");
                 if (((ValuePattern)vp).Current.IsReadOnly) throw new UiaError("READ_ONLY", "元素是只读的（或不允许直接写值），不能 set_value，可以先 click 再 type");
                 ((ValuePattern)vp).SetValue(value ?? "");
+                via = "value_pattern";
                 break;
             case "toggle":
                 if (!e.TryGetCurrentPattern(TogglePattern.Pattern, out var tp)) throw new UiaError("PATTERN_UNSUPPORTED", "元素不支持 toggle");
                 ((TogglePattern)tp).Toggle();
+                via = "toggle_pattern";
                 break;
             case "select":
                 if (!e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var sp)) throw new UiaError("PATTERN_UNSUPPORTED", "元素不支持 select");
                 ((SelectionItemPattern)sp).Select();
+                via = "selection_pattern";
                 break;
             case "expand":
             case "collapse":
                 if (!e.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var ep)) throw new UiaError("PATTERN_UNSUPPORTED", $"元素不支持 {action}");
                 if (action == "expand") ((ExpandCollapsePattern)ep).Expand(); else ((ExpandCollapsePattern)ep).Collapse();
+                via = "expand_pattern";
                 break;
             case "focus":
                 e.SetFocus();
+                via = "set_focus";
                 break;
             case "scroll_into_view":
                 if (!e.TryGetCurrentPattern(ScrollItemPattern.Pattern, out var si)) throw new UiaError("PATTERN_UNSUPPORTED", "元素不支持 scroll_into_view");
                 ((ScrollItemPattern)si).ScrollIntoView();
+                via = "scroll_item_pattern";
                 break;
             case "type":
                 if (!Win32.IsForeground(hwnd) && e.TryGetCurrentPattern(ValuePattern.Pattern, out var bgvp))
@@ -760,6 +868,7 @@ public static class UiaProvider
                     var backValuePattern = (ValuePattern)bgvp;
                     if (backValuePattern.Current.IsReadOnly) throw new UiaError("READ_ONLY", "后台文本框不可写入（ValuePattern 只读）");
                     backValuePattern.SetValue(backValuePattern.Current.Value + (value ?? "")); // 保留 type 的追加语义
+                    via = "value_pattern";
                 }
                 else
                 {
@@ -767,6 +876,7 @@ public static class UiaProvider
                     try { e.SetFocus(); } catch { }
                     Thread.Sleep(80);
                     Win32.TypeText(value ?? "");
+                    via = "physical_input";
                 }
                 break;
             case "click":
@@ -777,9 +887,14 @@ public static class UiaProvider
                 // 对后台或最小化窗口：普通单击优先通过 UIA 控件模式执行，不改变焦点。
                 if (action == "click" && !Win32.IsForeground(hwnd))
                 {
-                    if (e.TryGetCurrentPattern(InvokePattern.Pattern, out var bgip)) ((InvokePattern)bgip).Invoke();
-                    else if (e.TryGetCurrentPattern(TogglePattern.Pattern, out var bgtp)) ((TogglePattern)bgtp).Toggle();
-                    else if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var bgsp)) ((SelectionItemPattern)bgsp).Select();
+                    if (e.TryGetCurrentPattern(InvokePattern.Pattern, out var bgip))
+                    {
+                        try { ((InvokePattern)bgip).Invoke(); via = "invoke_pattern"; }
+                        catch (InvalidOperationException) when (Win32.TryLegacyDefaultAction(nativeCtrl)) { via = "legacy_default_action"; }
+                    }
+                    else if (e.TryGetCurrentPattern(TogglePattern.Pattern, out var bgtp)) { ((TogglePattern)bgtp).Toggle(); via = "toggle_pattern"; }
+                    else if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var bgsp)) { ((SelectionItemPattern)bgsp).Select(); via = "selection_pattern"; }
+                    else if (Win32.TryLegacyDefaultAction(nativeCtrl)) via = "legacy_default_action";
                     else throw new UiaError("BACKGROUND_INPUT_UNSUPPORTED", "控件没有可用的 UIA 后台点击模式，ZERO 不会抢前台");
                     break;
                 }
@@ -790,16 +905,23 @@ public static class UiaProvider
                 int x = (int)(r.X + r.Width / 2), y = (int)(r.Y + r.Height / 2);
                 if (action == "scroll") Win32.Wheel(x, y, (value == "up" ? 120 : -120) * 3);
                 else Win32.Click(x, y, action == "right_click" ? "right" : "left", action == "double_click" ? 2 : 1);
+                via = "physical_input";
                 break;
             }
             default:
                 throw new UiaError("BAD_ACTION", $"不支持的操作 {action}");
         }
+        }
+        catch (InvalidOperationException ex) when ((action is "invoke" or "expand" or "collapse" or "select" or "toggle" or "set_value" or "scroll_into_view" or "click") && !ex.Message.StartsWith("模拟输入"))
+        {
+            // R2：UIA 模式在后台状态下抛 InvalidOperationException（例如菜单项 Expand）= 控件没有后台操作方式，属于白名单错误，不是超时
+            throw new UiaError("BACKGROUND_UNSUPPORTED", $"控件在后台状态下不能执行 {action}（UIA：{ex.Message}），ZERO 不会抢前台");
+        }
         // 视觉提速：去掉固定 150ms 等待，立即刷新元素状态；动作是否生效由调用方的条件验证（立即检查 + 退避）判断
         JsonObject? after = null;
         try { after = Describe(Refresh(e), selector, 0, hwnd); } catch { }
         long fgAfter = Win32.Foreground();
-        var res = new JsonObject { ["ok"] = true, ["action"] = action, ["element"] = after, ["method"] = method,
+        var res = new JsonObject { ["ok"] = true, ["action"] = action, ["element"] = after, ["method"] = method, ["acted_via"] = via,
                                    ["foreground_changed"] = fgBefore != hwnd && fgAfter == hwnd };
         if (fingerprint) res["fingerprint"] = Fingerprint(hwnd);
         return res;
@@ -1020,7 +1142,19 @@ public static class UiaProvider
         string sel = q["selector"]?.GetValue<string>() ?? "";
         switch (cmd)
         {
-            case "ping": return new JsonObject { ["ok"] = true, ["pid"] = Environment.ProcessId };
+            case "ping":
+            {
+                // R2：带 hwnd 的 ping 顺便预热 UIA 栈（首次 FromHandle / 缓存请求要 1.5～3 秒），在 visual_start 里同步做一次
+                var pr = new JsonObject { ["ok"] = true, ["pid"] = Environment.ProcessId };
+                if (hwnd != 0)
+                {
+                    var wsw = Stopwatch.StartNew();
+                    try { Fingerprint(hwnd); pr["warmed"] = true; } catch { pr["warmed"] = false; }
+                    pr["warm_ms"] = wsw.ElapsedMilliseconds;
+                }
+                return pr;
+            }
+            case "read": return Read(hwnd, sel, q["kind"]?.GetValue<string>() ?? "value", q["max_chars"]?.GetValue<int>() ?? 1048576);
             case "tree":
                 return (q["format"]?.GetValue<string>() ?? "full") == "compact"
                     ? TreeCompact(hwnd, q["depth"]?.GetValue<int>() ?? 6, q["max"]?.GetValue<int>() ?? 80, sel)
