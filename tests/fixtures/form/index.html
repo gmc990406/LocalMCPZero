@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ZERO 视觉提速 S2 表单</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; }
+  label { display: block; margin: 8px 0 2px; }
+  #receipt { margin-top: 16px; padding: 8px; border: 1px solid #888; display: none; }
+</style>
+</head>
+<body>
+<!-- S2 固定场景（视觉提速验收 §7.1）：5 项 + 提交，提交后在本页显示回执，不发网络请求 -->
+<h1>登记表</h1>
+<form id="f" onsubmit="return submitForm(event)">
+  <label for="name">姓名</label><input id="name" name="name" autocomplete="off">
+  <label for="phone">电话</label><input id="phone" name="phone" autocomplete="off">
+  <label for="city">城市</label>
+  <select id="city" name="city">
+    <option value="">请选择</option><option value="bj">北京</option><option value="sh">上海</option><option value="gz">广州</option>
+  </select>
+  <label><input type="checkbox" id="agree" name="agree"> 同意条款</label>
+  <label for="note">备注</label><textarea id="note" name="note" rows="3"></textarea>
+  <div><button id="submit" type="submit">提交</button></div>
+</form>
+<div id="receipt"></div>
+<script>
+function submitForm(ev) {
+  ev.preventDefault();
+  const g = id => document.getElementById(id);
+  const ok = g('name').value && g('phone').value && g('city').value && g('agree').checked;
+  const r = g('receipt');
+  r.style.display = 'block';
+  r.textContent = ok ? ('已提交：' + g('name').value + ' / ' + g('phone').value + ' / ' + g('city').value + ' / ' + (g('note').value.length) + ' 字')
+                     : '提交失败：信息不完整';
+  r.dataset.ok = ok ? '1' : '0';
+  return false;
+}
+</script>
+</body>
+</html>

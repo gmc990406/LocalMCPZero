@@ -244,6 +244,22 @@ public static class Win32
                 throw new UiaError("TARGET_HUNG", "目标窗口没有响应（5 秒内未处理按钮消息）");
             return true;
         }
+        if (action == "toggle" && string.Equals(cls.ToString(), "Button", StringComparison.OrdinalIgnoreCase) && (style & 0xF) is 3 or 6)
+        {
+            // 视觉提速：后台 Win32 自动复选框直接发 BM_SETCHECK + BN_CLICKED（UIA 代理的 Toggle 会把测试窗口激活到前台）
+            var parent = GetParent(h);
+            int id = GetDlgCtrlID(h);
+            if (parent == IntPtr.Zero || id == 0) return false;
+            const uint BM_GETCHECK = 0x00F0, BM_SETCHECK = 0x00F1, WM_COMMAND = 0x0111;
+            if (SendMessageTimeoutPtr(h, BM_GETCHECK, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 5000, out var cur) == IntPtr.Zero)
+                throw new UiaError("TARGET_HUNG", "目标窗口没有响应（5 秒内未处理复选框消息）");
+            long state = cur.ToInt64();
+            long next = (style & 0xF) == 6 ? (state + 1) % 3 : (state == 1 ? 0 : 1);
+            if (SendMessageTimeoutPtr(h, BM_SETCHECK, new IntPtr(next), IntPtr.Zero, SMTO_ABORTIFHUNG, 5000, out _) == IntPtr.Zero)
+                throw new UiaError("TARGET_HUNG", "目标窗口没有响应（5 秒内未处理复选框消息）");
+            SendMessageTimeoutPtr(parent, WM_COMMAND, new IntPtr(id & 0xFFFF), h, SMTO_ABORTIFHUNG, 5000, out _);   // 通知父窗口（BN_CLICKED）
+            return true;
+        }
         if (action == "set_value" && string.Equals(cls.ToString(), "Edit", StringComparison.OrdinalIgnoreCase))
         {
             if ((style & 0x0800) != 0 || (style & 0x0020) != 0) return false;   // ES_READONLY / ES_PASSWORD 交给原有检查
@@ -255,17 +271,62 @@ public static class Win32
         return false;
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")]
+    static extern IntPtr SendMessageTimeoutSb(IntPtr h, uint msg, IntPtr wp, StringBuilder lp, uint flags, uint timeout, out IntPtr result);
+    [DllImport("oleacc.dll")]
+    static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint objectId, ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object? acc);
+
+    /// <summary>R2 读取链第三级：WM_GETTEXTLENGTH + WM_GETTEXT（标准 Win32 Edit / RichEdit）。长度先与上限取小再读；超过上限 truncated=true。
+    /// 返回 null = 控件不响应文本消息（不是标准文本控件）；密码框由调用方先排除。</summary>
+    public static string? ReadWmText(long ctrl, int cap, out bool truncated, out int fullLength)
+    {
+        truncated = false; fullLength = 0;
+        if (ctrl == 0) return null;
+        var h = new IntPtr(ctrl);
+        if (!IsWindow(h)) return null;
+        const uint WM_GETTEXT = 0x000D, WM_GETTEXTLENGTH = 0x000E, SMTO_ABORTIFHUNG = 0x0002;
+        if (SendMessageTimeoutPtr(h, WM_GETTEXTLENGTH, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 3000, out var lenPtr) == IntPtr.Zero) return null;
+        int len = (int)Math.Max(0, Math.Min(lenPtr.ToInt64(), int.MaxValue - 1));
+        fullLength = len;
+        if (len == 0) return "";
+        int n = Math.Min(len, cap);
+        truncated = len > cap;
+        var sb = new StringBuilder(n + 1);
+        if (SendMessageTimeoutSb(h, WM_GETTEXT, new IntPtr(n + 1), sb, SMTO_ABORTIFHUNG, 5000, out _) == IntPtr.Zero) return null;
+        return sb.ToString();
+    }
+
+    public static bool IsPasswordEdit(long ctrl) => ctrl != 0 && IsWindow(new IntPtr(ctrl)) && (GetWindowLong(new IntPtr(ctrl), -16) & 0x0020) != 0;
+
+    /// <summary>R2：Invoke 不可用或失败时的等价回退：MSAA（LegacyIAccessible）默认动作 accDoDefaultAction(CHILDID_SELF)。只对有窗口句柄的控件有效</summary>
+    public static bool TryLegacyDefaultAction(long ctrl)
+    {
+        if (ctrl == 0) return false;
+        try
+        {
+            var iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+            if (AccessibleObjectFromWindow(new IntPtr(ctrl), 0xFFFFFFFC, ref iid, out var acc) != 0 || acc == null) return false;
+            dynamic d = acc;
+            string? def = null;
+            try { def = d.accDefaultAction(0); } catch { }
+            if (string.IsNullOrEmpty(def)) return false;
+            d.accDoDefaultAction(0);
+            return true;
+        }
+        catch { return false; }
+    }
+
     const uint MOVE = 0x0001, LDOWN = 0x0002, LUP = 0x0004, RDOWN = 0x0008, RUP = 0x0010, ABS = 0x8000, VDESK = 0x4000, WHEEL = 0x0800;
 
     public static void Click(int x, int y, string button = "left", int count = 1)
     {
         SetCursorPos(x, y);
-        Thread.Sleep(30);
+        Thread.Sleep(10);       // 视觉提速：原 30ms；给系统处理光标移动的最短时间
         uint down = button == "right" ? RDOWN : LDOWN, up = button == "right" ? RUP : LUP;
         for (int i = 0; i < count; i++)
         {
-            Send(Mouse(down)); Send(Mouse(up));
-            Thread.Sleep(60);
+            Send(Mouse(down), Mouse(up));
+            if (i + 1 < count) Thread.Sleep(10);    // 双击两次之间（远小于系统双击间隔）；原每次 60ms
         }
     }
 
@@ -285,13 +346,23 @@ public static class Win32
 
     public static void TypeText(string text)
     {
+        // 视觉提速：每 64 个字符一次 SendInput（原每字符 5ms 间隔）；换行仍按 Enter 键发送
+        var batch = new List<INPUT>(128);
+        void Flush()
+        {
+            if (batch.Count == 0) return;
+            Send(batch.ToArray());
+            batch.Clear();
+            Thread.Sleep(2);
+        }
         foreach (var ch in text.Replace("\r\n", "\n"))
         {
-            if (ch == '\n') { KeyCombo("enter"); continue; }
-            Send(new INPUT { type = 1, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = 0x0004 } } },
-                 new INPUT { type = 1, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = 0x0004 | 0x0002 } } });
-            Thread.Sleep(5);
+            if (ch == '\n') { Flush(); KeyCombo("enter"); continue; }
+            batch.Add(new INPUT { type = 1, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = 0x0004 } } });
+            batch.Add(new INPUT { type = 1, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = 0x0004 | 0x0002 } } });
+            if (batch.Count >= 128) Flush();
         }
+        Flush();
     }
 
     static readonly Dictionary<string, ushort> Keys = new(StringComparer.OrdinalIgnoreCase)
@@ -414,6 +485,64 @@ public static class UiaProvider
     }
 
     /// <summary>控件树（ControlView），深度优先，按 path（如 0.2.1）标识元素</summary>
+    static readonly HashSet<string> InteractiveTypes = new(StringComparer.Ordinal)
+    {
+        "Edit", "ComboBox", "CheckBox", "RadioButton", "Button", "Hyperlink", "MenuItem", "ListItem", "TabItem", "TreeItem",
+        "SplitButton", "Spinner", "Slider", "Document",
+    };
+
+    static bool Interactive(JsonObject n) =>
+        n["actions"] is JsonArray || n["focused"] is not null || InteractiveTypes.Contains(n["type"]?.GetValue<string>() ?? "");
+
+    /// <summary>精简树（视觉提速）：只留可交互节点（有操作、可交互控件类型或有焦点）和祖先骨架（祖先只保留 path/name/type）</summary>
+    public static JsonObject TreeCompact(long hwnd, int maxDepth, int maxNodes, string? start)
+    {
+        int visitCap = Math.Max(600, maxNodes * 8);
+        var full = Tree(hwnd, maxDepth, visitCap, start);
+        var all = full["nodes"]!.AsArray().Select(x => x!.AsObject()).ToList();
+        var byPath = all.ToDictionary(n => n["path"]!.GetValue<string>(), n => n);
+        var keep = new Dictionary<string, JsonObject>();
+        bool truncated = full["truncated"]?.GetValue<bool>() ?? false;
+        foreach (var n in all)
+        {
+            if (!Interactive(n)) continue;
+            string path = n["path"]!.GetValue<string>();
+            var parts = path.Split('.');
+            var need = new List<string>();
+            for (int k = 1; k < parts.Length; k++)
+            {
+                string ap = string.Join('.', parts.Take(k));
+                if (!keep.ContainsKey(ap)) need.Add(ap);
+            }
+            if (keep.Count + need.Count + 1 > maxNodes) { truncated = true; break; }
+            foreach (var ap in need)
+            {
+                var sk = new JsonObject { ["path"] = ap, ["skeleton"] = true };
+                if (byPath.TryGetValue(ap, out var a))
+                {
+                    if (a["name"] is JsonNode nm) sk["name"] = nm.GetValue<string>();
+                    if (a["type"] is JsonNode tp) sk["type"] = tp.GetValue<string>();
+                }
+                keep[ap] = sk;
+            }
+            keep[path] = (JsonObject)n.DeepClone();
+        }
+        var ordered = keep.Keys.OrderBy(p => p, Comparer<string>.Create(ComparePath)).Select(p => (JsonNode)keep[p]).ToArray();
+        return new JsonObject { ["ok"] = true, ["nodes"] = new JsonArray(ordered), ["truncated"] = truncated, ["count"] = ordered.Length,
+                                ["visited"] = all.Count, ["format"] = "compact" };
+    }
+
+    static int ComparePath(string a, string b)
+    {
+        var x = a.Split('.'); var y = b.Split('.');
+        for (int i = 0; i < Math.Min(x.Length, y.Length); i++)
+        {
+            int c = (int.TryParse(x[i], out var xi) ? xi : 0).CompareTo(int.TryParse(y[i], out var yi) ? yi : 0);
+            if (c != 0) return c;
+        }
+        return x.Length.CompareTo(y.Length);
+    }
+
     public static JsonObject Tree(long hwnd, int maxDepth = 6, int maxNodes = 400, string? start = null)
     {
         var root = start is { Length: > 0 } ? Find(hwnd, start) : Root(hwnd);
@@ -515,12 +644,15 @@ public static class UiaProvider
     }
 
     /// <summary>等待元素出现 / 消失 / 可用</summary>
-    public static JsonObject Wait(long hwnd, string selector, string state, int timeoutMs)
+    public static JsonObject Wait(long hwnd, string selector, string state, int timeoutMs, string? stopFile = null)
     {
         var sw = Stopwatch.StartNew();
         string last = "";
+        int round = 0;
         while (true)
         {
+            if (Stopped(stopFile))
+                return new JsonObject { ["ok"] = false, ["code"] = "EMERGENCY_STOP", ["message"] = "用户已紧急停止所有界面操作，等待已结束", ["elapsed_ms"] = sw.ElapsedMilliseconds };
             try
             {
                 var e = Find(hwnd, selector);
@@ -535,12 +667,108 @@ public static class UiaProvider
             }
             if (sw.ElapsedMilliseconds >= timeoutMs)
                 return new JsonObject { ["ok"] = false, ["code"] = "TIMEOUT", ["message"] = $"等待 {timeoutMs} 毫秒后仍未满足条件：{last}" };
-            Thread.Sleep(250);
+            // 视觉提速：立即检查 + 退避（30ms 起，1.6 倍，封顶 250ms；原固定 250ms）
+            int nap = (int)Math.Min(250, 30 * Math.Pow(1.6, round++));
+            Thread.Sleep((int)Math.Max(1, Math.Min(nap, timeoutMs - sw.ElapsedMilliseconds)));
         }
     }
 
+    static bool Stopped(string? stopFile)
+    {
+        if (string.IsNullOrEmpty(stopFile)) return false;
+        try { return File.Exists(stopFile); } catch { return false; }
+    }
+
+    /// <summary>轻量控件树指纹（after_state.tree_changed）：前两层可见节点的类型/名称 + 当前焦点；最多访问 80 个节点</summary>
+    public static JsonObject Fingerprint(long hwnd)
+    {
+        var sb = new StringBuilder();
+        int n = 0;
+        try
+        {
+            var root = Root(hwnd);
+            var walker = TreeWalker.ControlViewWalker;
+            void Walk(AutomationElement e, int depth)
+            {
+                if (n >= 80) return;
+                AutomationElement? c;
+                using (Cache.Activate()) { try { c = walker.GetFirstChild(e, Cache); } catch { c = null; } }
+                while (c != null && n < 80)
+                {
+                    n++;
+                    sb.Append(depth).Append('|').Append((P(c, AutomationElement.ControlTypeProperty) as ControlType)?.Id ?? 0).Append('|')
+                      .Append(P(c, AutomationElement.NameProperty) as string ?? "").Append('|').Append(P(c, AutomationElement.IsEnabledProperty) is false ? 0 : 1).Append(';');
+                    if (depth < 2) Walk(c, depth + 1);
+                    using (Cache.Activate()) { try { c = walker.GetNextSibling(c, Cache); } catch { c = null; } }
+                }
+            }
+            Walk(root, 1);
+        }
+        catch { }
+        JsonObject? focused = null;
+        try
+        {
+            var f = AutomationElement.FocusedElement;
+            if (f != null && f.Current.ProcessId == Win32.WindowPid(hwnd))
+            {
+                focused = new JsonObject { ["type"] = f.Current.ControlType.ProgrammaticName.Replace("ControlType.", "") };
+                if (f.Current.Name is { Length: > 0 } fn) focused["name"] = fn.Length > 100 ? fn[..100] : fn;
+                if (f.Current.AutomationId is { Length: > 0 } fid) focused["id"] = fid;
+                sb.Append("F|").Append(focused.ToJsonString());
+            }
+        }
+        catch { }
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(Encoding.UTF8.GetBytes(sb.ToString())))[..16];
+        return new JsonObject { ["hash"] = hash, ["nodes"] = n, ["focused"] = focused };
+    }
+
+    /// <summary>R2 读取链：ValuePattern → TextPattern.DocumentRange.GetText → WM_GETTEXT。kind=value|text。
+    /// Edit / Document 类控件不会拿 Name（标签）当文本；非编辑类控件 kind=text 读 Name（read_via=name）。三种都失败 = READ_UNSUPPORTED。密码框不读取。</summary>
+    public static JsonObject Read(long hwnd, string selector, string kind, int maxChars)
+    {
+        maxChars = Math.Max(1, Math.Min(maxChars <= 0 ? 1048576 : maxChars, 1048576));
+        var e = Find(hwnd, selector);
+        if (P(e, AutomationElement.IsPasswordProperty) is true)
+            throw new UiaError("SENSITIVE_FIELD", "这是密码框：ZERO 不读取密码内容");
+        var ct = P(e, AutomationElement.ControlTypeProperty) as ControlType;
+        string type = ct?.ProgrammaticName.Replace("ControlType.", "") ?? "";
+        bool editLike = type is "Edit" or "Document";
+        JsonObject Ok(string? t, string via, bool trunc = false, int? full = null)
+        {
+            t ??= "";
+            if (t.Length > maxChars) { t = t[..maxChars]; trunc = true; }
+            return new JsonObject { ["ok"] = true, ["text"] = t, ["read_via"] = via, ["truncated"] = trunc, ["length"] = full ?? t.Length, ["type"] = type };
+        }
+        if (kind == "text" && !editLike)
+            return Ok(P(e, AutomationElement.NameProperty) as string, "name");
+        long ctrl = 0;
+        try { ctrl = e.Current.NativeWindowHandle; } catch { }
+        if (Win32.IsPasswordEdit(ctrl)) throw new UiaError("SENSITIVE_FIELD", "这是密码框：ZERO 不读取密码内容");
+        if (e.TryGetCurrentPattern(ValuePattern.Pattern, out var vp))
+        {
+            try { return Ok(((ValuePattern)vp).Current.Value, "value_pattern"); } catch (InvalidOperationException) { }
+        }
+        if (editLike)
+        {
+            if (e.TryGetCurrentPattern(TextPattern.Pattern, out var tp))
+            {
+                try
+                {
+                    string t = ((TextPattern)tp).DocumentRange.GetText(maxChars + 1);
+                    return Ok(t, "text_pattern", t.Length > maxChars);
+                }
+                catch (InvalidOperationException) { }
+            }
+            var w = Win32.ReadWmText(ctrl, maxChars, out bool trunc, out int full);
+            if (w != null) return Ok(w, "wm_gettext", trunc, full);
+        }
+        throw new UiaError("READ_UNSUPPORTED", editLike
+            ? "ValuePattern、TextPattern、WM_GETTEXT 三种读取方式都不可用，无法读取该控件的文本"
+            : "该控件不支持 ValuePattern，无法读取 value（可改用 text 断言读 Name，或换成 Edit / Document 控件）");
+    }
+
     /// <summary>执行操作。优先使用 UIA 模式（不需要前台、不移动鼠标）；click 类操作使用真实鼠标输入，需要桌面可用</summary>
-    public static JsonObject Act(long hwnd, string selector, string action, string? value)
+    public static JsonObject Act(long hwnd, string selector, string action, string? value, bool fingerprint = false)
     {
         if (action is "activate" or "restore" or "minimize" or "maximize")
         {
@@ -572,49 +800,67 @@ public static class UiaProvider
         // 后台窗口：标准 Win32 按钮 / 编辑框直接发控件消息（UIA 代理会抢焦点）；其余控件仍用 UIA 模式
         long fgBefore = Win32.Foreground();
         string method = "uia";
-        if (fgBefore != hwnd && action is "invoke" or "set_value" or "type" or "click")
+        string via = "";
+        long nativeCtrl = 0;
+        try { nativeCtrl = e.Current.NativeWindowHandle; } catch { }
+        if (fgBefore != hwnd && action is "invoke" or "set_value" or "type" or "click" or "toggle")
         {
             long ctrl = 0;
             try { ctrl = e.Current.NativeWindowHandle; } catch { }   // 缓存请求里没有这个属性，直接取当前值
             string? text = action == "type" && e.TryGetCurrentPattern(ValuePattern.Pattern, out var cvp) ? ((ValuePattern)cvp).Current.Value + (value ?? "") : value;
             if (!(action == "type" && text == null) &&
-                Win32.TryBackgroundNative(ctrl, action is "invoke" or "click" ? "invoke" : "set_value", text))
+                Win32.TryBackgroundNative(ctrl, action is "invoke" or "click" ? "invoke" : action == "toggle" ? "toggle" : "set_value", text))
                 method = "native_message";
+            if (method == "native_message")
+                via = action is "invoke" or "click" ? "wm_command_click" : action == "toggle" ? "bm_setcheck" : "wm_settext";
         }
         if (method == "uia")
+        try
+        {
         switch (action)
         {
             case "invoke":
-                if (e.TryGetCurrentPattern(InvokePattern.Pattern, out var ip)) ((InvokePattern)ip).Invoke();
-                else if (e.TryGetCurrentPattern(TogglePattern.Pattern, out var tp0)) ((TogglePattern)tp0).Toggle();
-                else if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var sp0)) ((SelectionItemPattern)sp0).Select();
-                else if (e.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var ep0)) ((ExpandCollapsePattern)ep0).Expand();
-                else throw new UiaError("PATTERN_UNSUPPORTED", "元素不支持 invoke，可以改用 click（真实鼠标点击）");
+                if (e.TryGetCurrentPattern(InvokePattern.Pattern, out var ip))
+                {
+                    try { ((InvokePattern)ip).Invoke(); via = "invoke_pattern"; }
+                    catch (InvalidOperationException) when (Win32.TryLegacyDefaultAction(nativeCtrl)) { via = "legacy_default_action"; }
+                }
+                else if (e.TryGetCurrentPattern(TogglePattern.Pattern, out var tp0)) { ((TogglePattern)tp0).Toggle(); via = "toggle_pattern"; }
+                else if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var sp0)) { ((SelectionItemPattern)sp0).Select(); via = "selection_pattern"; }
+                else if (e.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var ep0)) { ((ExpandCollapsePattern)ep0).Expand(); via = "expand_pattern"; }
+                else if (Win32.TryLegacyDefaultAction(nativeCtrl)) via = "legacy_default_action";
+                else throw new UiaError("PATTERN_UNSUPPORTED", "元素不支持 invoke（也没有 LegacyIAccessible 默认动作），可以改用 click（真实鼠标点击）");
                 break;
             case "set_value":
                 if (!e.TryGetCurrentPattern(ValuePattern.Pattern, out var vp)) throw new UiaError("PATTERN_UNSUPPORTED", "元素不支持 set_value，可以先 click 再 type");
                 if (((ValuePattern)vp).Current.IsReadOnly) throw new UiaError("READ_ONLY", "元素是只读的（或不允许直接写值），不能 set_value，可以先 click 再 type");
                 ((ValuePattern)vp).SetValue(value ?? "");
+                via = "value_pattern";
                 break;
             case "toggle":
                 if (!e.TryGetCurrentPattern(TogglePattern.Pattern, out var tp)) throw new UiaError("PATTERN_UNSUPPORTED", "元素不支持 toggle");
                 ((TogglePattern)tp).Toggle();
+                via = "toggle_pattern";
                 break;
             case "select":
                 if (!e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var sp)) throw new UiaError("PATTERN_UNSUPPORTED", "元素不支持 select");
                 ((SelectionItemPattern)sp).Select();
+                via = "selection_pattern";
                 break;
             case "expand":
             case "collapse":
                 if (!e.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var ep)) throw new UiaError("PATTERN_UNSUPPORTED", $"元素不支持 {action}");
                 if (action == "expand") ((ExpandCollapsePattern)ep).Expand(); else ((ExpandCollapsePattern)ep).Collapse();
+                via = "expand_pattern";
                 break;
             case "focus":
                 e.SetFocus();
+                via = "set_focus";
                 break;
             case "scroll_into_view":
                 if (!e.TryGetCurrentPattern(ScrollItemPattern.Pattern, out var si)) throw new UiaError("PATTERN_UNSUPPORTED", "元素不支持 scroll_into_view");
                 ((ScrollItemPattern)si).ScrollIntoView();
+                via = "scroll_item_pattern";
                 break;
             case "type":
                 if (!Win32.IsForeground(hwnd) && e.TryGetCurrentPattern(ValuePattern.Pattern, out var bgvp))
@@ -622,6 +868,7 @@ public static class UiaProvider
                     var backValuePattern = (ValuePattern)bgvp;
                     if (backValuePattern.Current.IsReadOnly) throw new UiaError("READ_ONLY", "后台文本框不可写入（ValuePattern 只读）");
                     backValuePattern.SetValue(backValuePattern.Current.Value + (value ?? "")); // 保留 type 的追加语义
+                    via = "value_pattern";
                 }
                 else
                 {
@@ -629,6 +876,7 @@ public static class UiaProvider
                     try { e.SetFocus(); } catch { }
                     Thread.Sleep(80);
                     Win32.TypeText(value ?? "");
+                    via = "physical_input";
                 }
                 break;
             case "click":
@@ -639,9 +887,14 @@ public static class UiaProvider
                 // 对后台或最小化窗口：普通单击优先通过 UIA 控件模式执行，不改变焦点。
                 if (action == "click" && !Win32.IsForeground(hwnd))
                 {
-                    if (e.TryGetCurrentPattern(InvokePattern.Pattern, out var bgip)) ((InvokePattern)bgip).Invoke();
-                    else if (e.TryGetCurrentPattern(TogglePattern.Pattern, out var bgtp)) ((TogglePattern)bgtp).Toggle();
-                    else if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var bgsp)) ((SelectionItemPattern)bgsp).Select();
+                    if (e.TryGetCurrentPattern(InvokePattern.Pattern, out var bgip))
+                    {
+                        try { ((InvokePattern)bgip).Invoke(); via = "invoke_pattern"; }
+                        catch (InvalidOperationException) when (Win32.TryLegacyDefaultAction(nativeCtrl)) { via = "legacy_default_action"; }
+                    }
+                    else if (e.TryGetCurrentPattern(TogglePattern.Pattern, out var bgtp)) { ((TogglePattern)bgtp).Toggle(); via = "toggle_pattern"; }
+                    else if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var bgsp)) { ((SelectionItemPattern)bgsp).Select(); via = "selection_pattern"; }
+                    else if (Win32.TryLegacyDefaultAction(nativeCtrl)) via = "legacy_default_action";
                     else throw new UiaError("BACKGROUND_INPUT_UNSUPPORTED", "控件没有可用的 UIA 后台点击模式，ZERO 不会抢前台");
                     break;
                 }
@@ -652,17 +905,26 @@ public static class UiaProvider
                 int x = (int)(r.X + r.Width / 2), y = (int)(r.Y + r.Height / 2);
                 if (action == "scroll") Win32.Wheel(x, y, (value == "up" ? 120 : -120) * 3);
                 else Win32.Click(x, y, action == "right_click" ? "right" : "left", action == "double_click" ? 2 : 1);
+                via = "physical_input";
                 break;
             }
             default:
                 throw new UiaError("BAD_ACTION", $"不支持的操作 {action}");
         }
-        Thread.Sleep(150);
+        }
+        catch (InvalidOperationException ex) when ((action is "invoke" or "expand" or "collapse" or "select" or "toggle" or "set_value" or "scroll_into_view" or "click") && !ex.Message.StartsWith("模拟输入"))
+        {
+            // R2：UIA 模式在后台状态下抛 InvalidOperationException（例如菜单项 Expand）= 控件没有后台操作方式，属于白名单错误，不是超时
+            throw new UiaError("BACKGROUND_UNSUPPORTED", $"控件在后台状态下不能执行 {action}（UIA：{ex.Message}），ZERO 不会抢前台");
+        }
+        // 视觉提速：去掉固定 150ms 等待，立即刷新元素状态；动作是否生效由调用方的条件验证（立即检查 + 退避）判断
         JsonObject? after = null;
         try { after = Describe(Refresh(e), selector, 0, hwnd); } catch { }
         long fgAfter = Win32.Foreground();
-        return new JsonObject { ["ok"] = true, ["action"] = action, ["element"] = after, ["method"] = method,
-                                ["foreground_changed"] = fgBefore != hwnd && fgAfter == hwnd };
+        var res = new JsonObject { ["ok"] = true, ["action"] = action, ["element"] = after, ["method"] = method, ["acted_via"] = via,
+                                   ["foreground_changed"] = fgBefore != hwnd && fgAfter == hwnd };
+        if (fingerprint) res["fingerprint"] = Fingerprint(hwnd);
+        return res;
     }
 
     static (int, int) ParsePoint(long hwnd, string? value)
@@ -744,6 +1006,103 @@ public static class UiaProvider
         return r;
     }
 
+    // ====================== 截图编码（视觉提速：capture 命令） ======================
+    /// <summary>窗口截图 → 可选区域裁剪（窗口相对物理像素）→ 可选等比缩到 max_width → PNG/JPEG 写到 out。不还原、不置前窗口</summary>
+    public static JsonObject CaptureToFile(long hwnd, int maxWidth, JsonArray? region, string format, int quality, string outPath)
+    {
+        if (!Win32.Exists(hwnd)) throw new UiaError("WINDOW_NOT_FOUND", "窗口不存在或已关闭");
+        (byte[] Bgra, int W, int H) img;
+        try { img = Win32.Capture(hwnd); }
+        catch (InvalidOperationException ex)
+        {
+            throw new UiaError(ex.Message.Contains("全黑") ? "CAPTURE_BLANK" : "CAPTURE_UNAVAILABLE", ex.Message);
+        }
+        var sw = Stopwatch.StartNew();
+        BitmapSource src = Win32.ToBitmap(img);
+        int ow = img.W, oh = img.H;
+        if (region is { Count: >= 4 })
+        {
+            int x = Math.Clamp(region[0]!.GetValue<int>(), 0, img.W - 1), y = Math.Clamp(region[1]!.GetValue<int>(), 0, img.H - 1);
+            int cw = Math.Clamp(region[2]!.GetValue<int>(), 1, img.W - x), ch = Math.Clamp(region[3]!.GetValue<int>(), 1, img.H - y);
+            src = new CroppedBitmap(src, new Int32Rect(x, y, cw, ch));
+            ow = cw; oh = ch;
+        }
+        if (maxWidth > 0 && ow > maxWidth)
+        {
+            double k = (double)maxWidth / ow;
+            src = new TransformedBitmap(src, new ScaleTransform(k, k));
+            oh = Math.Max(1, (int)Math.Round(oh * k)); ow = maxWidth;
+        }
+        BitmapEncoder enc = format is "jpeg" or "jpg"
+            ? new JpegBitmapEncoder { QualityLevel = Math.Clamp(quality, 80, 100) }
+            : new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(src));
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        using (var fs = File.Create(outPath)) enc.Save(fs);
+        return new JsonObject
+        {
+            ["ok"] = true, ["file"] = outPath, ["width"] = src.PixelWidth, ["height"] = src.PixelHeight,
+            ["original_size"] = new JsonArray(img.W, img.H), ["format"] = format is "jpg" ? "jpeg" : format, ["encode_ms"] = sw.ElapsedMilliseconds,
+        };
+    }
+
+    // ====================== 批量子步（视觉提速：batch 命令，§6.7） ======================
+    /// <summary>在 Helper 进程内连续执行「动作 + 条件等待」。每个子步前检查停止标志文件和窗口身份；子步失败即停。
+    /// 不做 expected 判定和审计（留在 Python）。传输层恒为 ok=true，批结果看 batch_ok / failed_index / stopped</summary>
+    public static JsonObject Batch(JsonObject q)
+    {
+        var sw = Stopwatch.StartNew();
+        long hwnd = q["hwnd"]?.GetValue<long>() ?? 0;
+        string? stopFile = q["stop_file"]?.GetValue<string>();
+        int deadline = q["deadline_ms"]?.GetValue<int>() ?? 60000;
+        int expPid = q["expect_window"]?["pid"]?.GetValue<int>() ?? 0;
+        string expCls = q["expect_window"]?["class"]?.GetValue<string>() ?? "";
+        var results = new JsonArray();
+        var steps = q["steps"]?.AsArray() ?? new JsonArray();
+        for (int i = 0; i < steps.Count; i++)
+        {
+            var sp = steps[i]!.AsObject();
+            if (Stopped(stopFile))
+                return new JsonObject { ["ok"] = true, ["batch_ok"] = false, ["stopped"] = "emergency_stop", ["failed_index"] = i, ["code"] = "EMERGENCY_STOP", ["results"] = results, ["elapsed_ms"] = sw.ElapsedMilliseconds };
+            var wi = Win32.Info(hwnd);
+            if (wi == null || (expPid != 0 && wi.Pid != expPid) || (expCls.Length > 0 && wi.Class != expCls))
+                return new JsonObject { ["ok"] = true, ["batch_ok"] = false, ["stopped"] = "window_changed", ["failed_index"] = i, ["code"] = "WINDOW_CHANGED", ["results"] = results, ["elapsed_ms"] = sw.ElapsedMilliseconds };
+            if (sw.ElapsedMilliseconds >= deadline)
+                return new JsonObject { ["ok"] = true, ["batch_ok"] = false, ["stopped"] = "timeout", ["failed_index"] = i, ["code"] = "BATCH_TIMEOUT", ["results"] = results, ["elapsed_ms"] = sw.ElapsedMilliseconds };
+            var t0 = sw.ElapsedMilliseconds;
+            JsonObject r;
+            try
+            {
+                r = Act(hwnd, sp["selector"]?.GetValue<string>() ?? "", sp["action"]?.GetValue<string>() ?? "", sp["value"]?.GetValue<string>(),
+                        sp["fingerprint"]?.GetValue<bool>() ?? false);
+            }
+            catch (UiaError ex)
+            {
+                results.Add(new JsonObject { ["ok"] = false, ["dispatched"] = false, ["code"] = ex.Code, ["message"] = ex.Message, ["elapsed_ms"] = sw.ElapsedMilliseconds - t0 });
+                return new JsonObject { ["ok"] = true, ["batch_ok"] = false, ["failed_index"] = i, ["code"] = ex.Code, ["results"] = results, ["elapsed_ms"] = sw.ElapsedMilliseconds };
+            }
+            r["dispatched"] = true;
+            if (sp["wait"] is JsonObject w)
+            {
+                int left = (int)Math.Max(1, Math.Min(w["timeout_ms"]?.GetValue<int>() ?? 5000, deadline - sw.ElapsedMilliseconds));
+                var wr = Wait(hwnd, w["selector"]?.GetValue<string>() ?? "", w["state"]?.GetValue<string>() ?? "appear", left, stopFile);
+                r["wait"] = wr;
+                if (wr["ok"]?.GetValue<bool>() != true)
+                {
+                    string code = wr["code"]?.GetValue<string>() ?? "TIMEOUT";
+                    r["ok"] = false; r["code"] = code; r["message"] = wr["message"]?.GetValue<string>() ?? "";
+                    r["elapsed_ms"] = sw.ElapsedMilliseconds - t0;
+                    results.Add(r);
+                    return new JsonObject { ["ok"] = true, ["batch_ok"] = false, ["failed_index"] = i, ["code"] = code,
+                                            ["stopped"] = code == "EMERGENCY_STOP" ? "emergency_stop" : null, ["results"] = results, ["elapsed_ms"] = sw.ElapsedMilliseconds };
+                }
+            }
+            r["elapsed_ms"] = sw.ElapsedMilliseconds - t0;
+            results.Add(r);
+        }
+        return new JsonObject { ["ok"] = true, ["batch_ok"] = true, ["results"] = results, ["stopped"] = null, ["elapsed_ms"] = sw.ElapsedMilliseconds };
+    }
+
     // ====================== 辅助进程：ZERO.exe --uia-helper ======================
     /// <summary>从标准输入逐行读取 JSON 请求，逐行输出 JSON 结果；标准输入关闭后退出</summary>
     public static int HelperMain()
@@ -759,11 +1118,13 @@ public static class UiaProvider
             {
                 if (line.Trim().Length == 0) continue;
                 JsonObject res;
+                var hsw = Stopwatch.StartNew();
                 try { res = Handle(JsonNode.Parse(line)!.AsObject()); }
                 catch (UiaError ex) { res = new JsonObject { ["ok"] = false, ["code"] = ex.Code, ["message"] = ex.Message }; }
                 // 错误码与任务包 03 统一：元素失效 = ELEMENT_STALE，未预期的 UIA 异常 = UIA_ERROR（Python 侧据此判定失败并记审计）
                 catch (ElementNotAvailableException) { res = new JsonObject { ["ok"] = false, ["code"] = "ELEMENT_STALE", ["message"] = "元素已不存在（界面已变化），请重新 ui_inspect", ["retryable"] = true }; }
                 catch (Exception ex) { res = new JsonObject { ["ok"] = false, ["code"] = "UIA_ERROR", ["message"] = ex.GetType().Name + ": " + ex.Message }; }
+                res["helper_ms"] = hsw.ElapsedMilliseconds;     // Helper 进程内耗时（timings_ms.helper_internal）
                 stdout.WriteLine(res.ToJsonString());
             }
         });
@@ -781,11 +1142,30 @@ public static class UiaProvider
         string sel = q["selector"]?.GetValue<string>() ?? "";
         switch (cmd)
         {
-            case "ping": return new JsonObject { ["ok"] = true, ["pid"] = Environment.ProcessId };
-            case "tree": return Tree(hwnd, q["depth"]?.GetValue<int>() ?? 6, q["max"]?.GetValue<int>() ?? 400, sel);
+            case "ping":
+            {
+                // R2：带 hwnd 的 ping 顺便预热 UIA 栈（首次 FromHandle / 缓存请求要 1.5～3 秒），在 visual_start 里同步做一次
+                var pr = new JsonObject { ["ok"] = true, ["pid"] = Environment.ProcessId };
+                if (hwnd != 0)
+                {
+                    var wsw = Stopwatch.StartNew();
+                    try { Fingerprint(hwnd); pr["warmed"] = true; } catch { pr["warmed"] = false; }
+                    pr["warm_ms"] = wsw.ElapsedMilliseconds;
+                }
+                return pr;
+            }
+            case "read": return Read(hwnd, sel, q["kind"]?.GetValue<string>() ?? "value", q["max_chars"]?.GetValue<int>() ?? 1048576);
+            case "tree":
+                return (q["format"]?.GetValue<string>() ?? "full") == "compact"
+                    ? TreeCompact(hwnd, q["depth"]?.GetValue<int>() ?? 6, q["max"]?.GetValue<int>() ?? 80, sel)
+                    : Tree(hwnd, q["depth"]?.GetValue<int>() ?? 6, q["max"]?.GetValue<int>() ?? 400, sel);
             case "find": return new JsonObject { ["ok"] = true, ["element"] = Describe(Find(hwnd, sel), sel, 0, hwnd) };
-            case "wait": return Wait(hwnd, sel, q["state"]?.GetValue<string>() ?? "appear", q["timeout_ms"]?.GetValue<int>() ?? 5000);
-            case "act": return Act(hwnd, sel, q["action"]?.GetValue<string>() ?? "", q["value"]?.GetValue<string>());
+            case "wait": return Wait(hwnd, sel, q["state"]?.GetValue<string>() ?? "appear", q["timeout_ms"]?.GetValue<int>() ?? 5000, q["stop_file"]?.GetValue<string>());
+            case "act": return Act(hwnd, sel, q["action"]?.GetValue<string>() ?? "", q["value"]?.GetValue<string>(), q["fingerprint"]?.GetValue<bool>() ?? false);
+            case "capture":
+                return CaptureToFile(hwnd, q["max_width"]?.GetValue<int>() ?? 0, q["region"] as JsonArray, q["format"]?.GetValue<string>() ?? "png",
+                                     q["quality"]?.GetValue<int>() ?? 85, q["out"]?.GetValue<string>() ?? throw new UiaError("BAD_ARGUMENT", "capture 需要 out"));
+            case "batch": return Batch(q);
             case "compare": return Compare(q["a"]!.GetValue<string>(), q["b"]!.GetValue<string>(), q["out"]?.GetValue<string>(), q["tolerance"]?.GetValue<int>() ?? 16);
             default: throw new UiaError("BAD_COMMAND", "未知命令 " + cmd);
         }
