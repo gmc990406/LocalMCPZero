@@ -35,8 +35,8 @@
 | | |
 |---|---|
 | 直接下载 Direct | [ZERO.exe](https://github.com/gmc990406/LocalMCPZero/releases/latest/download/ZERO.exe) |
-| 大小 Size | ~67.6 MB（70,923,773 bytes） |
-| SHA256 | `D72DE792B5ED7ACF0A9DBC9E7A1A6AD06F4FA0D1921E5B31CAF2B3DC7029A998` |
+| 大小 Size | ~67.7 MB（70,937,723 bytes） |
+| SHA256 | `CC198F5351D117DB159128653054CC0F0AAF45F15A98411F6C65F59BA0E405BE` |
 | 全部版本 All releases | [Releases](https://github.com/gmc990406/LocalMCPZero/releases) |
 
 <p align="center">
