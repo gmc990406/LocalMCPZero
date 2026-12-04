@@ -48,7 +48,7 @@ for _temp_var in ("TEMP", "TMP", "TMPDIR"):
 # ---------------- 权限（由 ZERO 的「权限」窗口按访问模式分别设置） ----------------
 PERM_TOOLS = {
     "file_read": ("list_files", "read_file", "search_files", "data_list", "data_scope", "zero_version"),
-    "file_write": ("write_file", "edit_file", "make_dir", "data_register", "data_maintain"),
+    "file_write": ("write_file", "edit_file", "make_dir", "data_register", "data_maintain", "data_cleanup"),
     "system": ("system_info", "list_processes"),
     "screenshot": ("screenshot",),
     "command": ("run_command",),
@@ -1529,9 +1529,10 @@ def data_scope() -> str:
 
 @mcp.tool(annotations=RO)
 def data_list(limit: int = 50) -> str:
-    """查看 ZERO-Data 分类占用和产物清单；不读取文件内容。用 data_register 归类，data_maintain 预览清理。"""
-    result = STORAGE.scan()
-    result["items"] = result["items"][:max(1,min(200,int(limit)))]
+    """查看 ZERO-Data 分类占用、产物清单与自动清理策略；不读取文件内容。用 data_register 归类，data_cleanup 一键清理。"""
+    cap = max(1, min(200, int(limit)))
+    result = STORAGE.scan(limit=cap)
+    result["items"] = result["items"][:cap]
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -1546,10 +1547,29 @@ def data_register(path: str, purpose: str, retain: bool = True) -> str:
 
 @mcp.tool(annotations=RW)
 def data_maintain(item_id: str, action: str = "recycle", preview: bool = True, confirmation: str = "") -> str:
-    """管理已登记产物。action=recycle/restore/purge；默认仅预览。执行时带回本次预览confirmation并设preview=false。
+    """管理单个已登记产物。action=recycle/restore/purge；默认仅预览。执行时带回本次预览confirmation并设preview=false。
     正式保留数据、外部项目、系统/依赖/备份、运行中的任务及目录联接禁止清除。recycle可恢复；purge永久删除回收区选定项。"""
     result = STORAGE.preview(item_id, action) if preview else STORAGE.change(item_id, action, confirmation)
     return json.dumps(result,ensure_ascii=False)
+
+
+@mcp.tool(annotations=RW)
+def data_cleanup(scope: str = "session", dry_run: bool = True) -> str:
+    """一键清理垃圾，替代逐文件预览仪式。
+    scope='session'：清理当前会话的 temp/cache/build 临时产物；
+    scope='gc'：按自动清理策略清理过期的空会话、临时缓存、视觉截图、旧日志、已结束联调 worktree、过期回收区与记忆回收站；
+    scope='recycle'：清空 ZERO-Data/recycle 回收区。
+    默认 dry_run=True 仅预览，设 dry_run=False 执行。正式成果、备份、系统依赖、外部项目与活跃任务始终受保护。"""
+    mode = (scope or "session").strip().lower()
+    if mode == "session":
+        res = STORAGE.cleanup_session(_scope_dir(), dry_run=bool(dry_run))
+    elif mode == "gc":
+        res = STORAGE.run_gc(dry_run=bool(dry_run), governance_db=GOV_DB or None, memory_db=MEM_DB or None)
+    elif mode == "recycle":
+        res = {"ok": True, "dry_run": bool(dry_run), "scope": "recycle", **STORAGE._gc_recycle(time.time(), 0, dry_run=bool(dry_run), include_all=True)}
+    else:
+        raise ValueError("scope 仅支持 session / gc / recycle")
+    return json.dumps(res, ensure_ascii=False)
 
 
 @mcp.tool(annotations=RO)
@@ -2778,9 +2798,10 @@ def _base_instructions() -> str:
     s += (f"ZERO 的统一数据目录是 {DATA_ROOT}。不使用联调时同样强制按会话/任务分配相对新文件和目录；先用 data_scope 查看本次完整输出路径。"
           "辅助脚本、截图、下载、构建和临时文件必须放在该目录；命令通过 ZERO_TASK_DIR/ZERO_OUTPUT_DIR 获得任务和产物路径。"
           "编译和第三方工具应显式指定输出/缓存目录，避免项目旁遗留辅助垃圾；用户指定的业务代码继续在原项目中编辑。"
-          "任务结束前必须整理产物：正式成果归入 deliverables 并 data_register(retain=true)，"
-          "确认无用的临时项用 data_register(retain=false) 标记，data_maintain 先预览再回传确认值执行。"
-          "不得通过命令绕过数据管理保护或删除其他项目；运行中的文件禁止清理。未知用途的文件保留并记录来源。")
+          "ZERO 默认开启后台自动清理（过期临时缓存、空会话、旧截图/日志、已结束联调 worktree、过期回收区与记忆回收站自动回收；"
+          "正式成果、备份、系统依赖与活跃任务永久保护）。正式成果请归入 deliverables 并 data_register(retain=true)；"
+          "需要立即清理本会话临时产物或触发策略回收时，直接用 data_cleanup(scope='session'|'gc', dry_run=False)，无需逐文件手动回收。"
+          "不得通过命令绕过数据管理保护或删除其他项目；运行中的文件禁止清理。")
     if "ui_list_windows" in TOOL_NAMES:
         s += ("可用 ui_list_windows、ui_inspect" + ("、ui_screenshot" if "ui_screenshot" in TOOL_NAMES else "")
               + " 观察用户在 ZERO「视觉工作台」设定的观测范围（全部进程或指定进程）内的窗口和控件"

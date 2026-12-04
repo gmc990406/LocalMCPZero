@@ -30,7 +30,7 @@
    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
    <StackPanel>
     <TextBlock Text="数据管理" FontSize="25" FontWeight="SemiBold"/>
-    <TextBlock Text="统一存储 · 分类识别 · 安全批量清理" Foreground="#737D8C" FontSize="12.5" Margin="0,5,0,0"/>
+    <TextBlock Text="统一存储 · 后台自动清理 · 极速批量维护" Foreground="#737D8C" FontSize="12.5" Margin="0,5,0,0"/>
    </StackPanel>
    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
     <Button Content="整理旧数据" Click="RetireLegacy_Click" Padding="12,8" Margin="0,0,8,0" ToolTip="只归档经过验证的历史运行目录，不直接删除"/>
@@ -38,27 +38,54 @@
     <Button x:Name="RefreshButton" Content="刷新占用" Click="Refresh_Click" Padding="12,8"/>
    </StackPanel>
   </Grid>
-  <UniformGrid Grid.Row="1" Columns="4" Margin="0,0,0,14">
+  <UniformGrid Grid.Row="1" Columns="4" Margin="0,0,0,12">
    <Border Background="#EAF2FF" CornerRadius="12" Padding="16,14" Margin="0,0,9,0"><StackPanel><TextBlock Text="总占用" Foreground="#596A84" FontSize="12"/><TextBlock x:Name="TotalSize" Text="—" FontSize="23" FontWeight="SemiBold" Margin="0,5,0,0"/></StackPanel></Border>
    <Border Background="#ECF7F1" CornerRadius="12" Padding="16,14" Margin="0,0,9,0"><StackPanel><TextBlock Text="成果与备份" Foreground="#537265" FontSize="12"/><TextBlock x:Name="KeptSize" Text="—" FontSize="23" FontWeight="SemiBold" Margin="0,5,0,0"/></StackPanel></Border>
    <Border Background="#FFF5E7" CornerRadius="12" Padding="16,14" Margin="0,0,9,0"><StackPanel><TextBlock Text="临时与缓存" Foreground="#8D714D" FontSize="12"/><TextBlock x:Name="TempSize" Text="—" FontSize="23" FontWeight="SemiBold" Margin="0,5,0,0"/></StackPanel></Border>
    <Border Background="#F1EFF8" CornerRadius="12" Padding="16,14"><StackPanel><TextBlock Text="回收区" Foreground="#6B647B" FontSize="12"/><TextBlock x:Name="RecycleSize" Text="—" FontSize="23" FontWeight="SemiBold" Margin="0,5,0,0"/></StackPanel></Border>
   </UniformGrid>
-  <Border Grid.Row="2" Background="#F0F5FF" CornerRadius="10" Padding="14,12" Margin="0,0,0,12">
-   <Grid>
-    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-    <StackPanel>
-     <TextBlock x:Name="AdviceTitle" Text="智能整理建议" FontWeight="SemiBold" Foreground="#284A7B" FontSize="13"/>
-     <TextBlock x:Name="AdviceDetail" Text="扫描后给出可安全处理的项目与原因；保留数据和运行中内容不会自动清理。" Margin="0,4,10,0" TextWrapping="Wrap" Foreground="#547091" FontSize="12"/>
-    </StackPanel>
-    <Button Grid.Column="1" Content="选中建议清理项" Click="SelectRecommended_Click" VerticalAlignment="Center" Padding="12,8" Margin="10,0,0,0"/>
-   </Grid>
+  <Border Grid.Row="2" Background="#F0F5FF" CornerRadius="10" Padding="14,11" Margin="0,0,0,10">
+   <StackPanel>
+    <Grid>
+     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+     <StackPanel>
+      <TextBlock x:Name="AdviceTitle" Text="后台自动清理 · 默认开启" FontWeight="SemiBold" Foreground="#284A7B" FontSize="13"/>
+      <TextBlock x:Name="AdviceDetail" Text="自动回收过期临时缓存、空会话、旧截图/日志、已结束联调 worktree、过期回收区与记忆回收站；正式成果与备份永久保护。" Margin="0,3,10,0" TextWrapping="Wrap" Foreground="#547091" FontSize="12"/>
+     </StackPanel>
+     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+      <Button x:Name="SmartGcButton" Content="一键智能清理" Click="SmartGc_Click" Padding="12,8" Margin="0,0,6,0" Background="#2563EB" Foreground="White"/>
+      <Button Content="选中建议项" Click="SelectRecommended_Click" Padding="11,8"/>
+     </StackPanel>
+    </Grid>
+    <WrapPanel Margin="0,9,0,0" VerticalAlignment="Center">
+     <CheckBox x:Name="AutoGcEnabled" Content="后台自动清理" IsChecked="True" VerticalAlignment="Center" Margin="0,2,12,2" FontSize="12" FontWeight="SemiBold" Foreground="#284A7B"/>
+     <TextBlock Text="临时/缓存(天)" VerticalAlignment="Center" FontSize="11.5" Foreground="#547091" Margin="0,0,4,0"/>
+     <TextBox x:Name="GcTempDays" Text="3" Width="38" Padding="5,3" Margin="0,0,10,0" FontSize="12"/>
+     <TextBlock Text="截图(天)" VerticalAlignment="Center" FontSize="11.5" Foreground="#547091" Margin="0,0,4,0"/>
+     <TextBox x:Name="GcCapturesDays" Text="7" Width="38" Padding="5,3" Margin="0,0,10,0" FontSize="12"/>
+     <TextBlock Text="日志(天)" VerticalAlignment="Center" FontSize="11.5" Foreground="#547091" Margin="0,0,4,0"/>
+     <TextBox x:Name="GcLogsDays" Text="7" Width="38" Padding="5,3" Margin="0,0,10,0" FontSize="12"/>
+     <TextBlock Text="回收区(天)" VerticalAlignment="Center" FontSize="11.5" Foreground="#547091" Margin="0,0,4,0"/>
+     <TextBox x:Name="GcRecycleDays" Text="7" Width="38" Padding="5,3" Margin="0,0,10,0" FontSize="12"/>
+     <TextBlock Text="联调WT(天)" VerticalAlignment="Center" FontSize="11.5" Foreground="#547091" Margin="0,0,4,0"/>
+     <TextBox x:Name="GcWorktreeDays" Text="7" Width="38" Padding="5,3" Margin="0,0,10,0" FontSize="12"/>
+     <TextBlock Text="记忆回收站(天)" VerticalAlignment="Center" FontSize="11.5" Foreground="#547091" Margin="0,0,4,0"/>
+     <TextBox x:Name="GcMemTrashDays" Text="14" Width="38" Padding="5,3" Margin="0,0,10,0" FontSize="12"/>
+     <TextBlock Text="空会话(时)" VerticalAlignment="Center" FontSize="11.5" Foreground="#547091" Margin="0,0,4,0"/>
+     <TextBox x:Name="GcEmptySessionHours" Text="24" Width="38" Padding="5,3" Margin="0,0,10,0" FontSize="12"/>
+     <TextBlock Text="输出(天)" VerticalAlignment="Center" FontSize="11.5" Foreground="#547091" Margin="0,0,4,0"/>
+     <TextBox x:Name="GcOutputDays" Text="14" Width="38" Padding="5,3" Margin="0,0,10,0" FontSize="12"/>
+     <TextBlock Text="包保留(个)" VerticalAlignment="Center" FontSize="11.5" Foreground="#547091" Margin="0,0,4,0"/>
+     <TextBox x:Name="GcOutputKeep" Text="2" Width="34" Padding="5,3" Margin="0,0,10,0" FontSize="12"/>
+     <Button Content="保存策略" Click="SavePolicy_Click" Padding="10,4" FontSize="12"/>
+    </WrapPanel>
+   </StackPanel>
   </Border>
   <Grid Grid.Row="3" Margin="0,0,0,10">
    <Grid.ColumnDefinitions><ColumnDefinition Width="*" MinWidth="180"/><ColumnDefinition Width="150"/><ColumnDefinition Width="140"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
    <TextBox x:Name="Filter" TextChanged="Filter_Changed" ToolTip="按文件名、来源、用途或建议搜索" Padding="11,8" />
    <ComboBox x:Name="CategoryFilter" Grid.Column="1" Margin="8,0,0,0" SelectedIndex="0" SelectionChanged="FilterSelectionChanged" Padding="7,5">
-    <ComboBoxItem Content="全部类别" Tag="all"/><ComboBoxItem Content="工作产物" Tag="work"/><ComboBoxItem Content="临时文件" Tag="temp"/><ComboBoxItem Content="截图" Tag="captures"/><ComboBoxItem Content="日志" Tag="logs"/><ComboBoxItem Content="成果" Tag="deliverables"/><ComboBoxItem Content="备份" Tag="backups"/><ComboBoxItem Content="回收区" Tag="recycle"/><ComboBoxItem Content="系统依赖" Tag="system"/>
+    <ComboBoxItem Content="全部类别" Tag="all"/><ComboBoxItem Content="工作产物" Tag="work"/><ComboBoxItem Content="临时文件" Tag="temp"/><ComboBoxItem Content="缓存" Tag="cache"/><ComboBoxItem Content="截图" Tag="captures"/><ComboBoxItem Content="日志" Tag="logs"/><ComboBoxItem Content="输出产物" Tag="output"/><ComboBoxItem Content="报告" Tag="reports"/><ComboBoxItem Content="成果" Tag="deliverables"/><ComboBoxItem Content="备份" Tag="backups"/><ComboBoxItem Content="联调" Tag="liantiao"/><ComboBoxItem Content="回收区" Tag="recycle"/><ComboBoxItem Content="系统依赖" Tag="system"/>
    </ComboBox>
    <ComboBox x:Name="StateFilter" Grid.Column="2" Margin="8,0,0,0" SelectedIndex="0" SelectionChanged="FilterSelectionChanged" Padding="7,5">
     <ComboBoxItem Content="全部状态" Tag="all"/><ComboBoxItem Content="建议清理" Tag="recommended"/><ComboBoxItem Content="可操作" Tag="cleanable"/><ComboBoxItem Content="受保护" Tag="protected"/><ComboBoxItem Content="已回收" Tag="recycled"/>

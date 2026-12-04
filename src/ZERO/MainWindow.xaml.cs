@@ -958,6 +958,46 @@ public partial class MainWindow : Window, IServiceHost
     }
 
     readonly DateTime _startedAt = DateTime.Now;
+    bool _gcRunning;
+    DateTime _lastGcAt = DateTime.MinValue;
+
+    async Task RunAutoGcAsync()
+    {
+        if (_gcRunning) return;
+        if (DateTime.Now - _startedAt < TimeSpan.FromMinutes(2)) return;
+        bool enabled = true;
+        int intervalMinutes = 30;
+        try
+        {
+            string policyPath = Path.Combine(StoragePaths.SystemDir, "gc_policy.json");
+            if (File.Exists(policyPath))
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(policyPath));
+                var root = doc.RootElement;
+                if (root.TryGetProperty("enabled", out var en) && en.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+                    enabled = en.GetBoolean();
+                if (root.TryGetProperty("interval_minutes", out var iv) && iv.TryGetInt32(out int m))
+                    intervalMinutes = Math.Clamp(m, 5, 1440);
+            }
+        }
+        catch { }
+        if (!enabled) return;
+        if (_lastGcAt != DateTime.MinValue && DateTime.Now - _lastGcAt < TimeSpan.FromMinutes(intervalMinutes)) return;
+
+        _gcRunning = true;
+        _lastGcAt = DateTime.Now;
+        try
+        {
+            var r = await StorageService.CallAsync("gc", new { dry_run = false });
+            int count = r.TryGetProperty("total_count", out var tc) ? tc.GetInt32() : 0;
+            long bytes = r.TryGetProperty("total_bytes", out var tb) ? tb.GetInt64() : 0;
+            int ms = r.TryGetProperty("elapsed_ms", out var em) ? em.GetInt32() : 0;
+            if (count > 0 || bytes > 0)
+                AppLog.Write("清理", $"后台自动清理完成：共处理 {count} 项，释放 {DataWindow.FormatBytes(bytes)}（{ms} ms）");
+        }
+        catch (Exception ex) { AppLog.Error("清理", ex); }
+        finally { _gcRunning = false; }
+    }
 
     void CleanupHistory()
     {
@@ -980,6 +1020,9 @@ public partial class MainWindow : Window, IServiceHost
         var histTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(1) };
         histTimer.Tick += (_, _) => CleanupHistory();
         histTimer.Start();
+        var gcTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
+        gcTimer.Tick += async (_, _) => await RunAutoGcAsync();
+        gcTimer.Start();
     }
 
     // ====================== 状态与界面 ======================

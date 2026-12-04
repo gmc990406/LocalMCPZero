@@ -42,25 +42,141 @@ public partial class DataWindow : UserControl
 
     async Task LoadAsync(OperationEntry? operation = null)
     {
-        operation?.Report("读取目录和任务来源，统计文件大小…");
-        var result = await StorageService.CallAsync("list");
+        operation?.Report("单遍扫描目录与自动清理策略…");
+        var result = await StorageService.CallAsync("list", new { limit = 500 });
         TotalSize.Text = FormatBytes(result.GetProperty("bytes").GetInt64());
         var categories = result.GetProperty("categories");
-        long Bytes(string key) => categories.GetProperty(key).GetInt64();
+        long Bytes(string key) => categories.TryGetProperty(key, out var v) ? v.GetInt64() : 0;
         KeptSize.Text = FormatBytes(Bytes("deliverables") + Bytes("backups"));
-        TempSize.Text = FormatBytes(Bytes("temp") + Bytes("captures") + Bytes("logs"));
+        TempSize.Text = FormatBytes(Bytes("temp") + Bytes("cache") + Bytes("captures") + Bytes("logs"));
         RecycleSize.Text = FormatBytes(Bytes("recycle"));
         rows.Clear();
         foreach (var item in result.GetProperty("items").EnumerateArray()) rows.Add(new Row(item));
+        ApplyPolicyUi(result);
         ApplyFilter();
+        int totalItems = result.TryGetProperty("total_items", out var ti) ? ti.GetInt32() : rows.Count;
         int suggestions = rows.Count(r => r.Recommended);
         long reclaim = rows.Where(r => r.Recommended).Sum(r => r.Bytes);
-        AdviceTitle.Text = suggestions == 0 ? "扫描完成 · 暂无建议清理项" : $"发现 {suggestions} 项可优先整理的临时产物";
-        AdviceDetail.Text = suggestions == 0
-            ? "正在使用、已保留及系统依赖都受到保护。可按类型筛选，手动标记不再需要的文件。"
-            : $"预计可回收 {FormatBytes(reclaim)}。建议先选中临时目录、日志或缓存，批量移至回收区；成果、备份和使用中的任务保持不变。";
-        Message.Text = $"共 {rows.Count} 项 · 支持复选框、Ctrl/Shift 多选和批量操作 · 所有清理均需预览确认";
+        string lastGcInfo = FormatLastGc(result);
+        AdviceTitle.Text = suggestions == 0
+            ? $"后台自动清理{(AutoGcEnabled.IsChecked == true ? "已开启" : "已关闭")} · 暂无额外建议项"
+            : $"发现 {suggestions} 项可整理临时产物（约 {FormatBytes(reclaim)}）";
+        AdviceDetail.Text = lastGcInfo + " 正式成果、备份、系统依赖与运行中任务永久保护。";
+        Message.Text = $"显示 {rows.Count} / 共 {totalItems} 项 · 单次批量处理已启用 · 双击打开所在位置";
         UpdateSelectionSummary();
+    }
+
+    void ApplyPolicyUi(JsonElement result)
+    {
+        if (!result.TryGetProperty("gc_policy", out var p) || p.ValueKind != JsonValueKind.Object) return;
+        if (p.TryGetProperty("enabled", out var en) && en.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            AutoGcEnabled.IsChecked = en.GetBoolean();
+        static string IntText(JsonElement obj, string key, int fallback) =>
+            obj.TryGetProperty(key, out var v) && v.TryGetInt32(out int n) ? n.ToString() : fallback.ToString();
+        GcTempDays.Text = IntText(p, "temp_days", 3);
+        GcCapturesDays.Text = IntText(p, "captures_days", 7);
+        GcLogsDays.Text = IntText(p, "logs_days", 7);
+        GcRecycleDays.Text = IntText(p, "recycle_days", 7);
+        GcWorktreeDays.Text = IntText(p, "worktree_days", 7);
+        GcMemTrashDays.Text = IntText(p, "memory_trash_days", 14);
+        GcEmptySessionHours.Text = IntText(p, "empty_session_hours", 24);
+        GcOutputDays.Text = IntText(p, "output_days", 14);
+        GcOutputKeep.Text = IntText(p, "output_keep_latest", 2);
+    }
+
+    static string FormatLastGc(JsonElement result)
+    {
+        if (!result.TryGetProperty("gc_last_run", out var last) || last.ValueKind != JsonValueKind.Object)
+            return "尚未执行过自动清理（启动 2 分钟后将按策略自动运行，或点击右侧「一键智能清理」立即执行）。";
+        double ts = last.TryGetProperty("ts", out var t) ? t.GetDouble() : 0;
+        int count = last.TryGetProperty("total_count", out var c) ? c.GetInt32() : 0;
+        long bytes = last.TryGetProperty("total_bytes", out var b) ? b.GetInt64() : 0;
+        string when = ts > 0 ? DateTimeOffset.FromUnixTimeSeconds((long)ts).ToLocalTime().ToString("MM-dd HH:mm") : "刚刚";
+        return $"上次清理：{when}，处理 {count} 项，释放 {FormatBytes(bytes)}。";
+    }
+
+    async void SavePolicy_Click(object sender, RoutedEventArgs e)
+    {
+        if (busy) return;
+        int Parse(TextBox box, int fallback) => int.TryParse(box.Text.Trim(), out int v) && v >= 0 ? v : fallback;
+        var policy = new
+        {
+            enabled = AutoGcEnabled.IsChecked == true,
+            temp_days = Parse(GcTempDays, 3),
+            captures_days = Parse(GcCapturesDays, 7),
+            logs_days = Parse(GcLogsDays, 7),
+            recycle_days = Parse(GcRecycleDays, 7),
+            worktree_days = Parse(GcWorktreeDays, 7),
+            memory_trash_days = Parse(GcMemTrashDays, 14),
+            empty_session_hours = Parse(GcEmptySessionHours, 24),
+            output_days = Parse(GcOutputDays, 14),
+            output_keep_latest = Math.Max(1, Parse(GcOutputKeep, 2)),
+        };
+        busy = true; RefreshButton.IsEnabled = false;
+        try
+        {
+            var res = await StorageService.CallAsync("gc_policy_set", new { policy });
+            Message.Text = "自动清理策略已保存，后台定时器将按新规则生效。";
+            ApplyPolicyUi(JsonDocument.Parse(JsonSerializer.Serialize(new { gc_policy = res.GetProperty("policy") })).RootElement);
+        }
+        catch (Exception ex) { Message.Text = "保存策略失败：" + ex.Message; }
+        finally { busy = false; RefreshButton.IsEnabled = true; }
+    }
+
+    async void SmartGc_Click(object sender, RoutedEventArgs e)
+    {
+        if (busy) return;
+        busy = true; RefreshButton.IsEnabled = false; SmartGcButton.IsEnabled = false;
+        var operation = OperationCenter.Begin("一键智能清理", "数据管理");
+        try
+        {
+            operation.Report("正在按当前策略预览可清理项…", 20);
+            var preview = await StorageService.CallAsync("gc", new { dry_run = true });
+            int totalCount = preview.GetProperty("total_count").GetInt32();
+            long totalBytes = preview.GetProperty("total_bytes").GetInt64();
+            if (totalCount == 0 && totalBytes == 0)
+            {
+                Message.Text = "当前没有达到过期条件的可清理垃圾。";
+                operation.Complete("暂无可清理项");
+                return;
+            }
+            var lines = new List<string>();
+            if (preview.TryGetProperty("breakdown", out var bd))
+            {
+                var labels = new (string key, string name)[] {
+                    ("empty_sessions", "过期空会话目录"),
+                    ("temp_cache", "过期临时/缓存/构建"),
+                    ("visual_captures", "过期/超限视觉截图"),
+                    ("logs", "过期历史日志"),
+                    ("worktrees", "已结束联调/测试 Worktree"),
+                    ("output", "过期输出/旧版发布包"),
+                    ("recycle", "过期回收区项目"),
+                    ("memory_trash", "过期记忆回收站"),
+                };
+                foreach (var (k, name) in labels)
+                {
+                    if (!bd.TryGetProperty(k, out var item)) continue;
+                    int c = item.GetProperty("count").GetInt32();
+                    long b = item.GetProperty("bytes").GetInt64();
+                    if (c > 0 || b > 0) lines.Add($"• {name}：{c} 项（{FormatBytes(b)}）");
+                }
+            }
+            string detail = lines.Count > 0 ? string.Join("\n", lines) : $"共 {totalCount} 项";
+            var confirm = MessageBox.Show(Window.GetWindow(this),
+                $"按当前自动清理策略，预计清理 {totalCount} 项，释放 {FormatBytes(totalBytes)}：\n\n{detail}\n\n成果、备份、系统依赖与运行中任务不会被触碰。确认立即执行？",
+                "一键智能清理 · 确认", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (confirm != MessageBoxResult.Yes) { operation.Complete("用户取消"); return; }
+            operation.Pulse("正在执行智能清理…");
+            var run = await StorageService.CallAsync("gc", new { dry_run = false });
+            int doneCount = run.GetProperty("total_count").GetInt32();
+            long doneBytes = run.GetProperty("total_bytes").GetInt64();
+            operation.Report("刷新占用统计…", 90);
+            await LoadAsync();
+            Message.Text = $"智能清理完成：已处理 {doneCount} 项，释放 {FormatBytes(doneBytes)}。";
+            operation.Complete(Message.Text);
+        }
+        catch (Exception ex) { Message.Text = ex.Message; operation.Complete(ex.Message, true); }
+        finally { busy = false; RefreshButton.IsEnabled = true; SmartGcButton.IsEnabled = true; }
     }
 
     void ApplyFilter()
@@ -118,7 +234,6 @@ public partial class DataWindow : UserControl
     {
         if (e.OriginalSource is DependencyObject d)
         {
-            // Clicking a checkbox must never open Explorer.
             while (d != null)
             {
                 if (d is CheckBox) return;
@@ -155,21 +270,17 @@ public partial class DataWindow : UserControl
                 "批量修改保留策略", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
         busy = true; RefreshButton.IsEnabled = false;
         var operation = OperationCenter.Begin(value ? "批量保留产物" : "批量标记可清理", "数据管理");
-        int success = 0; var errors = new List<string>();
         try
         {
-            for (int i = 0; i < selected.Count; i++)
-            {
-                var row = selected[i];
-                operation.Report($"处理 {i + 1}/{selected.Count} · {row.DisplayPath}", i * 100 / selected.Count);
-                try { await StorageService.CallAsync("retain", new { id = row.Id, value }); success++; }
-                catch (Exception ex) { errors.Add(row.DisplayPath + "：" + ex.Message); }
-            }
-            operation.Report("刷新资产清单…", 99);
+            operation.Report($"正在一次性更新 {selected.Count} 项保留策略…", 40);
+            var res = await StorageService.CallAsync("batch_retain", new { ids = selected.Select(r => r.Id).ToArray(), value });
+            int success = res.GetProperty("success").GetInt32();
+            int errCount = res.GetProperty("errors").GetArrayLength();
+            operation.Report("刷新资产清单…", 90);
             await LoadAsync();
-            string summary = $"成功 {success} 项，跳过或失败 {errors.Count} 项";
-            Message.Text = errors.Count > 0 ? summary + " · " + string.Join("；", errors.Take(3)) : summary;
-            operation.Complete(Message.Text, errors.Count > 0);
+            string summary = $"成功 {success} 项，跳过或失败 {errCount} 项";
+            Message.Text = summary;
+            operation.Complete(summary, errCount > 0);
         }
         catch (Exception ex) { Message.Text = ex.Message; operation.Complete(ex.Message, true); }
         finally { busy = false; RefreshButton.IsEnabled = true; }
@@ -186,58 +297,40 @@ public partial class DataWindow : UserControl
         busy = true; RefreshButton.IsEnabled = false;
         string caption = action switch { "purge" => "永久清除", "restore" => "批量恢复", _ => "批量移入回收区" };
         var operation = OperationCenter.Begin(caption, "数据管理");
-        var approved = new List<(Row row, string token)>();
-        var errors = new List<string>();
-        long bytes = 0;
         try
         {
-            for (int i = 0; i < selected.Count; i++)
+            operation.Report($"单次批量安全预览 {selected.Count} 项…", 25);
+            var preview = await StorageService.CallAsync("batch_preview", new { ids = selected.Select(r => r.Id).ToArray(), action });
+            var approved = new List<object>();
+            foreach (var item in preview.GetProperty("approved").EnumerateArray())
             {
-                var row = selected[i];
-                operation.Report($"安全预览 {i + 1}/{selected.Count} · {row.DisplayPath}", i * 50 / selected.Count);
-                try
-                {
-                    var preview = await StorageService.CallAsync("preview", new { id = row.Id, action });
-                    approved.Add((row, preview.GetProperty("confirmation").GetString() ?? ""));
-                    bytes += preview.GetProperty("bytes").GetInt64();
-                }
-                catch (Exception ex) { errors.Add(row.DisplayPath + "：" + ex.Message); }
+                approved.Add(new { id = item.GetProperty("id").GetString() ?? "", confirmation = item.GetProperty("confirmation").GetString() ?? "" });
             }
-            // An outer directory already includes its selected descendants.
-            // Execute it once rather than double-counting bytes and hitting stale previews.
-            approved = approved.OrderBy(x => x.row.Path.Length)
-                .Where(item => !approved.Any(parent => parent.row.Id != item.row.Id &&
-                    item.row.Path.StartsWith(parent.row.Path.TrimEnd(System.IO.Path.DirectorySeparatorChar) +
-                        System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
-                .ToList();
-            bytes = approved.Sum(item => item.row.Bytes);
+            int skipCount = preview.GetProperty("errors").GetArrayLength();
+            long bytes = preview.GetProperty("bytes").GetInt64();
             if (approved.Count == 0)
             {
-                Message.Text = "没有可执行的项目：" + string.Join("；", errors.Take(3));
+                string firstErr = skipCount > 0 ? preview.GetProperty("errors")[0].GetProperty("error").GetString() ?? "" : "";
+                Message.Text = "没有可执行的项目" + (firstErr.Length > 0 ? "：" + firstErr : "");
                 operation.Complete(Message.Text, true); return;
             }
             string warning = action == "purge"
                 ? "此操作无法撤销！仅会清除已在 ZERO 回收区内的内容。"
                 : action == "restore" ? "将文件恢复到原位置；若已有同名文件则跳过。" : "会先将文件移入 ZERO 回收区，暂不永久删除。";
             var result = MessageBox.Show(Window.GetWindow(this),
-                $"{caption}：{approved.Count} 项 · {FormatBytes(bytes)}\n{warning}\n\n安全检查跳过 {errors.Count} 项。确认执行？",
+                $"{caption}：{approved.Count} 项 · {FormatBytes(bytes)}\n{warning}\n\n安全检查跳过 {skipCount} 项。确认执行？",
                 caption + " · 最终确认", MessageBoxButton.YesNo,
                 action == "purge" ? MessageBoxImage.Warning : MessageBoxImage.Question);
             if (result != MessageBoxResult.Yes) { operation.Complete("用户取消，未修改文件"); return; }
-            int completed = 0;
-            for (int i = 0; i < approved.Count; i++)
-            {
-                var (row, token) = approved[i];
-                operation.Pulse($"{caption} {i + 1}/{approved.Count} · {row.DisplayPath}（正在处理磁盘文件）");
-                try { await StorageService.CallAsync("change", new { id = row.Id, action, confirmation = token }); completed++; }
-                catch (Exception ex) { errors.Add(row.DisplayPath + "：" + ex.Message); }
-                finally { operation.Report($"已处理 {i + 1}/{approved.Count} 项", 50 + (i + 1) * 48 / approved.Count); }
-            }
-            operation.Report("校验操作结果并刷新数据…", 99);
+            operation.Pulse($"正在批量执行 {caption}（{approved.Count} 项）…");
+            var exec = await StorageService.CallAsync("batch_change", new { entries = approved, action });
+            int completed = exec.GetProperty("completed").GetInt32();
+            int execErrors = exec.GetProperty("errors").GetArrayLength();
+            operation.Report("校验操作结果并刷新数据…", 95);
             await LoadAsync();
-            string summary = $"{caption}：完成 {completed} 项，跳过/失败 {errors.Count} 项";
-            Message.Text = errors.Count > 0 ? summary + " · " + string.Join("；", errors.Take(3)) : summary;
-            operation.Complete(Message.Text, errors.Count > 0);
+            string summary = $"{caption}：完成 {completed} 项，跳过/失败 {skipCount + execErrors} 项";
+            Message.Text = summary;
+            operation.Complete(summary, (skipCount + execErrors) > 0);
         }
         catch (Exception ex) { Message.Text = ex.Message; operation.Complete(ex.Message, true); }
         finally { busy = false; RefreshButton.IsEnabled = true; }
@@ -286,12 +379,12 @@ public partial class DataWindow : UserControl
                 part.Equals("cache", StringComparison.OrdinalIgnoreCase) ||
                 part.Equals("build", StringComparison.OrdinalIgnoreCase));
             Recommended = !IsRecycled && CanClean &&
-                (Category is "temp" or "captures" or "logs" || intermediate);
-            Suggestion = IsRecycled ? "可恢复；确认不需要后再永久清除"
+                (Category is "temp" or "cache" or "captures" or "logs" || intermediate);
+            Suggestion = IsRecycled ? "可恢复；超期后自动永久清除"
                 : active ? "有活动任务占用 · 禁止清理"
                 : ProtectedCategory ? "系统核心或运行依赖 · 永久保护"
-                : retained ? "建议保留 · 若确认无用可先取消保留"
-                : Recommended ? "推荐先移入回收区 · 可恢复"
+                : retained ? "已保留 · 若确认无用可先取消保留"
+                : Recommended ? "后台自动清理范围 · 也可立即回收"
                 : CanClean ? "可清理 · 建议检查来源后归档"
                 : "请先检查目录中受保护的子项";
         }

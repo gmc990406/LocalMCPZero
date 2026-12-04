@@ -44,12 +44,13 @@ public static class StorageService
         Task<string> output = process.StandardOutput.ReadToEndAsync(), errors = process.StandardError.ReadToEndAsync();
         // A large directory can take minutes to delete. The UI stays responsive and
         // shows an indeterminate operation card while this subprocess is working.
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(action == "change" ? 600 : action == "list" ? 180 : 60));
+        int seconds = action is "change" or "batch_change" or "gc" ? 600 : action is "list" or "batch_preview" ? 180 : 60;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
         try { await process.WaitForExitAsync(timeout.Token); }
         catch (OperationCanceledException)
         {
             try { process.Kill(true); } catch { }
-            throw new IOException(action == "change"
+            throw new IOException(action is "change" or "batch_change" or "gc"
                 ? "文件整理超时，操作可能部分完成；请先刷新目录核对，再决定是否重试"
                 : "数据扫描超时；没有执行清理，请稍后重试");
         }

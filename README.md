@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/gmc990406/LocalMCPZero/releases/latest/download/ZERO.exe"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-ZERO%20v1.4.0-2ea44f?style=for-the-badge&logo=windows" alt="Download ZERO v1.4.0"></a>
-  <a href="https://github.com/gmc990406/LocalMCPZero/releases/latest"><img src="https://img.shields.io/badge/Release-v1.4.0-blue?style=for-the-badge" alt="v1.4.0 Release"></a>
+  <a href="https://github.com/gmc990406/LocalMCPZero/releases/latest/download/ZERO.exe"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-ZERO%20v1.5.0-2ea44f?style=for-the-badge&logo=windows" alt="Download ZERO v1.5.0"></a>
+  <a href="https://github.com/gmc990406/LocalMCPZero/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.0-blue?style=for-the-badge" alt="v1.5.0 Release"></a>
   <a href="#download"><img src="https://img.shields.io/badge/%E8%AF%A6%E6%83%85-Size%20%26%20SHA256-6e7681?style=for-the-badge" alt="Download details"></a>
 </p>
 
@@ -30,7 +30,7 @@
 
 ## 📥 下载 / Download
 
-**当前版本 Current：[v1.4.0](https://github.com/gmc990406/LocalMCPZero/releases/latest)**
+**当前版本 Current：[v1.5.0](https://github.com/gmc990406/LocalMCPZero/releases/latest)**
 
 | | |
 |---|---|
@@ -128,6 +128,7 @@
 | `search_files` | ✅ | ✅ | 正则全文搜索 |
 | `write_file` / `edit_file` | ✅ | ✅ | 新建、覆盖或精确替换文本 |
 | `make_dir` | ✅ | ✅ | 创建目录 |
+| `data_scope` / `data_list` / `data_register` / `data_maintain` / `data_cleanup` | ✅ | ✅ | 会话产物目录、分类占用查询、产物归类与一键自动清理 |
 | `system_info` | ⚙️ | ✅ | 系统、CPU、内存、磁盘、IP 等本机概况（只读） |
 | `list_processes` | ⚙️ | ✅ | 进程列表，按内存排序（只读） |
 | `run_command` | — | ✅ | 执行 PowerShell 命令（≤ 120 秒） |
@@ -221,6 +222,15 @@ ZERO 会把 AI 在这台电脑上的每一次工具调用记录到本机（`%LOC
 - **紧急停止**按钮立即拒绝所有界面操作；所有操作都有审计日志。密码框、UAC / 登录等安全窗口和 ZERO 自己的窗口始终禁止。
 - 浏览器工具用独立的临时配置启动 Edge / Chrome，默认只允许访问本机地址（可在策略中加入其他主机），关闭后自动删除配置。
 
+### 🧹 数据管理与后台自动清理（v1.5.0）
+
+主界面点「数据管理」打开，统一托管 `ZERO-Data` 下的会话工作区、临时缓存、截图、日志、输出产物与回收区：
+
+- **默认开启后台自动清理**：策略保存在 `ZERO-Data/system/gc_policy.json`（每 30 分钟自动执行），自动清理超期空会话（24 小时）、临时/缓存/构建（3 天）、视觉截图（7 天或 512 MB 上限）、旧日志（7 天）、已结束联调/测试 worktree（7 天，安全摘除内部联接壳而不动外部目标）、`output/` 旧版发布包（同类默认保留最新 2 个，非压缩旧产物 14 天）、过期回收区（7 天）与记忆回收站（14 天）。
+- **永久保护红线**：`system / runtime / tools / deliverables / backups / liantiao/opt`、外部业务代码、活跃进程租约、`ZERO.log`、未结束视觉/联调任务以及置顶/受保护记忆永不自动删除。
+- **极速扫描与一键清理**：单遍目录汇总统计 + 单次批量操作，支持在界面直接调整保留策略或点击「一键智能清理」预览并执行；AI 侧可直接调用 `data_cleanup(scope="session"|"gc"|"recycle")` 完成清理。
+- 详细说明见 [docs/ZERO_STORAGE_GC_UPDATE_20261204.md](docs/ZERO_STORAGE_GC_UPDATE_20261204.md)。
+
 主界面下方的日志面板会自动清理 30 分钟前的内容。
 
 ### 🔕 免确认模式
@@ -289,7 +299,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 [-Mode Test|Release]
 | 模式 | 输出 |
 |---|---|
 | `Test`（默认） | Debug 产物 → `%TEMP%\zbuild` |
-| `Release` | 单文件自包含发布 → `release\v<Version>\`（当前为 `release\v1.4.0\`） |
+| `Release` | 单文件自包含发布 → `release\v<Version>\`（当前为 `release\v1.5.0\`） |
 
 | 调试用环境变量 | 作用 |
 |---|---|
@@ -528,7 +538,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 [-Mode Test|Release]
 | Mode | Output |
 |---|---|
 | `Test` (default) | Debug build → `%TEMP%\zbuild` |
-| `Release` | single-file self-contained → `release\v<Version>\` (currently `release\v1.4.0\`) |
+| `Release` | single-file self-contained → `release\v<Version>\` (currently `release\v1.5.0\`) |
 
 | Debug env var | Effect |
 |---|---|
