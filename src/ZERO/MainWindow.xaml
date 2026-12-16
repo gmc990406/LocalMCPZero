@@ -312,7 +312,7 @@
 
                 <!-- 模式 + 连接信息 -->
 <!-- 访问模式 -->
-                    <Border x:Name="OvMode" Grid.Row="1" Grid.Column="0" Style="{StaticResource Card}" Margin="0,0,8,0">
+                    <Border x:Name="OvMode" Grid.Row="1" Grid.Column="0" Style="{StaticResource Card}" Padding="18,12,18,10" Margin="0,0,8,0">
                         <StackPanel>
                             <TextBlock Text="访问模式" Style="{StaticResource Caption}"/>
                             <Border Background="#E9E9EE" CornerRadius="8" Margin="0,10,0,0" HorizontalAlignment="Left">
@@ -323,7 +323,7 @@
                                                  Content="全电脑访问" Checked="Mode_Changed"/>
                                 </StackPanel>
                             </Border>
-                            <Border x:Name="ModeHintBox" CornerRadius="8" Padding="12,10" Margin="0,12,0,0" Background="#EEF5FF">
+                            <Border x:Name="ModeHintBox" CornerRadius="8" Padding="12,8" Margin="0,8,0,0" Background="#EEF5FF">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>
@@ -336,7 +336,7 @@
                                 </Grid>
                             </Border>
                             <!-- 免确认模式（仅全电脑访问） -->
-                            <Border x:Name="TrustPanel" CornerRadius="8" Padding="12,10" Margin="0,10,0,0" Background="#F5F5F7">
+                            <Border x:Name="TrustPanel" CornerRadius="8" Padding="12,8" Margin="0,8,0,0" Background="#F5F5F7">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*"/>
@@ -367,7 +367,9 @@
                     </Border>
 
                     <!-- 连接信息 -->
-                    <Border x:Name="OvConn" Grid.Row="1" Grid.Column="1" Style="{StaticResource Card}" Margin="8,0,0,0">
+                    <Border x:Name="OvConn" Grid.Row="1" Grid.Column="1" Style="{StaticResource Card}" Padding="18,10,14,8" Margin="8,0,0,0">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                      BorderThickness="0" Background="Transparent" Padding="0,0,2,0">
                         <StackPanel>
                             <Grid>
                                 <TextBlock Text="连接信息" Style="{StaticResource Caption}"/>
@@ -375,7 +377,75 @@
                                            HorizontalAlignment="Right" Opacity="0" FontWeight="SemiBold"/>
                             </Grid>
 
-                            <TextBlock Text="公网地址" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,12,0,6"/>
+                            <TextBlock Text="隧道" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,8,0,4"/>
+                            <Border Background="#E9E9EE" CornerRadius="8" HorizontalAlignment="Left">
+                                <StackPanel Orientation="Horizontal">
+                                    <RadioButton x:Name="TunnelQuick" Style="{StaticResource Segment}" GroupName="Tunnel"
+                                                 Content="随机" Checked="TunnelMode_Changed"/>
+                                    <RadioButton x:Name="TunnelNamed" Style="{StaticResource Segment}" GroupName="Tunnel"
+                                                 Content="固定" Checked="TunnelMode_Changed"/>
+                                    <RadioButton x:Name="TunnelTailscale" Style="{StaticResource Segment}" GroupName="Tunnel"
+                                                 Content="Tailscale" Checked="TunnelMode_Changed"/>
+                                </StackPanel>
+                            </Border>
+                            <TextBlock x:Name="TunnelHint" FontSize="11.5" TextWrapping="Wrap" LineHeight="16" Margin="0,4,0,0"
+                                       Foreground="{StaticResource TextSecondary}"/>
+                            <StackPanel x:Name="NamedTunnelPanel" Margin="0,6,0,0" Visibility="Collapsed">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="96"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="主机名" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,0,8,6"/>
+                                    <TextBlock Grid.Column="1" Text="本地端口" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
+                                </Grid>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="96"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="TunnelHostBox" Style="{StaticResource Field}" IsReadOnly="False" Margin="0,0,8,0"
+                                             ToolTip="例如 mcp.example.com" LostFocus="TunnelHost_LostFocus"/>
+                                    <TextBox x:Name="TunnelPortBox" Grid.Column="1" Style="{StaticResource Field}" IsReadOnly="False"
+                                             LostFocus="TunnelPort_LostFocus"/>
+                                </Grid>
+                                <TextBlock Text="隧道令牌" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,8,0,4"/>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="TunnelTokenBox" Style="{StaticResource Field}" IsReadOnly="False"
+                                             GotFocus="TunnelToken_GotFocus" LostFocus="TunnelToken_LostFocus"/>
+                                    <Button x:Name="EyeTunnelToken" Grid.Column="1" Style="{StaticResource IconButton}" Margin="4,0,0,0"
+                                            ToolTip="显示 / 隐藏" Click="EyeTunnelToken_Click"/>
+                                    <Border Grid.Column="2" Width="{Binding ActualWidth, ElementName=CopyToken}"/>
+                                    <Border Grid.Column="3" Width="{Binding ActualWidth, ElementName=RegenToken}"/>
+                                </Grid>
+                            </StackPanel>
+                            <StackPanel x:Name="TailscalePanel" Margin="0,6,0,0" Visibility="Collapsed">
+                                <TextBlock x:Name="TailscaleStatus" TextWrapping="Wrap" FontSize="11.5" LineHeight="16"
+                                           Foreground="{StaticResource TextSecondary}"
+                                           Text="启动时会检查是否已安装、是否已登录。未登录会打开浏览器。"/>
+                                <TextBlock Text="Auth key（可选，不保存）" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,8,0,4"/>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="TailscaleKeyBox" Style="{StaticResource Field}" IsReadOnly="False"
+                                             ToolTip="以 tskey-auth- 开头。只用于登记这台电脑，不会写入设置。"
+                                             GotFocus="TailscaleKey_GotFocus" LostFocus="TailscaleKey_LostFocus"/>
+                                    <Button x:Name="EyeTailscaleKey" Grid.Column="1" Style="{StaticResource IconButton}" Margin="4,0,0,0"
+                                            ToolTip="显示 / 隐藏" Click="EyeTailscaleKey_Click"/>
+                                </Grid>
+                                <Button x:Name="BtnTailscaleLogin" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left"
+                                        Height="32" Margin="0,8,0,0" Content="浏览器登录" Click="TailscaleLogin_Click"/>
+                            </StackPanel>
+
+                            <TextBlock Text="公网地址" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,8,0,4"/>
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
@@ -394,7 +464,7 @@
                                 <Border Grid.Column="3" Width="{Binding ActualWidth, ElementName=RegenToken}"/>
                             </Grid>
 
-                            <TextBlock Text="Token" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,12,0,6"/>
+                            <TextBlock Text="Token" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,8,0,4"/>
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
@@ -415,7 +485,7 @@
                                 </Button>
                             </Grid>
 
-                            <TextBlock Text="MCP 地址（填入 AI 客户端）" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,12,0,6"/>
+                            <TextBlock Text="MCP 地址（填入 AI 客户端）" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,6,0,4"/>
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
@@ -434,6 +504,7 @@
                                 <Border Grid.Column="3" Width="{Binding ActualWidth, ElementName=RegenToken}"/>
                             </Grid>
                         </StackPanel>
+                        </ScrollViewer>
                     </Border>
                 
 
@@ -477,7 +548,7 @@
                                 <Grid Margin="14,0,8,0">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <Ellipse x:Name="TunnelDot" Width="8" Height="8" Fill="#636366" Margin="0,0,9,0"/>
-                                        <TextBlock Text="Cloudflare 隧道" Foreground="#E5E5EA" FontSize="12" FontWeight="SemiBold"/>
+                                        <TextBlock x:Name="TunnelTitle" Text="Cloudflare 隧道" Foreground="#E5E5EA" FontSize="12" FontWeight="SemiBold"/>
                                         <TextBlock x:Name="TunnelState" Text="未运行" Foreground="#8E8E93" FontSize="11.5" Margin="8,0,0,0"/>
                                     </StackPanel>
                                     <Button HorizontalAlignment="Right" Style="{StaticResource IconButton}" Foreground="#8E8E93" x:Name="ClearTunnelBtn" ToolTip="清空" Click="ClearTunnelLog_Click">

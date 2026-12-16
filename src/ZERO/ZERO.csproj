@@ -10,7 +10,7 @@
     <ApplicationIcon>Resources\app.ico</ApplicationIcon>
     <AssemblyName>ZERO</AssemblyName>
     <RootNamespace>ZERO</RootNamespace>
-    <Version>1.5.0</Version>
+    <Version>1.6.0</Version>
     <Product>ZERO</Product>
     <Company>GMC</Company>
     <Authors>GMC</Authors>
@@ -50,6 +50,9 @@
     <EmbeddedResource Include="Resources\zero_build_info.json" LogicalName="zero_build_info.json" />
     <Resource Include="Resources\app.ico" />
     <None Include="Properties\PublishProfiles\*.pubxml" />
+    <!-- Tailscale 安装包：Release 单文件发布时内嵌进 ZERO.exe（安装时按需释放）；Debug 模式保持外部复制以加速开发编译。 -->
+    <EmbeddedResource Include="Resources\tailscale-setup-1.106.6-amd64.msi" LogicalName="tailscale-setup-1.106.6-amd64.msi" Condition="'$(Configuration)' == 'Release' And Exists('Resources\tailscale-setup-1.106.6-amd64.msi')" />
+    <Content Include="Resources\tailscale-setup-1.106.6-amd64.msi" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" ExcludeFromSingleFile="true" Condition="'$(Configuration)' != 'Release' And Exists('Resources\tailscale-setup-1.106.6-amd64.msi')" />
   </ItemGroup>
 
   <Target Name="GenerateZeroBuildInfo" BeforeTargets="BeforeBuild">

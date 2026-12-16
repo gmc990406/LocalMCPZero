@@ -4,5 +4,7 @@
   <PackageReference Include="Microsoft.Data.Sqlite" Version="9.0.10" />
   <Compile Include="../../../src/ZERO/Services/StoragePaths.cs" Link="StoragePaths.cs" />
   <Compile Include="../../../src/ZERO/Services/AppSettings.cs" Link="AppSettings.cs" />
+  <Compile Include="../../../src/ZERO/Services/TunnelLaunch.cs" Link="TunnelLaunch.cs" />
+  <Compile Include="../../../src/ZERO/Services/TailscaleLaunch.cs" Link="TailscaleLaunch.cs" />
  </ItemGroup>
 </Project>

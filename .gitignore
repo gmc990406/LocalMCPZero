@@ -32,3 +32,7 @@ tests/artifacts/
 
 # 编译时生成的版本信息（BeforeBuild 写入，不入库）
 src/ZERO/Resources/zero_build_info.json
+
+# Tailscale 安装包约 164MB，Release 构建时嵌入单文件 exe，不入库
+src/ZERO/Resources/*.msi
+src/ZERO/Resources/*.msi.partial

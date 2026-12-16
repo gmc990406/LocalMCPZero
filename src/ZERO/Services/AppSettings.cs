@@ -13,6 +13,10 @@ public sealed class AppSettings
         Path.Combine(StoragePaths.Root, "work", "default");
     public string Token { get; set; } = "";
     public int Port { get; set; } = 8766;
+    /// <summary>quick：免账号随机隧道。named：Cloudflare 命名隧道。tailscale：Tailscale Funnel。不保存 auth key。</summary>
+    public string TunnelMode { get; set; } = "quick";
+    public string TunnelHost { get; set; } = "";
+    public string TunnelToken { get; set; } = "";
     public bool Trust { get; set; }                            // 免确认模式（仅全电脑访问有效，默认关闭）
     public bool TrayHintShown { get; set; }
     public bool HistoryEnabled { get; set; } = true;          // 记录 AI 的操作历史

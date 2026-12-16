@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/gmc990406/LocalMCPZero/releases/latest/download/ZERO.exe"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-ZERO%20v1.5.0-2ea44f?style=for-the-badge&logo=windows" alt="Download ZERO v1.5.0"></a>
-  <a href="https://github.com/gmc990406/LocalMCPZero/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.0-blue?style=for-the-badge" alt="v1.5.0 Release"></a>
+  <a href="https://github.com/gmc990406/LocalMCPZero/releases/latest/download/ZERO.exe"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-ZERO%20v1.6.0-2ea44f?style=for-the-badge&logo=windows" alt="Download ZERO v1.6.0"></a>
+  <a href="https://github.com/gmc990406/LocalMCPZero/releases/latest"><img src="https://img.shields.io/badge/Release-v1.6.0-blue?style=for-the-badge" alt="v1.6.0 Release"></a>
   <a href="#download"><img src="https://img.shields.io/badge/%E8%AF%A6%E6%83%85-Size%20%26%20SHA256-6e7681?style=for-the-badge" alt="Download details"></a>
 </p>
 
@@ -30,7 +30,7 @@
 
 ## 📥 下载 / Download
 
-**当前版本 Current：[v1.5.0](https://github.com/gmc990406/LocalMCPZero/releases/latest)**
+**当前版本 Current：[v1.6.0](https://github.com/gmc990406/LocalMCPZero/releases/latest)**
 
 | | |
 |---|---|
@@ -222,6 +222,14 @@ ZERO 会把 AI 在这台电脑上的每一次工具调用记录到本机（`%LOC
 - **紧急停止**按钮立即拒绝所有界面操作；所有操作都有审计日志。密码框、UAC / 登录等安全窗口和 ZERO 自己的窗口始终禁止。
 - 浏览器工具用独立的临时配置启动 Edge / Chrome，默认只允许访问本机地址（可在策略中加入其他主机），关闭后自动删除配置。
 
+### 🌐 多隧道模式：Cloudflare 命名隧道与 Tailscale Funnel（v1.6.0）
+
+除了免账号的 Cloudflare 随机隧道外，主界面现支持切换三种隧道模式：
+
+- **Cloudflare 随机隧道**：免账号自动分配临时 `trycloudflare.com` 公网地址，开箱即用。
+- **Cloudflare 命名隧道（固定域名）**：填入自定义域名与 Cloudflare Tunnel Token（通过环境变量传递，不进入命令行），重启后 MCP 地址保持不变。
+- **Tailscale Funnel**：支持一键使用单文件 `ZERO.exe` 内置的 Tailscale 安装包自动静默安装（按需释放，无需额外下载），支持浏览器登录或一次性 `tskey-auth-` Auth Key 登录（仅驻留内存、用完即清），停止服务时自动重置 Funnel。
+
 ### 🧹 数据管理与后台自动清理（v1.5.0）
 
 主界面点「数据管理」打开，统一托管 `ZERO-Data` 下的会话工作区、临时缓存、截图、日志、输出产物与回收区：
@@ -299,7 +307,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 [-Mode Test|Release]
 | 模式 | 输出 |
 |---|---|
 | `Test`（默认） | Debug 产物 → `%TEMP%\zbuild` |
-| `Release` | 单文件自包含发布 → `release\v<Version>\`（当前为 `release\v1.5.0\`） |
+| `Release` | 单文件自包含发布 → `release\v<Version>\`（当前为 `release\v1.6.0\`） |
 
 | 调试用环境变量 | 作用 |
 |---|---|
@@ -538,7 +546,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 [-Mode Test|Release]
 | Mode | Output |
 |---|---|
 | `Test` (default) | Debug build → `%TEMP%\zbuild` |
-| `Release` | single-file self-contained → `release\v<Version>\` (currently `release\v1.5.0\`) |
+| `Release` | single-file self-contained → `release\v<Version>\` (currently `release\v1.6.0\`) |
 
 | Debug env var | Effect |
 |---|---|

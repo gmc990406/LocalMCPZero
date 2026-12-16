@@ -33,4 +33,24 @@ using (var command=target.CreateCommand()) { command.CommandText="INSERT INTO sa
 StoragePaths.MigrateLegacy(legacy);
 using (var command=target.CreateCommand()) { command.CommandText="SELECT count(*) FROM sample"; if ((long)command.ExecuteScalar()! !=2) throw new Exception("Existing new data overwritten"); }
 if (!StoragePaths.RetireLegacy().Contains("隔离")) throw new Exception("Test retirement isolation failed");
+var quick = TunnelLaunch.Quick(8766);
+if (quick.Named || quick.Token.Length != 0 || !quick.Arguments.Contains("http://127.0.0.1:8766")) throw new Exception("Quick tunnel plan changed");
+if (TunnelLaunch.TryNamed("", "x", out _, out _)) throw new Exception("Named tunnel accepted an empty host");
+if (TunnelLaunch.TryNamed("https://abc.trycloudflare.com", new string('a', 40), out _, out var quickHost)) throw new Exception("Named tunnel accepted a quick hostname: " + quickHost);
+if (!TunnelLaunch.TryNamed("mcp.example.com", new string('a', 40), out var named, out var namedError)) throw new Exception(namedError);
+if (named.PublicOrigin != "https://mcp.example.com" || named.Arguments.Contains(named.Token) || !named.Arguments.Contains("run")) throw new Exception("Named tunnel plan is wrong");
+if (!TunnelLaunch.IsConnected("INF Registered tunnel connection connIndex=0")) throw new Exception("Named tunnel ready line was missed");
+if (TunnelLaunch.IsConnected("https://foo.trycloudflare.com")) throw new Exception("Quick URL was treated as a named connection");
+var funnel = TunnelLaunch.Tailscale(8766);
+if (!funnel.IsTailscale || funnel.Named || funnel.Token.Length != 0 || funnel.PublicOrigin != null) throw new Exception("Tailscale plan flags are wrong");
+if (funnel.Arguments != "funnel --yes http://127.0.0.1:8766" || funnel.Arguments.Contains("--bg")) throw new Exception("Tailscale plan must stay in the foreground");
+if (!TailscaleLaunch.TryParseStatus("{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"pc.tailnet.ts.net.\"}}", out var running) || !running.LoggedIn || running.DnsName != "pc.tailnet.ts.net") throw new Exception("Running status was not recognized");
+if (!TailscaleLaunch.TryParseStatus("{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"https://login.tailscale.com/a/abc\"}", out var needs) || needs.LoggedIn || needs.AuthUrl != "https://login.tailscale.com/a/abc") throw new Exception("Login status was parsed wrong");
+if (TailscaleLaunch.TryParseStatus("", out _) || TailscaleLaunch.TryParseStatus("not-json", out _)) throw new Exception("Bad status JSON was accepted");
+var authKey = "tskey-auth-" + new string('k', 12);
+if (!TailscaleLaunch.IsAuthKey(authKey)) throw new Exception("Auth key was rejected");
+if (TailscaleLaunch.IsAuthKey("tskey-auth-short") || TailscaleLaunch.IsAuthKey("tskey-api-" + new string('a', 20)) || TailscaleLaunch.IsAuthKey(authKey.Insert(12, " "))) throw new Exception("Auth key check is too loose");
+if (TailscaleLaunch.MatchLoginUrl("open https://login.tailscale.com/a/abc.") != "https://login.tailscale.com/a/abc") throw new Exception("Login URL was not extracted");
+if (TailscaleLaunch.MatchPublicOrigin("https://desktop.tailnet.ts.net/") != "https://desktop.tailnet.ts.net") throw new Exception("Funnel origin was not extracted");
+if (TailscaleLaunch.MatchPublicOrigin("https://foo.trycloudflare.com") != null) throw new Exception("Quick URL was treated as a Funnel origin");
 Console.WriteLine("PASS: executable-relative layout, settings/token preservation, WAL-aware SQLite backup, capture migration, source retention, idempotency and isolated retirement");

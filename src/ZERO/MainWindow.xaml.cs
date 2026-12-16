@@ -6,6 +6,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -35,7 +36,12 @@ public partial class MainWindow : Window, IServiceHost
     State _state = State.Stopped;
     string? _publicUrl;
     int _port;
-    bool _serverReady, _showUrl, _showToken, _showMcp, _exiting, _loadingUi;
+    bool _serverReady, _showUrl, _showToken, _showMcp, _showTunnelToken, _showTailscaleKey, _exiting, _loadingUi;
+    bool _namedUp, _tailscaleUp, _openedFunnelApproval, _tailscaleLoginBusy;
+    string _tailscaleKey = "";
+    string? _tailscaleExe;
+    CancellationTokenSource? _startCts, _browserLoginCts;
+    TunnelLaunch _tunnelPlan = TunnelLaunch.Quick(8766);
 
     static readonly Regex TunnelUrlRx = new(@"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", RegexOptions.IgnoreCase);
     static readonly Regex AnsiRx = new(@"\x1B\[[0-9;]*[A-Za-z]");
@@ -49,8 +55,17 @@ public partial class MainWindow : Window, IServiceHost
         ModeFull.IsChecked = _settings.Mode == "full";
         WorkspaceBox.Text = _settings.Workspace;
         TrustSwitch.IsChecked = _settings.Trust;
+        bool namedMode = string.Equals(_settings.TunnelMode, "named", StringComparison.OrdinalIgnoreCase);
+        bool tailMode = string.Equals(_settings.TunnelMode, "tailscale", StringComparison.OrdinalIgnoreCase);
+        TunnelQuick.IsChecked = !namedMode && !tailMode;
+        TunnelNamed.IsChecked = namedMode;
+        TunnelTailscale.IsChecked = tailMode;
+        TunnelHostBox.Text = _settings.TunnelHost;
+        TunnelPortBox.Text = _settings.Port.ToString(CultureInfo.InvariantCulture);
+        TunnelTokenBox.Text = string.IsNullOrEmpty(_settings.TunnelToken) ? "" : Mask(_settings.TunnelToken);
         _loadingUi = false;
         UpdateModeUi();
+        UpdateTunnelUi();
         RefreshConnectionFields();
         SetState(State.Stopped);
         ApplySizeTier();
@@ -346,6 +361,7 @@ public partial class MainWindow : Window, IServiceHost
     // ====================== 启动 / 停止 ======================
     async void BtnToggle_Click(object s, RoutedEventArgs e)
     {
+        if (_tailscaleLoginBusy) { Toast("正在登录 Tailscale，请稍候。"); return; }
         if (_state is State.Running or State.Starting) StopAll("已手动停止");
         else await StartAllAsync();
     }
@@ -373,18 +389,31 @@ public partial class MainWindow : Window, IServiceHost
         }
         _settings.Mode = full ? "full" : "restricted";
         _settings.Workspace = ws;
+        if (!TryReadTunnel(out var error)) { Toast(error); return; }
         _settings.Save();
         _runningFull = full;
 
-        _publicUrl = null; _serverReady = false;
+        if (!TryChoosePort(out var portError)) { Toast(portError); return; }
+
+        _publicUrl = null; _serverReady = false; _namedUp = false; _tailscaleUp = false; _openedFunnelApproval = false;
         RefreshConnectionFields();
         ClearLog(ServerLog); ClearLog(TunnelLog);
-        SetState(State.Starting, "正在启动 MCP 服务…");
+        CancelTailscaleWait();
+        _startCts = new CancellationTokenSource();
+        var ct = _startCts.Token;
 
-        _port = FindFreePort(_settings.Port);
         var env = BuildServerEnv(full, ws);
         try
         {
+            if (_tunnelPlan.IsTailscale)
+            {
+                SetState(State.Starting, "正在准备 Tailscale…");
+                SetDot(TunnelDot, TunnelState, "Orange", "准备中");
+                await PrepareTailscaleAsync(ct);
+                if (_state == State.Stopped || _exiting) return;
+            }
+
+            SetState(State.Starting, "正在启动 MCP 服务…");
             _server.Start(_env.PythonExe, $"-u \"{_env.ServerPy}\"", _env.RuntimeDir, env);
             _runningSig = Permissions.Signature(_settings, full);
             SetDot(ServerDot, ServerState, "Orange", "启动中");
@@ -393,34 +422,109 @@ public partial class MainWindow : Window, IServiceHost
             // 等待端口就绪
             for (int i = 0; i < 60 && !_serverReady; i++)
             {
-                await Task.Delay(250);
+                if (_state == State.Stopped || _exiting) return;
+                await Task.Delay(250, ct);
+                if (_state == State.Stopped || _exiting) return;
                 if (!_server.IsRunning) throw new Exception("MCP 服务启动失败，请查看左侧日志");
                 if (IsPortOpen(_port)) _serverReady = true;
             }
+            if (_state == State.Stopped || _exiting) return;
             if (!_serverReady) throw new Exception("MCP 服务启动超时");
             SetDot(ServerDot, ServerState, "Green", $"运行中 · 127.0.0.1:{_port}");
             _ = GrokMcpConnectionManager.CheckAsync(_port, _settings.Token);
 
-            SetState(State.Starting, "正在建立 Cloudflare 隧道…");
+            SetState(State.Starting, TunnelStartingText());
             SetDot(TunnelDot, TunnelState, "Orange", "连接中");
-            _tunnel.Start(_env.CloudflaredExe!, $"tunnel --no-autoupdate --url http://127.0.0.1:{_port}", _env.RuntimeDir);
+            StartTunnelProcess();
 
-            for (int i = 0; i < 240 && _publicUrl == null; i++)
+            int ticks = _tunnelPlan.IsTailscale ? 720 : 240;
+            for (int i = 0; i < ticks && !TunnelIsUp; i++)
             {
-                await Task.Delay(250);
+                if (_state == State.Stopped || _exiting) return;
+                await Task.Delay(250, ct);
+                if (_state == State.Stopped || _exiting) return;
                 if (!_tunnel.IsRunning) throw new Exception("隧道启动失败，请查看右侧日志");
             }
-            if (_publicUrl == null) throw new Exception("等待隧道地址超时（60 秒）");
+            if (_state == State.Stopped || _exiting) return;
+            if (!TunnelIsUp) throw new Exception(TunnelTimeoutMessage());
             SetState(State.Running);
             StartSupervision();
             _ = Task.Run(StoragePaths.RetireLegacy);
         }
+        catch (OperationCanceledException)
+        {
+            if (_state == State.Stopped || _exiting) return;
+            StopAll(null);
+            SetState(State.Error, "启动已取消");
+        }
         catch (Exception ex)
         {
+            if (_state == State.Stopped || _exiting) return;
             StopAll(null);
             SetState(State.Error, ex.Message);
         }
     }
+
+    /// <summary>只在选择 Tailscale 并启动时安装和登录。Auth key 留在内存里，成功后清掉，不写入设置。</summary>
+    async Task PrepareTailscaleAsync(CancellationToken ct)
+    {
+        void Log(string msg)
+        {
+            var safe = MaskSecrets(msg);
+            AppLog.Write("隧道", safe);
+            if (Dispatcher.CheckAccess()) AppendLog(TunnelLog, safe);
+            else Dispatcher.Invoke(() => AppendLog(TunnelLog, safe));
+        }
+        var exe = await TailscaleSetup.EnsureInstalledAsync(Log, ct);
+        _tailscaleExe = exe;
+        var state = await QueryTailscaleAsync(exe, ct);
+        ShowTailscaleState(state);
+        if (!state.LoggedIn)
+        {
+            if (TailscaleLaunch.IsAuthKey(_tailscaleKey))
+                await TailscaleSetup.LoginWithAuthKeyAsync(exe, _tailscaleKey, Log, ct);
+            else
+                await TailscaleSetup.LoginWithBrowserAsync(exe, Log, ct);
+            state = await QueryTailscaleAsync(exe, ct);
+            ShowTailscaleState(state);
+        }
+        if (!state.LoggedIn) throw new Exception("Tailscale 仍未登录。");
+        ClearTailscaleKey();
+    }
+
+    static async Task<TailscaleLaunch.State> QueryTailscaleAsync(string exe, CancellationToken ct)
+    {
+        Exception? last = null;
+        for (int i = 0; i < 10; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { return await TailscaleSetup.QueryAsync(exe, ct); }
+            catch (Exception ex) when (i < 9 && ex is not OperationCanceledException)
+            {
+                last = ex;
+                await Task.Delay(500, ct);
+            }
+        }
+        throw last ?? new Exception("Tailscale 没有响应。请确认 Tailscale 服务已启动。");
+    }
+
+    void CancelTailscaleWait()
+    {
+        try { _startCts?.Cancel(); } catch { }
+        try { _browserLoginCts?.Cancel(); } catch { }
+    }
+
+    string TunnelStartingText() => _tunnelPlan.Named ? "正在连接固定隧道…"
+        : _tunnelPlan.IsTailscale ? "正在连接 Tailscale…"
+        : "正在建立 Cloudflare 隧道…";
+
+    string TunnelTimeoutMessage() => _tunnelPlan.Named
+        ? "等待固定隧道连上超时（60 秒）。请核对主机名、本地端口和隧道令牌"
+        : _tunnelPlan.IsTailscale
+            ? "等待 Tailscale 公网地址超时。若浏览器弹出了确认页，请允许 Funnel 后重试。"
+            : "等待隧道地址超时（60 秒）";
+
+    string TunnelProcessName() => _tunnelPlan.IsTailscale ? "Tailscale 隧道" : "Cloudflare 隧道";
 
     /// <summary>MCP 服务的环境变量（访问模式、权限、历史与记忆库）</summary>
     Dictionary<string, string> BuildServerEnv(bool full, string ws)
@@ -508,10 +612,14 @@ public partial class MainWindow : Window, IServiceHost
 
     void StopAll(string? reason)
     {
+        CancelTailscaleWait();
         StopSupervision();
+        bool tail = _tunnelPlan.IsTailscale;
+        string? exe = tail ? (_tailscaleExe ?? TailscaleSetup.FindExe()) : null;
         _tunnel.Stop();
         _server.Stop();
-        _publicUrl = null; _serverReady = false;
+        if (tail) TailscaleSetup.TryResetFunnel(exe);
+        _publicUrl = null; _serverReady = false; _namedUp = false; _tailscaleUp = false; _openedFunnelApproval = false;
         SetDot(ServerDot, ServerState, "Off", "未运行");
         SetDot(TunnelDot, TunnelState, "Off", "未运行");
         RefreshConnectionFields();
@@ -555,7 +663,7 @@ public partial class MainWindow : Window, IServiceHost
             AppendLog(box, "■ " + m);
         });
         _serverSup = new ServiceSupervisor("MCP 服务", HealServerAsync, ct => McpProbe.PingAsync(port, token, ct), null, m => Log(ServerLog, m));
-        _tunnelSup = new ServiceSupervisor("Cloudflare 隧道", HealTunnelAsync, null, null, m => Log(TunnelLog, m));
+        _tunnelSup = new ServiceSupervisor(TunnelProcessName(), HealTunnelAsync, null, null, m => Log(TunnelLog, m));
         foreach (var sup in new[] { _serverSup, _tunnelSup })
         {
             var name = sup.Name;
@@ -584,7 +692,7 @@ public partial class MainWindow : Window, IServiceHost
     /// <summary>MCP 服务 / 隧道进程意外退出：开启自愈时受控重启，否则保持旧行为（停止并报错）</summary>
     void OnProcessExit(bool server, int code)
     {
-        var name = server ? "MCP 服务" : "Cloudflare 隧道";
+        var name = server ? "MCP 服务" : TunnelProcessName();
         if (_exiting || _state is State.Stopped or State.Error or State.Starting) { OnUnexpectedExit(name, code); return; }
         var sup = server ? _serverSup : _tunnelSup;
         if (sup == null || !HealEnabled()) { OnUnexpectedExit(name, code); return; }
@@ -624,15 +732,20 @@ public partial class MainWindow : Window, IServiceHost
         if (_exiting || _state != State.Running) return false;
         var old = _publicUrl;
         _tunnel.Stop();
-        _publicUrl = null;
+        if (_tunnelPlan.IsTailscale)
+            TailscaleSetup.TryResetFunnel(_tailscaleExe ?? TailscaleSetup.FindExe());
+        _namedUp = false;
+        _tailscaleUp = false;
+        if (!_tunnelPlan.Named && !_tunnelPlan.IsTailscale) _publicUrl = null;
         RefreshConnectionFields();
-        _tunnel.Start(_env.CloudflaredExe!, $"tunnel --no-autoupdate --url http://127.0.0.1:{_port}", _env.RuntimeDir);
-        for (int i = 0; i < 240 && _publicUrl == null; i++)
+        StartTunnelProcess();
+        int ticks = _tunnelPlan.IsTailscale ? 720 : 240;
+        for (int i = 0; i < ticks && !TunnelIsUp; i++)
         {
             await Task.Delay(250, ct);
             if (!_tunnel.IsRunning) return false;
         }
-        if (_publicUrl == null) return false;
+        if (!TunnelIsUp) return false;
         if (old != null && old != _publicUrl)
         {
             AppLog.Write("自愈", "隧道已恢复，但公网地址已变化");
@@ -652,12 +765,43 @@ public partial class MainWindow : Window, IServiceHost
 
     void OnTunnelLine(string raw)
     {
-        var line = AnsiRx.Replace(raw, "");
+        var line = MaskSecrets(AnsiRx.Replace(raw, ""));
         AppLog.Write("隧道", line);
         var m = TunnelUrlRx.Match(line);
+        var namedReady = TunnelLaunch.IsConnected(line);
+        var funnelLogin = _tunnelPlan.IsTailscale ? TailscaleLaunch.MatchLoginUrl(line) : null;
+        var funnelOrigin = _tunnelPlan.IsTailscale ? TailscaleLaunch.MatchPublicOrigin(line) : null;
         Dispatcher.BeginInvoke(() =>
         {
             AppendLog(TunnelLog, line);
+            if (_tunnelPlan.IsTailscale)
+            {
+                if (funnelLogin != null && !_openedFunnelApproval)
+                {
+                    _openedFunnelApproval = true;
+                    AppendLog(TunnelLog, "已打开 Funnel 确认页。");
+                    try { TailscaleSetup.OpenBrowser(funnelLogin); } catch { }
+                }
+                if (funnelOrigin != null && !_tailscaleUp)
+                {
+                    _tailscaleUp = true;
+                    _publicUrl = funnelOrigin;
+                    SetDot(TunnelDot, TunnelState, "Green", "已连接 · Tailscale");
+                    RefreshConnectionFields();
+                }
+                return;
+            }
+            if (_tunnelPlan.Named)
+            {
+                if (namedReady && !_namedUp)
+                {
+                    _namedUp = true;
+                    _publicUrl = _tunnelPlan.PublicOrigin;
+                    SetDot(TunnelDot, TunnelState, "Green", "已连接 · 固定");
+                    RefreshConnectionFields();
+                }
+                return;
+            }
             if (m.Success && _publicUrl == null)
             {
                 _publicUrl = m.Value;
@@ -665,6 +809,93 @@ public partial class MainWindow : Window, IServiceHost
                 RefreshConnectionFields();
             }
         });
+    }
+
+    bool TunnelIsUp => _tunnelPlan.Named ? _namedUp : _tunnelPlan.IsTailscale ? _tailscaleUp : _publicUrl != null;
+
+    void StartTunnelProcess()
+    {
+        if (_tunnelPlan.IsTailscale)
+        {
+            var exe = _tailscaleExe ?? TailscaleSetup.FindExe()
+                ?? throw new InvalidOperationException("没有找到 tailscale.exe。");
+            _tailscaleExe = exe;
+            _tailscaleUp = false;
+            _openedFunnelApproval = false;
+            var quiet = new Dictionary<string, string> { ["TUNNEL_TOKEN"] = "" };
+            _tunnel.Start(exe, _tunnelPlan.Arguments, Path.GetDirectoryName(exe)!, quiet);
+            return;
+        }
+        var env = new Dictionary<string, string> { ["TUNNEL_TOKEN"] = _tunnelPlan.Token };
+        _tunnel.Start(_env.CloudflaredExe!, _tunnelPlan.Arguments, _env.RuntimeDir, env);
+    }
+
+    /// <summary>把界面上的隧道设置写入配置。固定隧道会同时确定启动参数；随机隧道的端口要等选好端口后再生成。</summary>
+    bool TryReadTunnel(out string error)
+    {
+        bool named = TunnelNamed.IsChecked == true;
+        bool tail = TunnelTailscale.IsChecked == true;
+        _settings.TunnelMode = tail ? "tailscale" : named ? "named" : "quick";
+        _settings.TunnelHost = TunnelHostBox.Text.Trim();
+        if (_showTunnelToken || !IsMasked(TunnelTokenBox.Text))
+            _settings.TunnelToken = TunnelTokenBox.Text.Trim();
+        if (_showTailscaleKey || !IsMasked(TailscaleKeyBox.Text))
+            _tailscaleKey = TailscaleKeyBox.Text.Trim();
+        if (tail)
+        {
+            _tunnelPlan = TunnelLaunch.Tailscale(_settings.Port);
+            error = "";
+            return true;
+        }
+        if (!named)
+        {
+            _tunnelPlan = TunnelLaunch.Quick(_settings.Port);
+            error = "";
+            return true;
+        }
+        if (!int.TryParse(TunnelPortBox.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int port) || port is < 1 or > 65535)
+        {
+            error = "本地端口需要是 1 到 65535 的数字，并与 Cloudflare 源站端口一致";
+            return false;
+        }
+        _settings.Port = port;
+        if (!TunnelLaunch.TryNamed(_settings.TunnelHost, _settings.TunnelToken, out var plan, out error)) return false;
+        _tunnelPlan = plan;
+        return true;
+    }
+
+    bool TryChoosePort(out string error)
+    {
+        error = "";
+        if (_tunnelPlan.Named)
+        {
+            try
+            {
+                var listener = new TcpListener(IPAddress.Loopback, _settings.Port);
+                listener.Start();
+                listener.Stop();
+            }
+            catch (SocketException)
+            {
+                error = $"端口 {_settings.Port} 已被占用。固定隧道的本地端口必须和 Cloudflare 源站一致，不能自动换端口";
+                return false;
+            }
+            _port = _settings.Port;
+            return TunnelLaunch.TryNamed(_settings.TunnelHost, _settings.TunnelToken, out _tunnelPlan, out error);
+        }
+        _port = FindFreePort(_settings.Port);
+        _tunnelPlan = _tunnelPlan.IsTailscale ? TunnelLaunch.Tailscale(_port) : TunnelLaunch.Quick(_port);
+        return true;
+    }
+
+    static bool IsMasked(string value) => value.Length > 0 && value.Trim('•').Length == 0;
+
+    string MaskSecrets(string s)
+    {
+        s = MaskToken(s);
+        if (!string.IsNullOrEmpty(_settings.TunnelToken)) s = s.Replace(_settings.TunnelToken, "••••••");
+        if (!string.IsNullOrEmpty(_tailscaleKey)) s = s.Replace(_tailscaleKey, "••••••");
+        return s;
     }
 
     string MaskToken(string s) => s.Replace(_settings.Token, "••••••");
@@ -1073,6 +1304,14 @@ public partial class MainWindow : Window, IServiceHost
             _trayToggle.Image = TrayGlyph(busy ? "Icon.Stop" : "Icon.Play");
         }
         if (_tray != null) _tray.Text = $"ZERO · {title}";
+        SetTunnelEditorsEnabled(st is State.Stopped or State.Error);
+    }
+
+    void SetTunnelEditorsEnabled(bool on)
+    {
+        TunnelQuick.IsEnabled = TunnelNamed.IsEnabled = TunnelTailscale.IsEnabled = on;
+        TunnelHostBox.IsEnabled = TunnelPortBox.IsEnabled = TunnelTokenBox.IsEnabled = EyeTunnelToken.IsEnabled = on;
+        TailscaleKeyBox.IsEnabled = EyeTailscaleKey.IsEnabled = BtnTailscaleLogin.IsEnabled = on && !_tailscaleLoginBusy;
     }
 
     void SetToggleIcon(string key, bool filled)
@@ -1089,6 +1328,176 @@ public partial class MainWindow : Window, IServiceHost
     }
 
     void Mode_Changed(object s, RoutedEventArgs e) { if (!_loadingUi) UpdateModeUi(); }
+
+    void TunnelMode_Changed(object s, RoutedEventArgs e)
+    {
+        if (_loadingUi) return;
+        _settings.TunnelMode = TunnelTailscale.IsChecked == true ? "tailscale"
+            : TunnelNamed.IsChecked == true ? "named" : "quick";
+        _settings.Save();
+        UpdateTunnelUi();
+    }
+
+    void UpdateTunnelUi()
+    {
+        bool named = TunnelNamed.IsChecked == true;
+        bool tail = TunnelTailscale.IsChecked == true;
+        NamedTunnelPanel.Visibility = named ? Visibility.Visible : Visibility.Collapsed;
+        TailscalePanel.Visibility = tail ? Visibility.Visible : Visibility.Collapsed;
+        TunnelTitle.Text = tail ? "Tailscale 隧道" : "Cloudflare 隧道";
+        TunnelHint.Text = tail
+            ? "不需要自己的域名。已经登录就直接启动；否则打开浏览器登录。也可以贴一次以 tskey-auth- 开头的 auth key。它不是密码，不要和 Cloudflare 隧道令牌混用，登记完成后即可清空。第一次开启 Funnel 可能再打开确认页。公网地址第一次生效最多约 10 分钟。"
+            : named
+            ? "主机名和源站在 Cloudflare 的隧道页面填写，源站用 http://127.0.0.1:端口，令牌粘贴到下面。"
+            : "免账号的临时地址。每次启动都会变，Cloudflare 也不保证它一直在线。";
+    }
+
+    async void TailscaleLogin_Click(object s, RoutedEventArgs e)
+    {
+        if (_state is State.Running or State.Starting)
+        {
+            Toast("请先停止服务，再登录 Tailscale。");
+            return;
+        }
+        if (_tailscaleLoginBusy) return;
+        _tailscaleLoginBusy = true;
+        BtnToggle.IsEnabled = false;
+        BtnTailscaleLogin.IsEnabled = false;
+        TailscaleKeyBox.IsEnabled = false;
+        EyeTailscaleKey.IsEnabled = false;
+        _browserLoginCts?.Cancel();
+        _browserLoginCts = new CancellationTokenSource();
+        var ct = _browserLoginCts.Token;
+        try
+        {
+            TailscaleStatus.Text = "正在准备 Tailscale…";
+            void Log(string msg)
+            {
+                var safe = MaskSecrets(msg);
+                AppLog.Write("隧道", safe);
+                if (Dispatcher.CheckAccess()) AppendLog(TunnelLog, safe);
+                else Dispatcher.Invoke(() => AppendLog(TunnelLog, safe));
+            }
+            var exe = await TailscaleSetup.EnsureInstalledAsync(Log, ct);
+            _tailscaleExe = exe;
+            var state = await QueryTailscaleAsync(exe, ct);
+            ShowTailscaleState(state);
+            if (!state.LoggedIn)
+            {
+                await TailscaleSetup.LoginWithBrowserAsync(exe, Log, ct);
+                state = await QueryTailscaleAsync(exe, ct);
+                ShowTailscaleState(state);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            TailscaleStatus.Text = ex.Message;
+            AppendLog(TunnelLog, "■ " + MaskSecrets(ex.Message));
+            Toast(ex.Message);
+        }
+        finally
+        {
+            _tailscaleLoginBusy = false;
+            if (!_exiting)
+            {
+                BtnToggle.IsEnabled = _state is State.Stopped or State.Error;
+                SetTunnelEditorsEnabled(_state is State.Stopped or State.Error);
+            }
+        }
+    }
+
+    void ShowTailscaleState(TailscaleLaunch.State state)
+    {
+        if (!state.LoggedIn)
+        {
+            TailscaleStatus.Text = state.Backend switch
+            {
+                "NeedsLogin" => "未登录。可以点「浏览器登录」，或贴一次 auth key 后点启动。",
+                "NeedsMachineAuth" => "这台设备等待管理员批准。请在 Tailscale 管理页批准后再启动。",
+                "" => "还没有检测到登录状态。",
+                _ => "当前状态：" + state.Backend,
+            };
+            return;
+        }
+        TailscaleStatus.Text = state.DnsName == null
+            ? "已登录。启动后会公布这台电脑的 ts.net 地址。"
+            : "已登录 · " + state.DnsName;
+    }
+
+    void ClearTailscaleKey()
+    {
+        _tailscaleKey = "";
+        _showTailscaleKey = false;
+        TailscaleKeyBox.Text = "";
+        EyeTailscaleKey.Content = MakeIcon("Icon.Eye", 15);
+    }
+
+    void TailscaleKey_GotFocus(object s, RoutedEventArgs e)
+    {
+        if (!_showTailscaleKey) TailscaleKeyBox.Text = _tailscaleKey;
+    }
+
+    void TailscaleKey_LostFocus(object s, RoutedEventArgs e)
+    {
+        var text = TailscaleKeyBox.Text.Trim();
+        if (!IsMasked(text)) _tailscaleKey = text;
+        if (!_showTailscaleKey)
+            TailscaleKeyBox.Text = string.IsNullOrEmpty(_tailscaleKey) ? "" : Mask(_tailscaleKey);
+    }
+
+    void EyeTailscaleKey_Click(object s, RoutedEventArgs e)
+    {
+        _showTailscaleKey = !_showTailscaleKey;
+        TailscaleKeyBox.Text = _showTailscaleKey || string.IsNullOrEmpty(_tailscaleKey)
+            ? _tailscaleKey
+            : Mask(_tailscaleKey);
+        EyeTailscaleKey.Content = MakeIcon(_showTailscaleKey ? "Icon.EyeOff" : "Icon.Eye", 15);
+    }
+
+    void TunnelHost_LostFocus(object s, RoutedEventArgs e)
+    {
+        if (_loadingUi) return;
+        _settings.TunnelHost = TunnelHostBox.Text.Trim();
+        _settings.Save();
+    }
+
+    void TunnelPort_LostFocus(object s, RoutedEventArgs e)
+    {
+        if (_loadingUi) return;
+        if (int.TryParse(TunnelPortBox.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int port) && port is >= 1 and <= 65535)
+        {
+            _settings.Port = port;
+            _settings.Save();
+        }
+    }
+
+    void TunnelToken_GotFocus(object s, RoutedEventArgs e)
+    {
+        if (!_showTunnelToken) TunnelTokenBox.Text = _settings.TunnelToken;
+    }
+
+    void TunnelToken_LostFocus(object s, RoutedEventArgs e)
+    {
+        if (_loadingUi) return;
+        var text = TunnelTokenBox.Text.Trim();
+        if (!IsMasked(text))
+        {
+            _settings.TunnelToken = text;
+            _settings.Save();
+        }
+        if (!_showTunnelToken)
+            TunnelTokenBox.Text = string.IsNullOrEmpty(_settings.TunnelToken) ? "" : Mask(_settings.TunnelToken);
+    }
+
+    void EyeTunnelToken_Click(object s, RoutedEventArgs e)
+    {
+        _showTunnelToken = !_showTunnelToken;
+        TunnelTokenBox.Text = _showTunnelToken || string.IsNullOrEmpty(_settings.TunnelToken)
+            ? _settings.TunnelToken
+            : Mask(_settings.TunnelToken);
+        EyeTunnelToken.Content = MakeIcon(_showTunnelToken ? "Icon.EyeOff" : "Icon.Eye", 15);
+    }
 
     void UpdateModeUi()
     {
@@ -1198,6 +1607,8 @@ public partial class MainWindow : Window, IServiceHost
         EyeUrl.Content = MakeIcon(_showUrl ? "Icon.EyeOff" : "Icon.Eye", 15);
         EyeToken.Content = MakeIcon(_showToken ? "Icon.EyeOff" : "Icon.Eye", 15);
         EyeMcp.Content = MakeIcon(_showMcp ? "Icon.EyeOff" : "Icon.Eye", 15);
+        EyeTunnelToken.Content = MakeIcon(_showTunnelToken ? "Icon.EyeOff" : "Icon.Eye", 15);
+        EyeTailscaleKey.Content = MakeIcon(_showTailscaleKey ? "Icon.EyeOff" : "Icon.Eye", 15);
     }
 
     void EyeUrl_Click(object s, RoutedEventArgs e) { _showUrl = !_showUrl; RefreshConnectionFields(); }
@@ -1345,8 +1756,8 @@ public partial class MainWindow : Window, IServiceHost
             OvLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             OvLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star), MinHeight = 0 });
+            OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star), MinHeight = 0 });
             Place(OvStatus, 0, 0, 1, 2, new Thickness(0));
             Place(OvMode, 1, 0, 1, 1, new Thickness(0, gap, gap / 2, 0));
             Place(OvConn, 1, 1, 1, 1, new Thickness(gap / 2, gap, 0, 0));
@@ -1371,16 +1782,8 @@ public partial class MainWindow : Window, IServiceHost
             OvLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(left, GridUnitType.Star) });
             OvLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(right, GridUnitType.Star) });
             OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            if (tier == "size-m")
-            {
-                OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            }
-            else
-            {
-                OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-                OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            }
+            OvLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            OvLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star), MinHeight = 0 });
             Place(OvStatus, 0, 0, 1, 2, new Thickness(0));
             Place(OvMode, 1, 0, 1, 1, new Thickness(0, gap, gap / 2, 0));
             Place(OvConn, 2, 0, 1, 1, new Thickness(0, gap, gap / 2, 0));
